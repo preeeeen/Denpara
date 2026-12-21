@@ -160,7 +160,10 @@ data/
 - 登录成功后把会话 Cookie 与 profile 保存到 `session.json`，并校验用户名、Tripcode 哈希、icon、设备、语言；重启后身份一致直接复用，身份不匹配或文件损坏会自动忽略并重新登录。
 - 迁移到新客户端：复制 `data/`（含 `data/fonts/`）、`config.json`，以及个人版差异文件 `src/personal.js`、`src/public/personal.js` 即可。
 
+## 👥 Contributors
+
+- [kd1uUNLs4o](https://github.com/kd1uUNLs4o)
+
 ## 🚧 待施工
 
 - 鸣谢项目
-- 鸣谢人员
