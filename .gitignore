@@ -9,3 +9,4 @@ data/*
 # 日志与调试文件
 *.log
 debug-home.html
+apk/*.apk
