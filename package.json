@@ -1,0 +1,12 @@
+{
+  "name": "denpara",
+  "version": "1.0.0",
+  "description": "Denpara —— DRRR 多账号全自动独立挂机客户端（无浏览器挂机 · 解 PoW 登录 · WebSocket 实时收发 · 本地面板）",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

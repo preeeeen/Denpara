@@ -1,0 +1,5684 @@
+/* ============================================================
+   Denpara 客户端面板前端（多账号）
+   ============================================================ */
+'use strict';
+
+// ---------------- 基础工具 ----------------
+const $ = (id) => document.getElementById(id);
+function esc(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function toast(msg, ms = 2600) {
+    const el = $('toast');
+    if (!el) return;
+    el.textContent = String(msg == null ? '' : msg);
+    el.style.display = 'block';
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => { el.style.display = 'none'; }, ms);
+}
+async function apiGet(url) {
+    try {
+        const r = await fetch(url, { cache: 'no-store' });
+        let j = null;
+        try { j = await r.json(); } catch { j = { ok: false, error: '响应不是 JSON（HTTP ' + r.status + '）' }; }
+        return j;
+    } catch (e) {
+        return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
+}
+async function post(url, body) {
+    try {
+        const r = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {})
+        });
+        let j = null;
+        try { j = await r.json(); } catch { j = { ok: false, error: '响应不是 JSON（HTTP ' + r.status + '）' }; }
+        return j;
+    } catch (e) {
+        return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
+}
+function accountUrl(path, accountId) {
+    const id = accountId === undefined ? S.accountId : accountId;
+    if (!id) return path;
+    return path + (path.includes('?') ? '&' : '?') + 'account=' + encodeURIComponent(id);
+}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// ---------------- 全局状态 ----------------
+const S = {
+    accounts: [],
+    accountId: null,
+    state: null,
+    seenTalkKeys: new Set(),
+    oldestTs: 0,
+    olderCursor: null,
+    hasMore: false,
+    loadingOlder: false,
+    es: null,
+    historyReady: false,
+    pendingTalks: [],
+    roomLoading: null,        // 换房历史加载状态 { accountId, name, switchId, done, timer }
+    showRoomSwitchHistory: false, // 仅同一账号本次真实换房时允许展示历史里的「已切换至房间」分隔
+    roomLoadSeq: 0,
+    talkStatuses: {},         // talkId -> { status:'sent'|'failed', ... }（手动发言送达状态）
+    fontFaces: new Map(),   // family -> FontFace
+    fonts: [],              // [{name, family, imported}]
+    nicknames: [],          // 配置抽屉临时昵称列表
+    banlistDirty: false,
+    hostEditing: null,      // 房主行内编辑状态 { kind, accountId }
+    hostSaving: false,
+    musicSongs: [],
+    fmEnabled: false,
+    loungeRooms: [],
+    dmTarget: null,          // 正在私聊的对象 { id, name }
+    avClickTimer: null,      // 头像单击（@提及）/ 双击（私聊）区分定时器
+    histSeq: 0,
+    dragAcctId: null,
+    acctDragMoved: false,
+    acctDragAt: 0,
+    acctPendingRender: false,
+    unreadNew: 0,           // 非最新位置时收到的新消息条数（聊天区右下角气泡）
+    stickBottom: true,      // 是否停在最新消息处（窗口尺寸变化时保持贴底）
+    railFirstEntry: false,  // 手机端：初次进入尚未选择账号 → 左侧账号栏保持固定显示
+    railPinned: false,      // 手机端：点击左上角账号名固定展开账号栏（挤窄聊天区）
+    railOverlay: false,     // 手机端：右滑手势拉出的覆盖式账号栏（不挤占聊天区）
+    selectedMember: null    // 手机端房间栏：当前展开操作条的成员（id 或名字）
+};
+const CURRENT_ACCOUNT_KEY = 'drrr-ai-current-account';
+const THEME_KEY = 'drrr-panel-theme';
+const FONT_KEY = 'drrr-panel-font';
+const TRAYS_KEY = 'drrr-trays-open';
+const SIDE_KEY = 'drrr-side-open';
+const LOUNGE_DETAIL_KEY = 'drrr-lounge-detail';
+const LOUNGE_SORT_KEY = 'drrr-lounge-sort';
+const LOUNGE_LANG_KEY = 'drrr-lounge-lang';
+const NP_VOL_KEY = 'drrr-np-volume';
+const NP_VOL_DEFAULT = 0.3;
+
+// ============================================================
+// 外观：主题 / 字体（保存在当前浏览器本地）
+// ============================================================
+const THEMES = [
+    { id: 'aurora', name: '星夜粉紫', desc: '粉紫流光 · 默认', colors: ['#a855f7', '#ec4899', '#38bdf8'], bg: '#0d0b12' },
+    { id: 'ocean', name: '深海极光', desc: '清冷青蓝', colors: ['#22d3ee', '#3b82f6', '#a78bfa'], bg: '#050e17' },
+    { id: 'forest', name: '森野薄荷', desc: '清新翠绿', colors: ['#4ade80', '#14b8a6', '#a3e635'], bg: '#06110c' },
+    { id: 'sunset', name: '落日琥珀', desc: '暖橙晚霞', colors: ['#fb923c', '#f43f5e', '#fbbf24'], bg: '#120b08' },
+    { id: 'amber', name: '暖茶古籍', desc: '琥珀 · 酒红 · 鼠尾草', colors: ['#d6a24a', '#a8563a', '#8fa98f'], bg: '#0f0c09' },
+    { id: 'dawn', name: '晨雾暖茶', desc: '浅色 · 纸感阅读', colors: ['#a2472b', '#b07a2c', '#2f7b86'], bg: '#f4efe6' },
+    { id: 'island', name: '动物岛', desc: '暖奶油 · 薄荷绿 · 圆润立体', colors: ['#19c8b9', '#f7cd67', '#f8a6b2'], bg: '#f8f8f0' }
+];
+const SYSTEM_FONTS = [
+    { name: '默认（系统无衬线）', stack: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif' },
+    { name: '微软雅黑', stack: '"Microsoft YaHei", "PingFang SC", sans-serif' },
+    { name: '宋体', stack: 'SimSun, "Songti SC", "Noto Serif CJK SC", serif' },
+    { name: '楷体', stack: 'KaiTi, "Kaiti SC", STKaiti, serif' },
+    { name: '黑体', stack: 'SimHei, "Heiti SC", sans-serif' },
+    { name: '等线', stack: 'DengXian, "PingFang SC", sans-serif' },
+    { name: '等宽（Consolas）', stack: 'Consolas, "Cascadia Mono", "Courier New", monospace' }
+];
+const DEFAULT_FONT = { family: SYSTEM_FONTS[0].stack, size: 13 };
+
+function savedThemeId() {
+    try {
+        const saved = localStorage.getItem(THEME_KEY);
+        if (THEMES.some(t => t.id === saved)) return saved;
+    } catch { /* 忽略 */ }
+    return THEMES[0].id;
+}
+function applyTheme(id, persist) {
+    let theme = THEMES[0];
+    for (const t of THEMES) if (t.id === id) { theme = t; break; }
+    document.documentElement.setAttribute('data-theme', theme.id);
+    applyChatBackground._sig = '';
+    applyChatBgForCurrentAccount();
+    if (persist) { try { localStorage.setItem(THEME_KEY, theme.id); } catch { /* 忽略 */ } }
+    document.querySelectorAll('#themeGrid .theme-card').forEach(btn => {
+        const on = btn.getAttribute('data-theme-id') === theme.id;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+}
+function renderThemePicker() {
+    const grid = $('themeGrid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    for (const t of THEMES) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'theme-card';
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('data-theme-id', t.id);
+        btn.setAttribute('aria-checked', 'false');
+        btn.setAttribute('aria-label', t.name + ' — ' + t.desc);
+        btn.title = t.name + ' — ' + t.desc;
+        const sw = document.createElement('span');
+        sw.className = 'theme-swatch';
+        sw.style.background = 'linear-gradient(135deg, ' + t.colors[0] + ', ' + t.colors[1] + ' 55%, ' + t.colors[2] + ')';
+        btn.append(sw);
+        btn.onclick = () => applyTheme(t.id, true);
+        grid.appendChild(btn);
+    }
+    applyTheme(savedThemeId(), false);
+}
+
+// ---------------- 字体（导入字体保存在客户端 data/fonts；主题/字号/已选字体存浏览器） ----------------
+const LEGACY_FONT_DB = 'drrr-ai-fonts';
+const LEGACY_FONT_STORE = 'fonts';
+function legacyIdbOpen() {
+    return new Promise((resolve, reject) => {
+        if (!window.indexedDB) return reject(new Error('当前浏览器不支持 IndexedDB'));
+        const req = indexedDB.open(LEGACY_FONT_DB, 1);
+        req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(LEGACY_FONT_STORE)) db.createObjectStore(LEGACY_FONT_STORE, { keyPath: 'name' });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
+    });
+}
+async function legacyIdbAll() {
+    const db = await legacyIdbOpen();
+    return new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains(LEGACY_FONT_STORE)) return resolve([]);
+        const tx = db.transaction(LEGACY_FONT_STORE, 'readonly');
+        const req = tx.objectStore(LEGACY_FONT_STORE).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error || new Error('读取旧版字体失败'));
+    });
+}
+async function legacyIdbDelete(name) {
+    const db = await legacyIdbOpen();
+    return new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains(LEGACY_FONT_STORE)) return resolve();
+        const tx = db.transaction(LEGACY_FONT_STORE, 'readwrite');
+        tx.objectStore(LEGACY_FONT_STORE).delete(name);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('清理旧版字体记录失败'));
+    });
+}
+function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+}
+function legacyFontBuffer(rec) {
+    const buf = rec && rec.buffer;
+    if (buf instanceof ArrayBuffer) return buf;
+    if (ArrayBuffer.isView(buf)) return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    return null;
+}
+function sniffFontExt(buffer) {
+    const b = new Uint8Array(buffer, 0, Math.min(4, buffer.byteLength));
+    if (b.length >= 4) {
+        if (b[0] === 0x77 && b[1] === 0x4F && b[2] === 0x46 && b[3] === 0x46) return '.woff';
+        if (b[0] === 0x77 && b[1] === 0x4F && b[2] === 0x46 && b[3] === 0x32) return '.woff2';
+        if (b[0] === 0x4F && b[1] === 0x54 && b[2] === 0x54 && b[3] === 0x4F) return '.otf';
+    }
+    return '.ttf';
+}
+async function fetchFontBuffer(name) {
+    const res = await fetch('/api/fonts/file?name=' + encodeURIComponent(name), { cache: 'no-store' });
+    if (!res.ok) throw new Error('读取字体文件失败（HTTP ' + res.status + '）');
+    return res.arrayBuffer();
+}
+async function registerFontFace(family, buffer) {
+    const old = S.fontFaces.get(family);
+    if (old) { try { document.fonts.delete(old); } catch { /* 忽略 */ } }
+    const face = new FontFace(family, buffer);
+    await face.load();
+    document.fonts.add(face);
+    S.fontFaces.set(family, face);
+}
+/** 把旧版浏览器 IndexedDB 的字体一次性迁移到客户端 data/fonts */
+async function migrateLegacyFonts(serverFonts) {
+    let recs = [];
+    try { recs = await legacyIdbAll(); } catch { return { fonts: serverFonts, migrated: 0 }; }
+    if (!recs.length) return { fonts: serverFonts, migrated: 0 };
+    const list = serverFonts.slice();
+    const known = new Set(list.map(f => f.name));
+    let migrated = 0;
+    for (const rec of recs) {
+        if (!rec || !rec.name) continue;
+        if (known.has(rec.name)) {
+            try { await legacyIdbDelete(rec.name); } catch { /* 忽略 */ }
+            continue;
+        }
+        const buffer = legacyFontBuffer(rec);
+        if (!buffer || !buffer.byteLength) continue;
+        try {
+            const r = await post('/api/fonts', {
+                action: 'add', name: rec.name, ext: sniffFontExt(buffer),
+                data: arrayBufferToBase64(buffer), addedAt: Number(rec.addedAt) || Date.now()
+            });
+            if (!r || !r.ok || !r.font) continue;
+            list.push(r.font);
+            known.add(r.font.name);
+            migrated++;
+            try { await legacyIdbDelete(rec.name); } catch { /* 忽略 */ }
+        } catch { /* 下次打开再尝试迁移 */ }
+    }
+    return { fonts: list, migrated };
+}
+async function loadImportedFonts() {
+    let fonts = null;
+    try {
+        const r = await apiGet('/api/fonts');
+        if (r && r.ok && Array.isArray(r.fonts)) fonts = r.fonts;
+    } catch (e) {
+        console.warn('读取客户端字体列表失败：', e && e.message);
+    }
+    if (fonts) {
+        const m = await migrateLegacyFonts(fonts);
+        fonts = m.fonts;
+        if (m.migrated > 0) toast('已将 ' + m.migrated + ' 个浏览器字体迁移到客户端 data/fonts');
+        for (const f of fonts) {
+            try {
+                const buffer = await fetchFontBuffer(f.name);
+                await registerFontFace(f.family, buffer);
+                S.fonts.push({ name: f.name, family: f.family, imported: true });
+            } catch (e) {
+                console.warn('加载导入字体失败', f.name, e && e.message);
+            }
+        }
+        return;
+    }
+    // 服务端接口不可用时退回旧版 IndexedDB 直接读取
+    try {
+        const recs = await legacyIdbAll();
+        for (const rec of recs) {
+            const buffer = legacyFontBuffer(rec);
+            if (!rec || !rec.family || !buffer) continue;
+            try {
+                await registerFontFace(rec.family, buffer);
+                S.fonts.push({ name: rec.name, family: rec.family, imported: true });
+            } catch (e) {
+                console.warn('加载导入字体失败', rec.name, e && e.message);
+            }
+        }
+    } catch (e) {
+        console.warn('读取本地字体失败：', e && e.message);
+    }
+}
+
+function currentFontSettings() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(FONT_KEY) || 'null');
+        if (raw && typeof raw === 'object') {
+            return {
+                family: typeof raw.family === 'string' && raw.family.trim() ? raw.family.trim() : DEFAULT_FONT.family,
+                size: Math.max(11, Math.min(20, Number(raw.size) || DEFAULT_FONT.size))
+            };
+        }
+    } catch { /* 忽略 */ }
+    return { ...DEFAULT_FONT };
+}
+function applyFontSettings(family, size, persist) {
+    const fam = String(family || '').trim() || DEFAULT_FONT.family;
+    const sz = Math.max(11, Math.min(20, Number(size) || DEFAULT_FONT.size));
+    document.documentElement.style.setProperty('--ui-font', fam);
+    document.documentElement.style.setProperty('--ui-font-size', sz + 'px');
+    const preview = $('fontPreview');
+    if (preview) { preview.style.fontFamily = fam; preview.style.fontSize = (sz + 2) + 'px'; }
+    const sel = $('fontSelect');
+    if (sel && Array.from(sel.options).some(o => o.value === fam)) sel.value = fam;
+    const sizeInput = $('fontSize');
+    if (sizeInput && document.activeElement !== sizeInput) sizeInput.value = String(sz);
+    const custom = $('fontCustom');
+    if (custom && document.activeElement !== custom) {
+        const isSystem = SYSTEM_FONTS.some(f => f.stack === fam) || S.fonts.some(f => ('"' + f.family + '", sans-serif') === fam);
+        custom.value = isSystem ? '' : fam;
+    }
+    if (persist) {
+        try { localStorage.setItem(FONT_KEY, JSON.stringify({ family: fam, size: sz })); } catch { /* 忽略 */ }
+    }
+}
+function renderFontList() {
+    const list = $('fontList');
+    const sel = $('fontSelect');
+    if (sel) {
+        const cur = currentFontSettings();
+        sel.innerHTML = '';
+        for (const f of SYSTEM_FONTS) {
+            const o = document.createElement('option');
+            o.value = f.stack; o.textContent = f.name;
+            sel.appendChild(o);
+        }
+        for (const f of S.fonts) {
+            const o = document.createElement('option');
+            o.value = '"' + f.family + '", sans-serif';
+            o.textContent = '导入字体：' + f.name;
+            sel.appendChild(o);
+        }
+        if (!Array.from(sel.options).some(o => o.value === cur.family)) {
+            const o = document.createElement('option');
+            o.value = cur.family; o.textContent = '自定义：' + cur.family;
+            sel.appendChild(o);
+        }
+        sel.value = cur.family;
+    }
+    if (!list) return;
+    list.innerHTML = '';
+    if (!S.fonts.length) {
+        const h = document.createElement('div');
+        h.className = 'hint';
+        h.textContent = '还没有导入本地字体。导入的字体保存在客户端 data/fonts/，换客户端时随 data/ 一起复制即可。';
+        list.appendChild(h);
+        return;
+    }
+    for (const f of S.fonts) {
+        const row = document.createElement('div');
+        row.className = 'font-item';
+        const nm = document.createElement('span');
+        nm.className = 'fname';
+        nm.textContent = f.name;
+        nm.style.fontFamily = '"' + f.family + '", sans-serif';
+        const use = document.createElement('button');
+        use.textContent = '使用';
+        use.onclick = () => applyFontSettings('"' + f.family + '", sans-serif', currentFontSettings().size, true);
+        const del = document.createElement('button');
+        del.textContent = '删除';
+        del.onclick = async () => {
+            if (!(await uiConfirm('删除导入的字体「' + f.name + '」？（会从客户端 data/fonts 删除，所有浏览器共用）', { title: '删除字体', okText: '删除', danger: true }))) return;
+            try {
+                const r = await post('/api/fonts', { action: 'delete', name: f.name });
+                if (!r || !r.ok) throw new Error((r && r.error) || '删除失败');
+            } catch (e) { toast('删除失败：' + (e && e.message ? e.message : e)); return; }
+            const face = S.fontFaces.get(f.family);
+            if (face) { try { document.fonts.delete(face); } catch { /* 忽略 */ } }
+            S.fontFaces.delete(f.family);
+            S.fonts = S.fonts.filter(x => x.family !== f.family);
+            const cur = currentFontSettings();
+            if (cur.family.includes(f.family)) applyFontSettings(DEFAULT_FONT.family, cur.size, true);
+            renderFontList();
+            toast('已删除字体：' + f.name);
+        };
+        row.append(nm, use, del);
+        list.appendChild(row);
+    }
+}
+function bindAppearance() {
+    renderThemePicker();
+    renderFontList();
+    const cur = currentFontSettings();
+    applyFontSettings(cur.family, cur.size, false);
+
+    const sel = $('fontSelect');
+    if (sel) sel.onchange = () => applyFontSettings(sel.value, currentFontSettings().size, true);
+    const sizeInput = $('fontSize');
+    if (sizeInput) {
+        sizeInput.value = String(cur.size);
+        sizeInput.oninput = () => {
+            const n = Number(sizeInput.value);
+            if (Number.isFinite(n)) applyFontSettings(currentFontSettings().family, n, true);
+        };
+    }
+    const applyCustom = () => {
+        const v = $('fontCustom').value.trim();
+        const size = currentFontSettings().size;
+        if (!v) { applyFontSettings(DEFAULT_FONT.family, size, true); toast('已恢复默认字体'); return; }
+        applyFontSettings(v, size, true);
+        toast('已应用自定义字体族');
+    };
+    if ($('btnApplyCustomFont')) $('btnApplyCustomFont').onclick = applyCustom;
+    if ($('fontCustom')) $('fontCustom').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); applyCustom(); } });
+    if ($('btnImportFont')) $('btnImportFont').onclick = async () => {
+        const inp = $('fontFile');
+        const file = inp && inp.files && inp.files[0];
+        if (!file) { toast('请先选择字体文件（.ttf / .otf / .woff / .woff2）'); return; }
+        const name = file.name.replace(/\.[^.]+$/, '');
+        if (!name) { toast('字体文件名无效'); return; }
+        if (S.fonts.some(f => f.name === name)) { toast('已存在同名字体，请先删除或重命名文件'); return; }
+        if (file.size > 20 * 1024 * 1024) { toast('字体文件不能超过 20MB'); return; }
+        const btn = $('btnImportFont');
+        btn.disabled = true; btn.textContent = '导入中…';
+        try {
+            const buffer = await file.arrayBuffer();
+            try {
+                const check = new FontFace('DRRRImportCheck', buffer);
+                await check.load();
+            } catch {
+                throw new Error('无法解析字体文件，请确认是有效的 .ttf / .otf / .woff / .woff2');
+            }
+            const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+            const r = await post('/api/fonts', {
+                action: 'add', name, ext, data: arrayBufferToBase64(buffer), addedAt: Date.now()
+            });
+            if (!r || !r.ok || !r.font) throw new Error((r && r.error) || '保存字体失败');
+            const family = r.font.family;
+            await registerFontFace(family, buffer);
+            S.fonts.push({ name, family, imported: true });
+            inp.value = '';
+            renderFontList();
+            applyFontSettings('"' + family + '", sans-serif', currentFontSettings().size, true);
+            toast('字体已保存到客户端 data/fonts 并应用：' + name);
+        } catch (e) {
+            toast('字体导入失败：' + (e && e.message ? e.message : e));
+        } finally {
+            btn.disabled = false; btn.textContent = '导入并应用';
+        }
+    };
+    if ($('btnResetAppearance')) $('btnResetAppearance').onclick = () => {
+        try { localStorage.removeItem(FONT_KEY); localStorage.removeItem(THEME_KEY); } catch { /* 忽略 */ }
+        applyTheme(THEMES[0].id, false);
+        applyFontSettings(DEFAULT_FONT.family, DEFAULT_FONT.size, false);
+        const sizeInput = $('fontSize');
+        if (sizeInput) sizeInput.value = String(DEFAULT_FONT.size);
+        const custom = $('fontCustom');
+        if (custom) custom.value = '';
+        renderFontList();
+        applyFontSettings(DEFAULT_FONT.family, DEFAULT_FONT.size, false);
+        toast('已恢复默认外观（导入的字体仍保留，可继续使用）');
+    };
+    if ($('btnAppearance')) $('btnAppearance').onclick = () => {
+        const m = $('appearanceMask');
+        renderThemePicker(); renderFontList();
+        const c = currentFontSettings();
+        applyFontSettings(c.family, c.size, false);
+        m.classList.add('open');
+    };
+    if ($('appearanceMask')) $('appearanceMask').addEventListener('click', ev => {
+        if (ev.target === $('appearanceMask')) $('appearanceMask').classList.remove('open');
+    });
+    window.addEventListener('storage', ev => {
+        if (ev.key === THEME_KEY) applyTheme(savedThemeId(), false);
+        if (ev.key === FONT_KEY) { const c = currentFontSettings(); applyFontSettings(c.family, c.size, false); }
+    });
+}
+
+// ============================================================
+// 左侧账号竖条
+// ============================================================
+const AVATAR_PALETTE_FALLBACK = { id: 'deep-sea', name: '深海', mode: 'dark', hue: 'blue', start: '#0F2027', end: '#203A43', text: '#7FDBFF' };
+/** 文字色偏暗时配浅色阴影，偏亮时配深色阴影 */
+function avatarShadowFor(fg) {
+    const rgb = hexToRgb(fg);
+    const lum = rgb ? (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 : 1;
+    return lum < 0.5 ? '0 1px 2px rgba(255, 255, 255, .35)' : '0 1px 2px rgba(0, 0, 0, .35)';
+}
+/** 账号头像配色预设：未选择 / 无效 id 时回退默认「深海」 */
+function avatarPaletteOf(acc) {
+    const lib = window.AvatarPalettes;
+    if (!lib) return AVATAR_PALETTE_FALLBACK;
+    return lib.resolveAvatarPalette(acc && acc.avatarPalette) ||
+        lib.resolveAvatarPalette(lib.DEFAULT_AVATAR_PALETTE_ID) ||
+        AVATAR_PALETTE_FALLBACK;
+}
+/** 预设渐变：linear-gradient(135deg, start, end) */
+function avatarGradientOf(palette) {
+    const lib = window.AvatarPalettes;
+    return lib ? lib.avatarPaletteGradient(palette) : 'linear-gradient(135deg, ' + palette.start + ', ' + palette.end + ')';
+}
+const PERSONAL = window.DRRR_PERSONAL || {};
+const MODE_ORDER = ['online', 'half', 'full', 'offline'];
+const MODE_LABEL = { online: '在线', half: '半静默', full: '全静默', offline: '下线', standby: '半静默' };
+const MODE_DESC = {
+    online: '在线（完整运行）',
+    half: PERSONAL.halfModeDesc || '半静默（保活并收发消息）',
+    full: '全静默（不保活 · 不收发 · 不退房）',
+    offline: '下线（停止保活并离房）'
+};
+function normMode(mode) {
+    if (mode === 'standby') return 'half';
+    return MODE_ORDER.includes(mode) ? mode : 'online';
+}
+function accountById(id) {
+    return (S.accounts || []).find(a => a && a.id === id) || null;
+}
+function accountLabelOf(acc) {
+    if (!acc) return '';
+    return String(acc.label || acc.name || acc.id || '').trim();
+}
+
+// ---- 聊天区背景（按账号独立保存：模式1 颜色背景、模式2 右下角账号名文字；两者可叠加） ----
+function hexToRgb(hex) {
+    const h = String(hex || '').replace('#', '');
+    if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+function rgbHex(r, g, b) {
+    return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
+function pickHex(v, fallback) {
+    const s = String(v || '').trim();
+    return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : fallback;
+}
+/** 模式2 文字自动颜色：比背景稍暗但可见 */
+function watermarkColor(hex) {
+    const rgb = hexToRgb(hex) || [20, 18, 26];
+    const lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
+    const factor = lum > 0.3 ? 0.78 : 0.45;
+    return rgbHex(rgb[0] * factor, rgb[1] * factor, rgb[2] * factor);
+}
+function themeBgHex() {
+    try {
+        const v = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(v)) return v;
+    } catch { /* 忽略 */ }
+    return '#14121a';
+}
+function normalizeBg(bg, fallback) {
+    const src = bg && typeof bg === 'object' ? bg : {};
+    const fb = fallback && typeof fallback === 'object' ? fallback : {};
+    const legacyMode = ['default', 'color', 'text'].includes(src.mode) ? src.mode : '';
+    const colorOn = src.colorOn !== undefined
+        ? !!src.colorOn
+        : (legacyMode ? (legacyMode === 'color' || legacyMode === 'text') : !!fb.colorOn);
+    const textOn = src.textOn !== undefined
+        ? !!src.textOn
+        : (legacyMode ? legacyMode === 'text' : !!fb.textOn);
+    const color = pickHex(src.color, pickHex(fb.color, '#14121a'));
+    const textColor = src.textColor !== undefined ? pickHex(src.textColor, '') : pickHex(fb.textColor, '');
+    let textOpacity = src.textOpacity !== undefined ? Number(src.textOpacity) : (fb.textOpacity !== undefined ? Number(fb.textOpacity) : 0.9);
+    if (!Number.isFinite(textOpacity)) textOpacity = 0.9;
+    textOpacity = Math.max(0, Math.min(1, textOpacity));
+    let textSize = src.textSize !== undefined ? Number(src.textSize) : (fb.textSize !== undefined ? Number(fb.textSize) : 42);
+    if (!Number.isFinite(textSize)) textSize = 42;
+    textSize = Math.max(8, Math.min(200, Math.round(textSize)));
+    return { colorOn, color, textOn, textColor, textOpacity, textSize };
+}
+function applyChatBackground(bg, acc) {
+    const wrap = $('talksWrap'), fx = $('chatFx');
+    if (!wrap) return;
+    const cur = normalizeBg(bg, acc && acc.background);
+    const a = acc || accountById(S.accountId) || {};
+    const accId = String(a.id || S.accountId || '');
+    const name = accountLabelOf(a) || String((S.state && S.state.profile && S.state.profile.name) || '').trim() || '账号';
+    const autoText = cur.textColor || watermarkColor(cur.colorOn ? cur.color : themeBgHex());
+    const themeId = document.documentElement.getAttribute('data-theme') || '';
+    const sig = JSON.stringify(cur) + '|' + accId + '|' + (cur.textOn ? name : '') + '|' + (cur.textOn ? autoText : '') + '|' + themeId;
+    if (applyChatBackground._sig === sig) return;
+    applyChatBackground._sig = sig;
+    wrap.classList.toggle('bg-color', cur.colorOn);
+    wrap.classList.toggle('bg-text', cur.textOn);
+    wrap.style.backgroundColor = cur.colorOn ? cur.color : '';
+    if (!fx) return;
+    fx.innerHTML = '';
+    if (cur.textOn) {
+        const el = document.createElement('div');
+        el.className = 'chat-fx-name';
+        el.textContent = name;
+        el.style.color = autoText;
+        el.style.opacity = String(cur.textOpacity);
+        el.style.fontSize = cur.textSize + 'px';
+        fx.appendChild(el);
+    }
+}
+function applyChatBgForCurrentAccount() {
+    const acc = accountById(S.accountId);
+    const st = S.state && S.state.id === S.accountId ? S.state : null;
+    const bg = st && st.background ? st.background : (acc && acc.background);
+    applyChatBackground(bg, acc || (st ? { id: st.id, label: st.label, name: st.account && st.account.name } : null));
+}
+function applyAccounts(arr) {
+    if (!Array.isArray(arr)) return;
+    S.accounts = arr;
+    if (S.dragAcctId) S.acctPendingRender = true;
+    else renderAccounts();
+    applyChatBgForCurrentAccount();
+    if (S.state && S.accountId) { try { updateNpBar(); } catch { /* 忽略 */ } }
+}
+async function loadAccounts() {
+    const r = await apiGet('/api/accounts');
+    if (r && r.ok && Array.isArray(r.accounts)) applyAccounts(r.accounts);
+    return S.accounts;
+}
+/** 当前正在查看的账号清除未读角标（正在查看时服务端不会继续累计；这里清掉切换前积压的） */
+async function markAccountRead(id) {
+    if (!id) return;
+    const a = accountById(id);
+    if (!a || !(Number(a.unread) > 0)) return;
+    a.unread = 0;
+    if (!S.dragAcctId) renderAccounts();
+    const r = await post('/api/accounts', { action: 'read', id });
+    if (r && r.ok && Array.isArray(r.accounts)) applyAccounts(r.accounts);
+}
+async function finishAccountDrag() {
+    const box = $('acctList');
+    if (!box) return;
+    const moved = !!S.acctDragMoved;
+    S.acctDragAt = Date.now();
+    S.dragAcctId = null;
+    S.acctDragMoved = false;
+    box.querySelectorAll('.acct.dragging').forEach(el => el.classList.remove('dragging'));
+    if (!moved) {
+        if (S.acctPendingRender) { S.acctPendingRender = false; renderAccounts(); }
+        return;
+    }
+    const ids = Array.from(box.querySelectorAll('.acct')).map(el => el.dataset.id).filter(Boolean);
+    const oldIds = S.accounts.map(a => a.id);
+    if (ids.length === oldIds.length && ids.every((v, i) => v === oldIds[i])) {
+        if (S.acctPendingRender) { S.acctPendingRender = false; renderAccounts(); }
+        return;
+    }
+    const byId = new Map(S.accounts.map(a => [a.id, a]));
+    S.accounts = ids.map(id => byId.get(id)).filter(Boolean);
+    renderAccounts();
+    const r = await post('/api/accounts', { action: 'reorder', ids });
+    if (r && r.ok && Array.isArray(r.accounts)) {
+        applyAccounts(r.accounts);
+        toast('已调整账号顺序');
+    } else {
+        toast('调整账号顺序失败：' + ((r && r.error) || ''));
+        await loadAccounts();
+    }
+    if (S.acctPendingRender) { S.acctPendingRender = false; renderAccounts(); }
+}
+function bindAccountDrag(btn, box) {
+    btn.addEventListener('dragstart', ev => {
+        S.dragAcctId = btn.dataset.id || '';
+        S.acctDragMoved = false;
+        btn.classList.add('dragging');
+        try {
+            ev.dataTransfer.effectAllowed = 'move';
+            ev.dataTransfer.setData('text/plain', btn.dataset.id || '');
+        } catch { /* 忽略 */ }
+    });
+    btn.addEventListener('dragover', ev => {
+        if (!S.dragAcctId) return;
+        const dragEl = box.querySelector('.acct.dragging');
+        if (!dragEl || dragEl === btn) return;
+        ev.preventDefault();
+        try { ev.dataTransfer.dropEffect = 'move'; } catch { /* 忽略 */ }
+        const rect = btn.getBoundingClientRect();
+        const after = ev.clientY > rect.top + rect.height / 2;
+        const ref = after ? btn.nextSibling : btn;
+        if (ref !== dragEl && dragEl.nextSibling !== ref) {
+            box.insertBefore(dragEl, ref);
+            S.acctDragMoved = true;
+        }
+    });
+    btn.addEventListener('drop', ev => {
+        if (!S.dragAcctId) return;
+        ev.preventDefault();
+        finishAccountDrag();
+    });
+    btn.addEventListener('dragend', () => {
+        if (S.dragAcctId) finishAccountDrag();
+    });
+}
+function replayAcctPop(btn) {
+    if (!btn) return;
+    btn.classList.remove('just-selected');
+    void btn.offsetWidth; // 强制重排以重启动画
+    btn.classList.add('just-selected');
+    setTimeout(() => { try { btn.classList.remove('just-selected'); } catch { /* 忽略 */ } }, 720);
+}
+function renderAccounts() {
+    if (S.dragAcctId) { S.acctPendingRender = true; return; }
+    const box = $('acctList');
+    if (!box) return;
+    box.innerHTML = '';
+    const popId = S._acctPopId || '';
+    S._acctPopId = '';
+    for (const acc of S.accounts) {
+        const mode = normMode(acc.mode);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const isActive = acc.id === S.accountId;
+        btn.className = 'acct type-' + (acc.type === 'chat' ? 'chat' : 'bot') + ' mode-' + mode + (isActive ? ' active' : '');
+        btn.dataset.id = acc.id;
+        btn.draggable = true;
+        const unread = Math.max(0, Number(acc.unread) || 0);
+        const label = accountLabelOf(acc) || '?';
+        btn.title = label + ' · ' + (acc.type === 'chat' ? '聊天账号' : 'bot账号') + ' · ' + (MODE_LABEL[mode] || mode) +
+            (unread ? ' · 未读 ' + unread + ' 条' : '') + '\n拖动可调整顺序';
+        const ring = document.createElement('span');
+        ring.className = 'av-ring';
+        const av = document.createElement('span');
+        av.className = 'avatar';
+        const avPalette = avatarPaletteOf(acc);
+        av.style.setProperty('--avatar-bg', avatarGradientOf(avPalette));
+        av.style.setProperty('--avatar-fg', avPalette.text);
+        av.style.textShadow = avatarShadowFor(avPalette.text);
+        const avText = document.createElement('span');
+        avText.className = 'avatar-text';
+        avText.textContent = Array.from(label)[0] || '?';
+        av.appendChild(avText);
+        ring.appendChild(av);
+        btn.appendChild(ring);
+        const badge = document.createElement('span');
+        badge.className = 'type-badge';
+        badge.textContent = acc.type === 'chat' ? '💬' : '🤖';
+        btn.appendChild(badge);
+        if (unread > 0) {
+            const ub = document.createElement('span');
+            ub.className = 'unread';
+            ub.textContent = unread > 99 ? '99+' : String(unread);
+            ub.title = '未读消息 ' + unread + ' 条';
+            btn.appendChild(ub);
+        }
+        btn.onclick = () => {
+            if (Date.now() - (S.acctDragAt || 0) < 300) return;
+            if (acc.id === S.accountId) { if (isNarrowChatBar()) markMobileAccountEntered(); replayAcctPop(btn); return; }
+            S._acctPopId = acc.id;
+            markMobileAccountEntered();
+            switchAccount(acc.id);
+        };
+        btn.oncontextmenu = (ev) => { ev.preventDefault(); openAccountMenu(ev, acc); };
+        bindAccountDrag(btn, box);
+        box.appendChild(btn);
+        if (isActive && popId && acc.id === popId) {
+            btn.classList.add('just-selected');
+            setTimeout(() => { try { btn.classList.remove('just-selected'); } catch { /* 忽略 */ } }, 720);
+        }
+    }
+}
+function closeCtxMenu() {
+    const m = $('ctxMenu');
+    if (m) { m.style.display = 'none'; m.innerHTML = ''; }
+}
+function openCtxMenu(x, y, items) {
+    const m = $('ctxMenu');
+    if (!m) return;
+    m.innerHTML = '';
+    for (const it of items) {
+        if (it.sep) { const s = document.createElement('div'); s.className = 'ctx-sep'; m.appendChild(s); continue; }
+        if (it.head) { const h = document.createElement('div'); h.className = 'ctx-head'; h.textContent = it.head; m.appendChild(h); continue; }
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = it.label;
+        if (it.cls) b.className = it.cls;
+        b.onclick = () => { closeCtxMenu(); try { it.onClick && it.onClick(); } catch (e) { toast(e.message); } };
+        m.appendChild(b);
+    }
+    m.style.display = 'flex';
+    m.style.left = Math.min(x, window.innerWidth - 180) + 'px';
+    m.style.top = Math.min(y, window.innerHeight - Math.min(300, 44 * items.length + 20)) + 'px';
+}
+function openAccountMenu(ev, acc) {
+    const items = [];
+    const curMode = normMode(acc.mode);
+    items.push({ head: (acc.label || acc.name || acc.id) });
+    for (const mode of MODE_ORDER) {
+        items.push({
+            label: (curMode === mode ? '● ' : '○ ') + MODE_DESC[mode],
+            cls: curMode === mode ? 'current' : '',
+            onClick: () => setAccountMode(acc.id, mode)
+        });
+    }
+    items.push({ sep: true });
+    items.push({ label: '🎨 修改头像配色', onClick: () => openAvatarPaletteModal(acc) });
+    items.push({ label: '🎨 修改背景', onClick: () => openBackgroundModal(acc) });
+    items.push({ label: '✏️ 重命名', onClick: () => renameAccount(acc) });
+    items.push({ label: '⚙ 打开配置', onClick: () => { if (S.accountId !== acc.id) switchAccount(acc.id).then(() => openConfig()); else openConfig(); } });
+    items.push({ sep: true });
+    items.push({ label: '🗑 删除账号', cls: 'danger', onClick: () => removeAccount(acc) });
+    openCtxMenu(ev.clientX, ev.clientY, items);
+}
+/** 修改头像配色（账号级保存；色系选择器 + 50 组预设网格，点卡片即预览，保存后应用到左侧头像） */
+function openAvatarPaletteModal(acc) {
+    if (!acc) return;
+    const api = window.AvatarPalettes;
+    if (!api) { toast('头像配色数据未加载'); return; }
+    const labelText = accountLabelOf(acc) || acc.id || '账号';
+    const first = Array.from(labelText)[0] || '?';
+    const saved = api.resolveAvatarPalette(acc.avatarPalette);
+    let selectedId = saved ? saved.id : api.DEFAULT_AVATAR_PALETTE_ID;
+    let currentHue = 'all';
+
+    const body = document.createElement('div');
+    body.className = 'av-picker';
+    body.innerHTML =
+        '<div class="av-picker-top">' +
+            '<span id="avPalettePreview" class="av-picker-preview"></span>' +
+            '<div class="av-picker-info">' +
+                '<div class="av-picker-name" id="avPaletteName"></div>' +
+                '<div class="av-picker-sub" id="avPaletteSub"></div>' +
+                '<div class="av-picker-hint">账号「' + esc(labelText) + '」左侧头像配色（仅影响面板左侧头像；各账号独立保存）</div>' +
+            '</div>' +
+        '</div>' +
+        '<div class="av-picker-toolbar">' +
+            '<div class="hue-selector" id="avHueSelector">' +
+                '<button type="button" class="hue-selector-trigger" id="avHueTrigger" aria-haspopup="listbox" aria-expanded="false">' +
+                    '<span class="dot" id="avHueDot"></span>' +
+                    '<span class="name" id="avHueName"></span>' +
+                    '<span class="count" id="avHueCount"></span>' +
+                    '<span class="arrow">▾</span>' +
+                '</button>' +
+                '<div class="hue-selector-menu" id="avHueMenu" role="listbox"></div>' +
+            '</div>' +
+            '<span class="av-picker-stat" id="avPaletteStat"></span>' +
+        '</div>' +
+        '<div class="palette-grid" id="avPaletteGrid"></div>' +
+        '<div class="av-picker-actions">' +
+            '<button type="button" id="avPaletteReset">恢复默认配色</button>' +
+            '<span><button type="button" id="avPaletteCancel">取消</button> <button type="button" class="primary" id="avPaletteSave">💾 保存配色</button></span>' +
+        '</div>';
+    openFormModal('🎨 修改头像配色 · ' + labelText, body);
+
+    const picker = body.querySelector('#avHueSelector');
+    const trigger = body.querySelector('#avHueTrigger');
+    const hueDot = body.querySelector('#avHueDot');
+    const hueName = body.querySelector('#avHueName');
+    const hueCount = body.querySelector('#avHueCount');
+    const menu = body.querySelector('#avHueMenu');
+    const grid = body.querySelector('#avPaletteGrid');
+    const stat = body.querySelector('#avPaletteStat');
+    const preview = body.querySelector('#avPalettePreview');
+    const nameEl = body.querySelector('#avPaletteName');
+    const subEl = body.querySelector('#avPaletteSub');
+    preview.textContent = first;
+
+    const setMenuOpen = (open) => {
+        picker.classList.toggle('open', !!open);
+        trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+
+    const renderMenu = () => {
+        menu.innerHTML = api.HUE_ORDER.map(hue => {
+            const meta = api.HUE_META[hue];
+            const list = api.palettesByHue(hue);
+            const swatches = list.slice(0, 3).map(() => '<span class="swatch"></span>').join('');
+            return '<button type="button" class="hue-menu-item' + (hue === currentHue ? ' selected' : '') + '" data-hue="' + esc(hue) + '" role="option">' +
+                '<span class="dot"></span>' +
+                '<span class="name">' + esc(meta.name) + '</span>' +
+                '<span class="swatches">' + swatches + '</span>' +
+                '<span class="count">' + list.length + '</span>' +
+            '</button>';
+        }).join('');
+        for (const item of menu.querySelectorAll('.hue-menu-item')) {
+            const hue = item.dataset.hue;
+            item.querySelector('.dot').style.setProperty('--hue-color', api.HUE_META[hue].color);
+            const list = api.palettesByHue(hue).slice(0, 3);
+            item.querySelectorAll('.swatch').forEach((node, i) => {
+                node.style.setProperty('--swatch-bg', api.avatarPaletteGradient(list[i]));
+            });
+        }
+    };
+
+    const updateTrigger = () => {
+        const meta = api.HUE_META[currentHue];
+        hueDot.style.setProperty('--hue-color', meta.color);
+        hueName.textContent = meta.name;
+        hueCount.textContent = String(api.palettesByHue(currentHue).length);
+    };
+
+    const renderGrid = () => {
+        const list = api.palettesByHue(currentHue);
+        const sorted = [...list].sort((a, b) => {
+            if (a.mode !== b.mode) return a.mode === 'dark' ? -1 : 1;
+            return a.name.localeCompare(b.name, 'zh');
+        });
+        stat.textContent = '共 ' + sorted.length + ' 组';
+        grid.innerHTML = sorted.map(p =>
+            '<button type="button" class="palette-card' + (p.id === selectedId ? ' selected' : '') + '" data-id="' + esc(p.id) + '">' +
+                '<span class="palette-preview">A</span>' +
+                '<span class="palette-meta">' +
+                    '<span class="name">' + esc(p.name) + '</span>' +
+                    '<span class="mode-dot ' + p.mode + '" title="' + (p.mode === 'dark' ? '暗底亮字' : '亮底偏白字') + '"></span>' +
+                '</span>' +
+            '</button>'
+        ).join('');
+        for (const card of grid.querySelectorAll('.palette-card')) {
+            const p = api.resolveAvatarPalette(card.dataset.id);
+            if (!p) continue;
+            const pv = card.querySelector('.palette-preview');
+            pv.style.setProperty('--palette-bg', api.avatarPaletteGradient(p));
+            pv.style.setProperty('--palette-text', p.text);
+        }
+    };
+
+    const updatePreview = (palette) => {
+        selectedId = palette.id;
+        preview.style.setProperty('--palette-bg', api.avatarPaletteGradient(palette));
+        preview.style.setProperty('--palette-text', palette.text);
+        preview.style.textShadow = avatarShadowFor(palette.text);
+        nameEl.textContent = palette.name + ' · ' + palette.id;
+        subEl.textContent = palette.mode === 'dark' ? '暗底亮字' : '亮底偏白字';
+        for (const card of grid.querySelectorAll('.palette-card')) {
+            card.classList.toggle('selected', card.dataset.id === palette.id);
+        }
+    };
+
+    const switchHue = (hue) => {
+        currentHue = hue;
+        renderMenu();
+        updateTrigger();
+        renderGrid();
+        const list = api.palettesByHue(hue);
+        if (list.length > 0) updatePreview(list[0]);
+    };
+
+    trigger.addEventListener('click', ev => {
+        ev.stopPropagation();
+        setMenuOpen(!picker.classList.contains('open'));
+    });
+    menu.addEventListener('click', ev => {
+        const item = ev.target.closest ? ev.target.closest('.hue-menu-item') : null;
+        if (!item) return;
+        switchHue(item.dataset.hue);
+        setMenuOpen(false);
+    });
+    grid.addEventListener('click', ev => {
+        const card = ev.target.closest ? ev.target.closest('.palette-card') : null;
+        if (!card) return;
+        const palette = api.resolveAvatarPalette(card.dataset.id);
+        if (palette) updatePreview(palette);
+    });
+    const onOutsideClick = (ev) => {
+        if (!picker.contains(ev.target)) setMenuOpen(false);
+    };
+    const modalMask = $('modalMask');
+    if (modalMask) modalMask.addEventListener('click', onOutsideClick);
+    S.modalCleanup = () => { if (modalMask) modalMask.removeEventListener('click', onOutsideClick); };
+
+    body.querySelector('#avPaletteReset').onclick = () => {
+        currentHue = 'all';
+        renderMenu();
+        updateTrigger();
+        renderGrid();
+        updatePreview(api.resolveAvatarPalette(api.DEFAULT_AVATAR_PALETTE_ID));
+    };
+    body.querySelector('#avPaletteCancel').onclick = closeModal;
+    body.querySelector('#avPaletteSave').onclick = async () => {
+        const btn = body.querySelector('#avPaletteSave');
+        btn.disabled = true; btn.textContent = '保存中…';
+        const r = await post('/api/accounts', { action: 'avatar', id: acc.id, paletteId: selectedId });
+        btn.disabled = false; btn.textContent = '💾 保存配色';
+        if (!r || !r.ok) { toast('保存头像配色失败：' + ((r && r.error) || '')); return; }
+        const chosen = api.resolveAvatarPalette(selectedId);
+        closeModal();
+        if (Array.isArray(r.accounts)) applyAccounts(r.accounts); else await loadAccounts();
+        toast('已保存头像配色：' + (chosen ? chosen.name : selectedId));
+    };
+
+    renderMenu();
+    updateTrigger();
+    renderGrid();
+    updatePreview(saved || api.resolveAvatarPalette(api.DEFAULT_AVATAR_PALETTE_ID));
+}
+/** 修改背景：模式1 颜色背景 + 模式2 右下角账号名文字（可叠加，账号级保存） */
+function openBackgroundModal(acc) {
+    if (!acc) return;
+    const cur = normalizeBg(acc.background, null);
+    const labelText = accountLabelOf(acc) || acc.id || '账号';
+    const startTextColor = cur.textColor || watermarkColor(cur.colorOn ? cur.color : themeBgHex());
+    const body = document.createElement('div');
+    body.innerHTML =
+        '<div class="hint" style="margin-bottom:8px">账号「' + esc(labelText) + '」的聊天区背景（仅影响聊天区，不改变整体皮肤；各账号独立保存）。模式 1 与模式 2 可以同时开启。</div>' +
+        '<div class="bg-modes">' +
+            '<label class="bg-mode"><input type="checkbox" id="bgColorOn"' + (cur.colorOn ? ' checked' : '') + '><span><b>模式 1 · 背景颜色</b><small>用下方所选颜色作为聊天区背景</small></span></label>' +
+            '<label class="bg-mode"><input type="checkbox" id="bgTextOn"' + (cur.textOn ? ' checked' : '') + '><span><b>模式 2 · 账号名文字</b><small>在聊天区右下角 1/4 区域显示当前账号名（可自定义颜色 / 透明度 / 大小）</small></span></label>' +
+        '</div>' +
+        '<div class="field" style="margin-top:10px"><label>模式 1 · 背景颜色</label>' +
+            '<div class="row-inline bg-color-row"><input type="color" id="bgColor" value="' + esc(cur.color) + '"><input type="text" id="bgColorHex" value="' + esc(cur.color) + '" maxlength="7" placeholder="#14121a"></div>' +
+        '</div>' +
+        '<div class="field" style="margin-top:10px" id="bgTextOpts"><label>模式 2 · 文字设置</label>' +
+            '<div class="row-inline bg-color-row" style="margin-bottom:8px"><span class="hint" style="min-width:64px">文字颜色</span>' +
+                '<input type="color" id="bgTextColor" value="' + esc(startTextColor) + '"><input type="text" id="bgTextColorHex" value="' + esc(startTextColor) + '" maxlength="7" placeholder="#14121a">' +
+                '<button type="button" id="bgTextAuto" title="按背景自动计算：比背景稍暗但可见">自动</button></div>' +
+            '<div class="row-inline bg-color-row" style="margin-bottom:8px"><span class="hint" style="min-width:64px">透明度</span>' +
+                '<input type="range" id="bgTextOpacity" min="0" max="100" step="1" value="' + Math.round(cur.textOpacity * 100) + '" style="flex:1"><span id="bgTextOpacityVal" class="hint" style="min-width:42px;text-align:right">' + Math.round(cur.textOpacity * 100) + '%</span></div>' +
+            '<div class="row-inline bg-color-row"><span class="hint" style="min-width:64px">大小</span>' +
+                '<input type="range" id="bgTextSize" min="8" max="160" step="1" value="' + cur.textSize + '" style="flex:1"><span id="bgTextSizeVal" class="hint" style="min-width:42px;text-align:right">' + cur.textSize + 'px</span></div>' +
+        '</div>' +
+        '<div class="bg-preview" id="bgPreview"><div class="bg-preview-fx" id="bgPreviewFx"></div><span class="bg-preview-label">背景预览</span></div>' +
+        '<div class="row-inline" style="margin-top:12px; justify-content:flex-end"><button type="button" id="bgCancel">取消</button><button type="button" class="primary" id="bgSave">💾 保存背景</button></div>';
+    openFormModal('🎨 修改背景 · ' + labelText, body);
+    const colorOn = body.querySelector('#bgColorOn'), textOn = body.querySelector('#bgTextOn');
+    const colorInp = body.querySelector('#bgColor'), hexInp = body.querySelector('#bgColorHex');
+    const textColorInp = body.querySelector('#bgTextColor'), textHexInp = body.querySelector('#bgTextColorHex');
+    const opacityInp = body.querySelector('#bgTextOpacity'), sizeInp = body.querySelector('#bgTextSize');
+    const opacityVal = body.querySelector('#bgTextOpacityVal'), sizeVal = body.querySelector('#bgTextSizeVal');
+    const preview = body.querySelector('#bgPreview'), fx = body.querySelector('#bgPreviewFx');
+    let manualTextColor = cur.textColor || '';   // 空 = 自动
+    const currentBgColor = () => pickHex(hexInp.value, cur.color);
+    const currentTextColor = () => manualTextColor || watermarkColor(colorOn.checked ? currentBgColor() : themeBgHex());
+    const syncTextInputs = () => {
+        const tc = currentTextColor();
+        if (textColorInp.value !== tc) textColorInp.value = tc;
+        if (textHexInp.value !== tc) textHexInp.value = tc;
+    };
+    const paintPreview = () => {
+        const col = currentBgColor();
+        const on1 = colorOn.checked, on2 = textOn.checked;
+        preview.classList.toggle('is-text', on2);
+        preview.classList.toggle('is-color', on1);
+        preview.style.background = on1 ? col : 'var(--panel-2)';
+        const pct = Math.max(0, Math.min(100, Number(opacityInp.value) || 0));
+        const size = Math.max(8, Math.min(160, Number(sizeInp.value) || 42));
+        opacityVal.textContent = pct + '%';
+        sizeVal.textContent = size + 'px';
+        fx.textContent = on2 ? labelText : '';
+        fx.style.color = on2 ? currentTextColor() : '';
+        fx.style.opacity = String(pct / 100);
+        fx.style.fontSize = Math.max(8, Math.round(size * 0.5)) + 'px';
+    };
+    colorInp.oninput = () => { hexInp.value = colorInp.value; syncTextInputs(); paintPreview(); };
+    hexInp.oninput = () => {
+        let s = hexInp.value.trim();
+        if (s && s[0] !== '#') s = '#' + s;
+        if (/^#[0-9a-fA-F]{6}$/.test(s)) { colorInp.value = s.toLowerCase(); syncTextInputs(); paintPreview(); }
+    };
+    textColorInp.oninput = () => { manualTextColor = textColorInp.value.toLowerCase(); textHexInp.value = manualTextColor; paintPreview(); };
+    textHexInp.oninput = () => {
+        let s = textHexInp.value.trim();
+        if (s && s[0] !== '#') s = '#' + s;
+        if (/^#[0-9a-fA-F]{6}$/.test(s)) { manualTextColor = s.toLowerCase(); textColorInp.value = manualTextColor; paintPreview(); }
+    };
+    body.querySelector('#bgTextAuto').onclick = () => { manualTextColor = ''; syncTextInputs(); paintPreview(); };
+    colorOn.onchange = () => { if (!manualTextColor) syncTextInputs(); paintPreview(); };
+    textOn.onchange = () => { if (!manualTextColor) syncTextInputs(); paintPreview(); };
+    opacityInp.oninput = paintPreview;
+    sizeInp.oninput = paintPreview;
+    body.querySelector('#bgCancel').onclick = closeModal;
+    body.querySelector('#bgSave').onclick = async () => {
+        const bg = normalizeBg({
+            colorOn: colorOn.checked,
+            color: currentBgColor(),
+            textOn: textOn.checked,
+            textColor: manualTextColor,
+            textOpacity: Math.max(0, Math.min(1, (Number(opacityInp.value) || 0) / 100)),
+            textSize: Math.max(8, Math.min(160, Number(sizeInp.value) || 42))
+        }, null);
+        const btn = body.querySelector('#bgSave');
+        btn.disabled = true; btn.textContent = '保存中…';
+        const r = await post('/api/accounts', { action: 'background', id: acc.id, background: bg });
+        btn.disabled = false; btn.textContent = '💾 保存背景';
+        if (!r || !r.ok) { toast('保存背景失败：' + ((r && r.error) || '')); return; }
+        closeModal();
+        if (Array.isArray(r.accounts)) applyAccounts(r.accounts); else await loadAccounts();
+        if (acc.id === S.accountId) {
+            const a = accountById(acc.id);
+            applyChatBackground(r.background || bg, a || acc);
+        }
+        const on = [];
+        if (bg.colorOn) on.push('模式 1 · 颜色');
+        if (bg.textOn) on.push('模式 2 · 文字');
+        toast('已保存背景：' + (on.length ? on.join(' + ') : '默认背景'));
+    };
+    syncTextInputs();
+    paintPreview();
+}
+async function setAccountMode(id, mode) {
+    mode = normMode(mode);
+    const r = await post('/api/accounts', { action: 'mode', id, mode });
+    if (!r.ok) { toast('切换状态失败：' + (r.error || '')); return; }
+    if (Array.isArray(r.accounts)) applyAccounts(r.accounts);
+    toast('账号状态已切换为：' + (MODE_LABEL[mode] || mode));
+    if (id === S.accountId) setTimeout(refreshState, 400);
+}
+async function renameAccount(acc) {
+    const cur = acc.label || acc.name || '';
+    const label = await uiPrompt('设置账号显示名称（仅面板显示，不影响游戏内用户名）：', cur, { title: '重命名账号', okText: '保存' });
+    if (label === null) return;
+    const r = await post('/api/accounts', { action: 'label', id: acc.id, label: label.trim() });
+    if (!r.ok) { toast('重命名失败：' + (r.error || '')); return; }
+    if (Array.isArray(r.accounts)) applyAccounts(r.accounts);
+    if (acc.id === S.accountId) refreshState();
+    toast('已重命名');
+}
+async function removeAccount(acc) {
+    if (S.accounts.length <= 1) { toast('至少保留一个账号'); return; }
+    const name = acc.label || acc.name || acc.id;
+    if (!(await uiConfirm('确定删除账号「' + name + '」？\n\n将停止该账号的运行；聊天记录等数据目录会保留在 data/accounts/' + acc.id + '/ 作为备份。', { title: '删除账号', okText: '删除', danger: true }))) return;
+    const r = await post('/api/accounts', { action: 'remove', id: acc.id });
+    if (!r.ok) { toast('删除失败：' + (r.error || '')); return; }
+    if (Array.isArray(r.accounts)) applyAccounts(r.accounts);
+    if (S.accountId === acc.id) {
+        const next = S.accounts[0];
+        if (next) await switchAccount(next.id);
+    }
+    toast('已删除账号：' + name);
+}
+function openAddAccountModal() {
+    const body = document.createElement('div');
+    body.innerHTML =
+        '<div class="field"><label>账号类型</label>' +
+        '<div class="checks" id="addTypeChecks">' +
+        '<label><input type="radio" name="addType" value="bot" checked> 🤖 bot账号（AI 对话 / 完整功能）</label>' +
+        '<label><input type="radio" name="addType" value="chat"> 💬 聊天账号（无 AI，保留记录/播报/音乐/封禁）</label>' +
+        '</div></div>' +
+        '<div class="field" style="margin-top:8px"><label>游戏内用户名（DRRR 用户名，≤10 字符，可稍后在配置里填写）</label><input type="text" id="addName" maxlength="10" placeholder="例如：Kanra"></div>' +
+        '<div class="field" style="margin-top:8px"><label>Tripcode（可留空）</label><input type="password" id="addTrip" placeholder="登录 tripcode（可稍后填写）"></div>' +
+        '<div class="hint" style="margin-top:10px">添加后会立即作为独立账号运行；可在左侧头像右键切换 在线 / 半静默 / 全静默 / 下线，或点 ⚙ 配置账号、API、人设和功能。</div>' +
+        '<div class="row-inline" style="margin-top:12px; justify-content:flex-end"><button class="primary" id="addSubmit">添加账号</button></div>';
+    openFormModal('➕ 添加账号', body);
+    body.querySelector('#addSubmit').onclick = async () => {
+        const typeEl = body.querySelector('input[name="addType"]:checked');
+        const type = typeEl && typeEl.value === 'chat' ? 'chat' : 'bot';
+        const name = body.querySelector('#addName').value.trim();
+        const tripcode = body.querySelector('#addTrip').value;
+        if (name && name.length > 10) { toast('用户名不能超过 10 个字符'); return; }
+        const btn = body.querySelector('#addSubmit');
+        btn.disabled = true; btn.textContent = '添加中…';
+        const r = await post('/api/accounts', {
+            action: 'add', type,
+            account: { name, tripcode, icon: 'kanra', language: 'zh-CN', device: 'desktop' }
+        });
+        btn.disabled = false; btn.textContent = '添加账号';
+        if (!r.ok) { toast('添加失败：' + (r.error || '')); return; }
+        closeModal();
+        if (Array.isArray(r.accounts)) applyAccounts(r.accounts);
+        else await loadAccounts();
+        const newId = r.account && r.account.id;
+        if (newId) {
+            await switchAccount(newId);
+            toast('已添加账号' + (name ? '：' + name : ''));
+            setTimeout(openConfig, 300);
+        }
+    };
+}
+
+async function switchAccount(id) {
+    if (!id) return;
+    if (id === S.accountId && S.es) return;
+    closeCtxMenu();
+    // 展开的配置栏在切换账号时缩回，避免把上一个账号的配置误存到新账号
+    const dr = $('drawer');
+    if (dr) dr.classList.remove('open');
+    cfgDrawerAccountId = null;
+    if (id !== S.accountId) S._acctPopId = id;
+    S.accountId = id;
+    try { localStorage.setItem(CURRENT_ACCOUNT_KEY, id); } catch { /* 忽略 */ }
+    if (isNarrowChatBar()) markMobileAccountEntered();
+    renderAccounts();
+    applyChatBgForCurrentAccount();
+    markAccountRead(id);
+    connectStream(id);
+}
+function updateDmChip() {
+    const chip = $('dmChip'), txt = $('dmChipText');
+    if (!chip) return;
+    if (S.dmTarget && S.dmTarget.name) {
+        if (txt) txt.textContent = '私聊@' + S.dmTarget.name;
+        chip.style.display = 'inline-flex';
+        chip.title = '正在私聊 @' + S.dmTarget.name + '（仅显示标识，不会把胶囊文字发出）；点 × 退出私聊';
+    } else {
+        chip.style.display = 'none';
+        if (txt) txt.textContent = '';
+    }
+}
+function clearDmTarget() {
+    S.dmTarget = null;
+    updateDmChip();
+}
+function enterDm(name, id) {
+    const nm = String(name || '').trim();
+    if (!nm) return;
+    S.dmTarget = { id: String(id || ''), name: nm };
+    updateDmChip();
+    const inp = $('msgInput');
+    if (inp) { try { inp.focus(); } catch { /* 忽略 */ } }
+    toast('已进入私聊：@' + nm + '（发送的消息会带私聊标识）');
+}
+function insertMention(name) {
+    const nm = String(name || '').trim();
+    const inp = $('msgInput');
+    if (!nm || !inp) return;
+    const token = '@' + nm + ' ';
+    const start = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    const end = typeof inp.selectionEnd === 'number' ? inp.selectionEnd : inp.value.length;
+    const before = inp.value.slice(0, start);
+    const after = inp.value.slice(end);
+    const sep = before && !/\s$/.test(before) ? ' ' : '';
+    const add = sep + token;
+    inp.value = before + add + after;
+    const pos = (before + add).length;
+    try { inp.focus(); inp.setSelectionRange(pos, pos); } catch { inp.focus(); }
+    autoGrowComposer();
+    hideMentionPopup();
+}
+
+// ---------------- 聊天栏 @ 提及候选栏 ----------------
+// 在输入框里打 @ 时列出当前房间成员（排除自己）；点选/Enter/Tab 插入 “@名字 ”（带尾随空格），
+// 发送时后端还会按正文里的 @名字 自动带上 DRRR 的 mention 成员 id，让 @ 真正生效。
+const mentionState = { open: false, items: [], index: 0, start: 0, end: 0, query: '', sig: '' };
+
+function hideMentionPopup() {
+    const pop = $('mentionPopup');
+    if (pop) { pop.style.display = 'none'; pop.innerHTML = ''; }
+    mentionState.open = false;
+    mentionState.items = [];
+    mentionState.index = 0;
+    mentionState.sig = '';
+}
+
+/** 光标前是否正处在一个 @查询 里；返回 @ 的位置、光标位置和查询词 */
+function mentionQueryAtCaret() {
+    const inp = $('msgInput');
+    if (!inp) return null;
+    if (typeof inp.selectionStart !== 'number' || inp.selectionStart !== inp.selectionEnd) return null;
+    const pos = inp.selectionStart;
+    const before = inp.value.slice(0, pos);
+    const at = before.lastIndexOf('@');
+    if (at < 0) return null;
+    const prev = at > 0 ? before.charAt(at - 1) : '';
+    if (prev && /[A-Za-z0-9_.\-]/.test(prev)) return null;   // 邮箱 / 链接里的 @ 不触发
+    const query = before.slice(at + 1);
+    if (/[\s\r\n]/.test(query)) return null;
+    if (query.length > 32) return null;
+    return { start: at, end: pos, query };
+}
+
+function mentionMembers(query) {
+    const st = S.state;
+    const users = (st && st.room && Array.isArray(st.room.users)) ? st.room.users : [];
+    const myId = String((st && st.profile && st.profile.id) || '');
+    const myName = String((st && st.profile && st.profile.name) || '');
+    const q = String(query || '').toLowerCase();
+    const seen = new Set();
+    const list = [];
+    for (const u of users) {
+        if (!u || !u.name) continue;
+        const id = String(u.id || '');
+        const name = String(u.name).trim();
+        if (!name) continue;
+        if (myId && id === myId) continue;                       // 不列出自己
+        if (!id && myName && name === myName) continue;
+        if (seen.has(id || ('n:' + name))) continue;
+        seen.add(id || ('n:' + name));
+        const hit = !q || name.toLowerCase().includes(q)
+            || String(u.tripcode || '').toLowerCase().includes(q)
+            || id.toLowerCase().includes(q);
+        if (!hit) continue;
+        list.push({ id, name, tripcode: String(u.tripcode || ''), color: String(u.color || ''), prefix: name.toLowerCase().startsWith(q) });
+    }
+    list.sort((a, b) => (Number(b.prefix) - Number(a.prefix)));
+    return list.slice(0, 30);
+}
+
+function positionMentionPopup() {
+    const pop = $('mentionPopup'), inp = $('msgInput');
+    if (!pop || !inp || pop.style.display === 'none') return;
+    const r = inp.getBoundingClientRect();
+    const gap = 6, pad = 8, maxH = 260;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+    // 候选栏保持紧凑（不随宽屏输入框拉满），窄屏时随输入框/视口收缩
+    const width = Math.min(Math.max(236, Math.min(r.width, 380)), Math.max(160, vw - pad * 2));
+    const h = Math.min(pop.scrollHeight || 44, maxH);
+    let left = r.left;
+    if (left + width > vw - pad) left = vw - pad - width;
+    if (left < pad) left = pad;
+    let top = r.top - h - gap;
+    if (top < pad) top = r.bottom + gap;   // 上方放不下就放到输入框下面
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+    pop.style.width = Math.round(width) + 'px';
+    pop.style.maxHeight = maxH + 'px';
+}
+
+function paintMentionActive() {
+    const pop = $('mentionPopup');
+    if (!pop) return;
+    pop.querySelectorAll('.mention-item').forEach((el, i) => {
+        const on = i === mentionState.index;
+        el.classList.toggle('active', on);
+        el.setAttribute('aria-selected', on ? 'true' : 'false');
+        if (on && el.scrollIntoView) { try { el.scrollIntoView({ block: 'nearest' }); } catch { /* 忽略 */ } }
+    });
+}
+
+function updateMentionPopup() {
+    const pop = $('mentionPopup');
+    const inp = $('msgInput');
+    if (!pop || !inp) return;
+    const ctx = mentionQueryAtCaret();
+    if (!ctx) { if (mentionState.open) hideMentionPopup(); else if (pop.style.display !== 'none') pop.style.display = 'none'; return; }
+    const items = mentionMembers(ctx.query);
+    if (!items.length) { hideMentionPopup(); return; }
+    const sig = items.map(u => (u.id || u.name) + '/' + u.name + '/' + u.tripcode).join(',');
+    if (mentionState.open && mentionState.sig === sig) {
+        mentionState.start = ctx.start;
+        mentionState.end = ctx.end;
+        mentionState.query = ctx.query;
+        positionMentionPopup();
+        return;
+    }
+    const activeId = mentionState.items[mentionState.index] && mentionState.items[mentionState.index].id;
+    const keep = items.findIndex(u => activeId && u.id === activeId);
+    mentionState.open = true;
+    mentionState.items = items;
+    mentionState.index = keep >= 0 ? keep : 0;
+    mentionState.start = ctx.start;
+    mentionState.end = ctx.end;
+    mentionState.query = ctx.query;
+    mentionState.sig = sig;
+    pop.innerHTML = '';
+    items.forEach((u, i) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'mention-item' + (i === mentionState.index ? ' active' : '');
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', i === mentionState.index ? 'true' : 'false');
+        row.title = '提及 @' + u.name + (u.tripcode ? ' #' + u.tripcode : '');
+        const av = document.createElement('span');
+        av.className = 'mention-av';
+        av.textContent = (u.name || '?').trim().charAt(0).toUpperCase() || '?';
+        if (u.color) { av.style.background = u.color; av.style.color = readableOn(u.color); }
+        row.appendChild(av);
+        const nm = document.createElement('span');
+        nm.className = 'mention-name';
+        nm.textContent = u.name;
+        row.appendChild(nm);
+        if (u.tripcode) {
+            const tc = document.createElement('span');
+            tc.className = 'mention-tc';
+            tc.textContent = '#' + u.tripcode;
+            row.appendChild(tc);
+        }
+        row.addEventListener('mousedown', ev => ev.preventDefault());   // 不让 textarea 失焦
+        row.addEventListener('click', ev => { ev.preventDefault(); chooseMention(i); });
+        row.addEventListener('mousemove', () => { if (mentionState.index !== i) { mentionState.index = i; paintMentionActive(); } });
+        pop.appendChild(row);
+    });
+    pop.style.display = 'block';
+    positionMentionPopup();
+}
+
+/** 用选中的成员替换正在输入的 @查询，插入 “@名字 ”（尾随空格使 @ 生效） */
+function chooseMention(index) {
+    const inp = $('msgInput');
+    const u = mentionState.items[index];
+    if (!inp || !u || !mentionState.open) return;
+    const start = mentionState.start, end = mentionState.end;
+    if (typeof start !== 'number' || typeof end !== 'number' || start < 0 || end < start) return;
+    const before = inp.value.slice(0, start);
+    const after = inp.value.slice(end);
+    const token = '@' + u.name + ' ';
+    inp.value = before + token + after;
+    const pos = (before + token).length;
+    try { inp.focus(); inp.setSelectionRange(pos, pos); } catch { inp.focus(); }
+    hideMentionPopup();
+    autoGrowComposer();
+}
+
+function moveMentionActive(delta) {
+    if (!mentionState.open || !mentionState.items.length) return;
+    const n = mentionState.items.length;
+    mentionState.index = (mentionState.index + delta + n) % n;
+    paintMentionActive();
+}
+
+function bindMentionPopup() {
+    const inp = $('msgInput');
+    if (!inp) return;
+    inp.addEventListener('keydown', ev => {
+        // 候选栏打开时：↑↓ 移动，Enter/Tab 选择（不会误发送），Esc 关闭
+        if (mentionState.open && !ev.isComposing) {
+            if (ev.key === 'ArrowDown') { ev.preventDefault(); moveMentionActive(1); return; }
+            if (ev.key === 'ArrowUp') { ev.preventDefault(); moveMentionActive(-1); return; }
+            if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); chooseMention(mentionState.index); return; }
+            if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); hideMentionPopup(); return; }
+        }
+        // 输入历史：↑ 加载上一条自己发的消息（重复 ↑ 继续往上）；↓ 回到较新一条 / 原草稿
+        const plainArrow = !ev.isComposing && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+        if (plainArrow && ev.key === 'ArrowUp' && canStartComposerHistory(inp)) {
+            if (composerHistoryUp()) { ev.preventDefault(); return; }
+        }
+        if (plainArrow && ev.key === 'ArrowDown' && msgHistory.index !== -1) {
+            if (composerHistoryDown()) { ev.preventDefault(); return; }
+        }
+        // Enter 发送；Shift+Enter 换行（输入法组合中不发送）
+        if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); sendChat(); }
+    });
+    inp.addEventListener('input', ev => {
+        autoGrowComposer();
+        if (!ev.isComposing) updateMentionPopup();
+        if (msgHistory.index !== -1 && inp.value === '') resetMsgHistory();
+    });
+    inp.addEventListener('compositionend', () => updateMentionPopup());
+    inp.addEventListener('keyup', ev => {
+        if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') updateMentionPopup();
+    });
+    inp.addEventListener('click', () => updateMentionPopup());
+    document.addEventListener('mousedown', ev => {
+        if (!mentionState.open) return;
+        const t = ev.target;
+        if (t === inp || (t && t.closest && t.closest('#mentionPopup'))) return;
+        hideMentionPopup();
+    });
+    window.addEventListener('resize', () => { if (mentionState.open) positionMentionPopup(); });
+    window.addEventListener('blur', hideMentionPopup);
+    const pop = $('mentionPopup');
+    if (pop) pop.addEventListener('mousedown', ev => ev.preventDefault());
+}
+
+// ---------------- 输入历史（消息栏按 ↑ 加载上一条自己发的消息） ----------------
+// 取自当前聊天区里已加载的自己发出的普通消息（原文按 talk key 记录在 selfTalkTexts，
+// 避免链接被渲染成胶囊后取 textContent 丢失原 URL）。浏览历史时保存草稿，↓ 可回到草稿。
+const msgHistory = { items: [], index: -1, draft: '' };
+const selfTalkTexts = new Map();   // talk.key -> 自己发的普通消息原文
+
+function resetMsgHistory() {
+    msgHistory.items = [];
+    msgHistory.index = -1;
+    msgHistory.draft = '';
+}
+function rememberSelfTalkText(m) {
+    if (!m || !m.self || m.type !== 'message' || !m.key) return;
+    const txt = String(m.message == null ? '' : m.message);
+    if (txt.trim()) selfTalkTexts.set(m.key, txt);
+}
+function collectOwnMessageHistory() {
+    const box = $('talks');
+    if (!box) return [];
+    const dmName = (S.dmTarget && S.dmTarget.name) ? String(S.dmTarget.name) : '';
+    const out = [];
+    for (const el of box.querySelectorAll('.talk.self')) {
+        if (el.classList.contains('system') || el.classList.contains('room-sep') || el.classList.contains('date-sep') || el.classList.contains('me')) continue;
+        const bubble = el.querySelector('.bubble');
+        if (!bubble) continue;
+        const isDm = el.classList.contains('dm');
+        // 私聊时只回自己的私聊对象的消息；普通模式下不把私聊内容带进公共发言
+        if (dmName) {
+            if (!isDm) continue;
+            const toEl = el.querySelector('.dmto');
+            if (toEl && !String(toEl.textContent || '').includes('@' + dmName)) continue;
+        } else if (isDm) continue;
+        const key = (el.dataset && el.dataset.key) || '';
+        const txt = (key && selfTalkTexts.has(key)) ? selfTalkTexts.get(key) : String(bubble.textContent || '');
+        const text = String(txt == null ? '' : txt);
+        if (!text.trim()) continue;
+        if (out.length && out[out.length - 1] === text) continue;   // 连续重复只保留一条
+        out.push(text);
+    }
+    return out.slice(-200);
+}
+function setComposerHistoryValue(inp, text) {
+    inp.value = String(text == null ? '' : text);
+    const pos = inp.value.length;
+    try { inp.focus(); inp.setSelectionRange(pos, pos); } catch { /* 忽略 */ }
+    hideMentionPopup();
+    autoGrowComposer();
+}
+/** 按 ↑：装载更上面一条自己的消息；返回 true 表示已处理（调用方要 preventDefault） */
+function composerHistoryUp() {
+    const inp = $('msgInput');
+    if (!inp) return false;
+    if (msgHistory.index === -1) {
+        const items = collectOwnMessageHistory();
+        if (!items.length) return false;
+        msgHistory.items = items;
+        msgHistory.draft = inp.value;
+        msgHistory.index = items.length - 1;
+    } else if (msgHistory.index > 0) {
+        msgHistory.index--;
+    }
+    setComposerHistoryValue(inp, msgHistory.items[msgHistory.index]);
+    return true;
+}
+/** 按 ↓：回到较新的历史消息；从最新一条继续 ↓ 恢复草稿并退出浏览 */
+function composerHistoryDown() {
+    if (msgHistory.index === -1) return false;
+    const inp = $('msgInput');
+    if (!inp) return false;
+    if (msgHistory.index < msgHistory.items.length - 1) {
+        msgHistory.index++;
+        setComposerHistoryValue(inp, msgHistory.items[msgHistory.index]);
+    } else {
+        const draft = msgHistory.draft || '';
+        msgHistory.index = -1;
+        msgHistory.draft = '';
+        msgHistory.items = [];
+        setComposerHistoryValue(inp, draft);
+    }
+    return true;
+}
+/** 光标在第一行（不含多行文本的后续行）或正在浏览历史时，↑ 才用于历史；否则保留光标移动 */
+function canStartComposerHistory(inp) {
+    if (msgHistory.index !== -1) return true;
+    if (!inp) return false;
+    if (inp.selectionStart !== inp.selectionEnd) return false;
+    if (!inp.value) return true;
+    return !inp.value.slice(0, inp.selectionStart).includes('\n');
+}
+
+/** 只重置当前聊天显示（换房刷新 / 切账号时都复用），保留账号状态与其它面板 */
+function resetTalkViewOnly() {
+    clearRoomLoading();
+    S.histSeq++;
+    S.seenTalkKeys = new Set();
+    S.oldestTs = 0;
+    S.olderCursor = null;
+    S.hasMore = false;
+    S.loadingOlder = false;
+    S.showRoomSwitchHistory = false;
+    S.historyReady = false;
+    S.unreadNew = 0;
+    S.stickBottom = true;
+    S.pendingTalks = [];
+    S.talkStatuses = {};
+    selfTalkTexts.clear();
+    resetMsgHistory();
+    const talks = $('talks'); if (talks) talks.innerHTML = '';
+    updateChatNewBtn();
+    updateLoadOlderBtn();
+}
+function resetViewState() {
+    S.state = null;
+    resetTalkViewOnly();
+    S.hostEditing = null;
+    S.hostSaving = false;
+    clearDmTarget();
+    const ailog = $('ailog'); if (ailog) ailog.innerHTML = '';
+    const thought = $('thought'); if (thought) thought.textContent = '💭 等待思考...';
+    const roomInfo = $('roomInfo');
+    if (roomInfo) roomInfo.innerHTML = '<div class="side-title">房间</div><div class="hint">未连接</div>';
+    updateTraysSummary();
+}
+let streamSeq = 0;
+function connectStream(id) {
+    if (S.es) { try { S.es.close(); } catch { /* 忽略 */ } S.es = null; }
+    resetViewState();
+    const seq = ++streamSeq;
+    const es = new EventSource('/api/stream?account=' + encodeURIComponent(id));
+    S.es = es;
+    const mine = () => seq === streamSeq && S.accountId === id;
+    es.addEventListener('state', ev => {
+        if (!mine()) return;
+        try { onState(JSON.parse(ev.data)); } catch (e) { console.warn('state 解析失败', e); }
+    });
+    es.addEventListener('talk', ev => {
+        if (!mine()) return;
+        try { onTalkEvent(JSON.parse(ev.data)); } catch (e) { console.warn('talk 解析失败', e); }
+    });
+    es.addEventListener('talk-status', ev => {
+        if (!mine()) return;
+        try { onTalkStatus(JSON.parse(ev.data)); } catch (e) { console.warn('talk-status 解析失败', e); }
+    });
+    es.addEventListener('logback', ev => {
+        if (!mine()) return;
+        try {
+            const arr = JSON.parse(ev.data) || [];
+            const ailog = $('ailog');
+            if (ailog) { ailog.innerHTML = ''; for (const l of arr) appendLogLine(l && l.line, l && l.t); }
+            updateTraysSummary();
+        } catch { /* 忽略 */ }
+    });
+    es.addEventListener('log', ev => {
+        if (!mine()) return;
+        try { const d = JSON.parse(ev.data); appendLogLine(d && d.line, d && d.t); } catch { /* 忽略 */ }
+    });
+    es.addEventListener('thought', ev => {
+        if (!mine()) return;
+        try {
+            const d = JSON.parse(ev.data);
+            const el = $('thought');
+            if (el) el.textContent = '💭 ' + String((d && d.text) || '');
+            updateTraysSummary();
+        } catch { /* 忽略 */ }
+    });
+    es.addEventListener('room', ev => {
+        if (!mine()) return;
+        let info = null;
+        try { info = JSON.parse(ev.data); } catch { /* 忽略 */ }
+        const accItem = accountById(id);
+        if (accItem && info) {
+            accItem.roomId = String(info.key || info.id || '');
+            accItem.roomName = info.name || '';
+            accItem.inRoom = true;
+        }
+        // 只有同一账号真的换房才显示「已切换至房间【…】」；首次进房/重进同一房间仅显示历史加载占位
+        resetTalkViewOnly();
+        const rl = {
+            accountId: id,
+            token: ++S.roomLoadSeq,
+            name: (info && info.name) || '',
+            switchId: (info && info.switchId) || '',
+            switched: !!(info && (info.switchId || info.switched)),
+            done: false,
+            timer: null
+        };
+        S.roomLoading = rl;
+        renderRoomSwitchPlaceholder(rl);
+        rl.timer = setTimeout(() => {
+            if (S.roomLoading === rl && !rl.done) finishRoomHistoryLoad(rl);
+        }, 5500);
+        refreshState();
+    });
+    es.addEventListener('history-done', ev => {
+        if (!mine()) return;
+        const rl = S.roomLoading;
+        if (rl) {
+            if (!rl.done) finishRoomHistoryLoad(rl);
+            return;
+        }
+        // 没有换房占位（例如页面/账号在进房门控开始后才连上 SSE）：重新同步一次当前房间历史，
+        // 确保历史加载完后补写的「自己加入了房间」位置标记按正确顺序显示出来
+        const pending = S.pendingTalks.slice();
+        resetTalkViewOnly();
+        S.pendingTalks = pending;
+        loadHistory(id, seq, 300);
+    });
+    es.addEventListener('history', ev => {
+        if (!mine()) return;
+        // 进房后自动加载了房间历史（room.talks / socket rewind），重载当前房间记录（保留期间缓冲的新消息）
+        const pending = S.pendingTalks.slice();
+        resetTalkViewOnly();
+        S.pendingTalks = pending;
+        loadHistory(id, seq, 300);
+    });
+    es.addEventListener('accounts', ev => {
+        try {
+            const arr = JSON.parse(ev.data);
+            if (!Array.isArray(arr)) return;
+            applyAccounts(arr);
+            const cur = accountById(S.accountId);
+            if (cur && Number(cur.unread) > 0) markAccountRead(S.accountId);
+        } catch { /* 忽略 */ }
+    });
+    es.onerror = () => { /* EventSource 会自动重连 */ };
+    loadHistory(id, seq, 300);
+}
+function clearRoomLoading() {
+    const rl = S.roomLoading;
+    if (rl && rl.timer) { clearTimeout(rl.timer); rl.timer = null; }
+    S.roomLoading = null;
+}
+function renderRoomSwitchPlaceholder(rl) {
+    const box = $('talks');
+    if (!box) return;
+    // 只有真正的换房才显示醒目的房间分隔；重进同一房间/首次进房不显示
+    if (rl && rl.switched) {
+        const sep = document.createElement('div');
+        sep.className = 'talk room-sep';
+        sep.dataset.roomLoading = 'sep';
+        const line = document.createElement('div');
+        line.className = 'room-sep-line';
+        line.textContent = '已切换至房间【' + (rl.name || '房间') + '】';
+        sep.appendChild(line);
+        box.appendChild(sep);
+    }
+    const load = document.createElement('div');
+    load.className = 'talk history-loading';
+    load.dataset.roomLoading = 'loading';
+    const ll = document.createElement('div');
+    ll.className = 'history-loading-line';
+    ll.textContent = '房间历史记录加载中…';
+    load.appendChild(ll);
+    box.appendChild(load);
+    S.stickBottom = true;
+    box.scrollTop = box.scrollHeight;
+    updateLoadOlderBtn();
+}
+function finishRoomHistoryLoad(rl) {
+    if (!rl || rl.done) return;
+    rl.done = true;
+    if (rl.timer) { clearTimeout(rl.timer); rl.timer = null; }
+    loadHistory(rl.accountId, streamSeq, 300, { roomLoading: rl });
+}
+async function loadHistory(id, seq, limit, opts) {
+    const rl = opts && opts.roomLoading ? opts.roomLoading : null;
+    const hseq = ++S.histSeq;
+    const r = await apiGet('/api/history?account=' + encodeURIComponent(id) + '&limit=' + (limit || 100));
+    if (hseq !== S.histSeq || seq !== streamSeq || S.accountId !== id) return;
+    if (rl && S.roomLoading !== rl) return;
+    const talks = $('talks');
+    if (rl && talks) {
+        const loadingEl = talks.querySelector('[data-room-loading="loading"]');
+        if (loadingEl) {
+            if (!(r && r.ok && Array.isArray(r.items))) {
+                const ll = loadingEl.querySelector('.history-loading-line');
+                if (ll) ll.textContent = '房间历史记录加载失败，继续显示最新消息';
+                loadingEl.classList.add('failed');
+            } else {
+                loadingEl.remove();
+            }
+        }
+    }
+    if (r && r.ok && Array.isArray(r.items)) {
+        const skipId = rl && rl.switchId ? String(rl.switchId) : '';
+        // 账号切换/首次加载/重进同一房间时，不展示历史记录里旧的「已切换至房间」分隔；
+        // 只有本次确实是同一账号从旧房间换到新房间（rl.switched）时才保留历史分隔。
+        const allowPersistedSwitch = !!(rl && rl.switched);
+        S.showRoomSwitchHistory = allowPersistedSwitch;
+        for (const it of r.items) {
+            if (it && it.type === 'room-switch' && !allowPersistedSwitch) continue;
+            if (skipId && it && String(it.id || '') === skipId) continue;
+            const m = fromHistoryItem(it);
+            if (!m || S.seenTalkKeys.has(m.key)) continue;
+            S.seenTalkKeys.add(m.key);
+            rememberSelfTalkText(m);
+            if (talks) talks.appendChild(renderTalkNode(m));
+        }
+        refreshDateSeparators(talks);
+        S.oldestTs = Number(r.oldestTs) || 0;
+        S.olderCursor = r.beforeIdx != null && Number.isFinite(Number(r.beforeIdx)) ? Number(r.beforeIdx) : null;
+        S.hasMore = !!r.hasMore;
+        recolorChatNames();
+        scrollTalksToBottom(true);
+    }
+    if (rl && S.roomLoading === rl) {
+        if (rl.timer) { clearTimeout(rl.timer); rl.timer = null; }
+        S.roomLoading = null;
+    }
+    S.historyReady = true;
+    updateLoadOlderBtn();
+    const queued = S.pendingTalks.splice(0);
+    for (const t of queued) addLiveTalk(t);
+}
+function refreshState() {
+    if (!S.accountId) return;
+    apiGet(accountUrl('/api/state')).then(st => { if (st && st.ok !== false && st.id) onState(st); });
+}
+
+// ============================================================
+// 状态渲染（顶栏 / 房间 / 成员 / 房主）
+// ============================================================
+function onState(st) {
+    if (!st || (S.accountId && st.id && st.id !== S.accountId)) return;
+    S.state = st;
+    const mode = normMode(st.mode);
+    // 同步账号列表里的房间 / 状态 / 背景信息（供同步听同房判断、未读角标、背景切换使用）
+    const acctCached = accountById(st.id);
+    if (acctCached) {
+        acctCached.mode = mode;
+        acctCached.roomId = st.room ? String(st.room.id || '') : '';
+        acctCached.roomName = st.room ? String(st.room.name || '') : '';
+        acctCached.inRoom = !!st.room;
+        if (st.background) acctCached.background = st.background;
+        acctCached.np = st.room ? (st.room.np || null) : null;
+    }
+    const isBot = st.type === 'bot';
+    const profileName = (st.profile && st.profile.name) || (st.account && st.account.name) || st.label || '未登录';
+    const pn = $('profileName');
+    if (pn) {
+        pn.textContent = profileName;
+        const tc = String((st.profile && st.profile.tripcode) || '');
+        if (tc) {
+            const tcEl = document.createElement('span');
+            tcEl.className = 'ptc';
+            tcEl.textContent = ' #' + tc;
+            tcEl.title = 'Tripcode：' + tc;
+            pn.appendChild(tcEl);
+        }
+        pn.title = profileName + (tc ? ' · Tripcode：' + tc : '') + (isNarrowChatBar() ? ' · 点击展开/收起账号栏' : '');
+        pn.style.color = (st.profile && st.profile.color) || '';
+        syncMobileRailUi();
+    }
+    // 聊天区背景（仅当前查看账号生效；切换账号时跟随各自设置）
+    if (st.id === S.accountId) {
+        const bgAcc = acctCached || { id: st.id, label: st.label, name: st.account && st.account.name };
+        applyChatBackground(st.background || (bgAcc && bgAcc.background), bgAcc);
+    }
+    const dot = $('dot');
+    if (dot) {
+        dot.className = 'st-' + mode + ((mode === 'online' || mode === 'half') && st.poll && st.poll.status === 'yellow' ? ' st-warn' : ((mode === 'online' || mode === 'half') && st.poll && st.poll.status === 'red' ? ' st-bad' : ''));
+        dot.title = '状态：' + (MODE_LABEL[mode] || mode) + (st.poll && st.poll.lastError ? ' · ' + st.poll.lastError : '');
+    }
+    const rn = $('roomName');
+    if (rn && !hostEditingIn(rn)) renderTopRoom(st);
+    const hint = $('acctModeHint');
+    if (hint) {
+        const bits = ['状态：' + (MODE_LABEL[mode] || mode)];
+        if (mode === 'offline') {
+            bits.push('已停止轮询并离房');
+        } else if (mode === 'full') {
+            bits.push('已停止轮询 / 实时连接（不保活、不收发消息）');
+            bits.push(st.inRoom || st.room ? '停留在房间，等待被挤出或踢出' : '未在房间');
+        } else {
+            bits.push(st.loggedIn || (st.poll && st.poll.loggedIn) ? '已登录' : '未登录');
+            bits.push(st.inRoom ? '在房间' : '未进房');
+            bits.push(mode === 'half' ? '保活并收发消息，只记录不触发 AI / 音乐 / 指令' : '完整运行');
+        }
+        if (st.type === 'bot' && !(st.ai && st.ai.enabled)) bits.push('AI引擎已关（定时播报仍有效）');
+        if ((mode === 'online' || mode === 'half') && st.poll && st.poll.lastError) bits.push('最近错误：' + st.poll.lastError);
+        hint.textContent = bits.join(' · ');
+    }
+
+    // ---- 仅 bot 账号显示的控制按钮 ----
+    const botCtl = $('botControls');
+    if (botCtl) botCtl.style.display = isBot ? '' : 'none';
+    const aiViews = $('aiViews');
+    if (aiViews) aiViews.style.display = isBot ? '' : 'none';
+    const clearBtn = $('btnClear');
+    if (clearBtn) clearBtn.style.display = isBot ? '' : 'none';
+    if (isBot) {
+        const aiOn = !!(st.ai && st.ai.enabled);
+        const bAi = $('btnAI');
+        if (bAi) { bAi.textContent = 'AI 引擎: ' + (aiOn ? '开' : '关'); bAi.className = aiOn ? 'on' : 'off'; bAi.title = 'AI 引擎开关（关闭后仍会记录聊天与执行定时播报）'; }
+        const bAuto = $('btnAutoSend');
+        const autoOn = !!(st.ai && st.ai.autoSend);
+        if (bAuto) { bAuto.textContent = '自动回复: ' + (autoOn ? '开' : '关'); bAuto.className = autoOn ? 'on' : 'off'; bAuto.title = '是否自动调用 AI 回复消息'; }
+    }
+    // 轻言轻语（loudness=3 小声样式）：bot 与聊天账号都常显输入框左下角的「轻」透明方块，点击切换开/关并亮起
+    {
+        const bMe = $('btnMeMode');
+        const meOn = isBot ? !!(st.ai && st.ai.meMode !== false) : !!(st.ai && st.ai.meMode === true);
+        if (bMe) {
+            bMe.classList.toggle('on', meOn);
+            bMe.style.display = '';
+            bMe.disabled = false;
+            bMe.title = meOn ? '轻言轻语：开启中（点击关闭；发送消息使用轻言轻语小声样式）' : '轻言轻语：已关闭（点击开启小声样式）';
+            bMe.setAttribute('aria-pressed', meOn ? 'true' : 'false');
+            bMe.setAttribute('aria-label', '轻言轻语：' + (meOn ? '已开启' : '已关闭'));
+        }
+        const meWrap = $('composerInputWrap');
+        if (meWrap) {
+            meWrap.classList.toggle('me-on', meOn);
+            meWrap.classList.toggle('has-me-btn', true);
+        }
+    }
+    const leaveBtn = $('btnLeave');
+    if (leaveBtn) {
+        leaveBtn.textContent = st.room ? (mode === 'full' ? '全静默中（不可操作）' : '离开房间') : (mode === 'full' ? '全静默中（再上线后操作）' : '未在房间');
+        leaveBtn.disabled = mode === 'offline' || mode === 'full' || !st.room;
+    }
+
+    if (!hostEditingIn($('roomInfo'))) renderRoomInfo(st);
+    renderHostOptions(st);
+    renderMembers(st);
+    recolorChatNames();
+    updateNpBar();
+    renderMusicDrawerFromState();
+    updateHistoryMeta();
+    if (mentionState.open) updateMentionPopup();
+    // 正在查看该账号时清除未读角标
+    if (st.id === S.accountId && Number(st.unread) > 0) markAccountRead(st.id);
+}
+
+function hostEditingIn(container) {
+    return !!(S.hostEditing && S.hostEditing.el && container && container.contains(S.hostEditing.el));
+}
+
+function renderTopRoom(st) {
+    const rn = $('roomName');
+    if (!rn) return;
+    if (!st.room) {
+        const mode = normMode(st.mode);
+        rn.textContent = mode === 'offline' ? '已下线' : (mode === 'full' ? '全静默（未在房间）' : '未在房间');
+        return;
+    }
+    const r = st.room;
+    const nameText = esc(r.name || r.id || '');
+    const countText = esc(r.total) + '/' + esc(r.limit);
+    if (r.selfIsHost) {
+        rn.innerHTML = '房间：<span class="top-host-edit top-rname" data-host-edit="name" title="双击修改房间名">' + nameText + '</span> ' +
+            '<span class="top-host-edit top-rcount" data-host-edit="limit" title="双击修改人数上限（2–50）">(' + countText + ')</span>';
+    } else {
+        rn.innerHTML = '房间：<b>' + nameText + '</b> <span style="color:var(--muted)">(' + countText + ')</span>';
+    }
+}
+
+function renderRoomInfo(st) {
+    const box = $('roomInfo');
+    if (!box) return;
+    if (!st.room) {
+        const mode = normMode(st.mode);
+        let extra = '';
+        if (mode === 'offline') extra = '账号已下线：停止轮询并离开房间，右键左侧头像可重新上线。';
+        else if (mode === 'full') extra = '账号处于全静默：已停止轮询与实时连接（不保活、不收发消息），不会主动退房，等待被挤出或踢出。';
+        else if (mode === 'half') extra = '账号处于半静默：保活并收发消息（只记录，不触发 AI / 音乐 / 指令）；尚未进入房间。';
+        else if (st.targetRoom && (st.targetRoom.id || st.targetRoom.name)) extra = '未在房间。目标房间：' + (st.targetRoom.name || st.targetRoom.id) + '（自动进房中…）';
+        else extra = '尚未设置目标房间，可在「⚙ 配置 → 账号」中填写房间 ID。';
+        box.innerHTML = '<div class="side-title">房间</div><div class="hint">' + esc(extra) + '</div>';
+        return;
+    }
+    const r = st.room;
+    const host = r.host || {};
+    const hostColor = host.color || '#fbbf24';
+    const isHost = !!r.selfIsHost;
+    const descText = r.description || '';
+    let descHtml = '';
+    if (descText || isHost) {
+        descHtml = '<div class="rdesc' + (isHost ? ' host-edit' : '') + (descText ? '' : ' empty') + '"' +
+            (isHost ? ' data-host-edit="description" title="双击修改房间简介"' : '') + '>' +
+            esc(descText || '（无简介，双击添加）') + '</div>';
+    }
+    box.innerHTML =
+        '<div class="side-title">房间</div>' +
+        '<div class="rname">' + (isHost
+            ? '<span class="host-edit" data-host-edit="name" title="双击修改房间名">' + esc(r.name || r.id || '') + '</span>'
+            : esc(r.name || r.id || '')) + '</div>' +
+        descHtml +
+        '<div class="hostline">房主：<b style="color:' + esc(hostColor) + '">' + esc(host.name || '未知') + '</b>' + (isHost ? ' <span style="color:var(--ok)">（你）</span>' : '') + '</div>' +
+        '<div class="rline' + (isHost ? ' host-edit' : '') + '"' + (isHost ? ' data-host-edit="limit" title="双击修改人数上限（2–50）"' : '') + '>人数：' + esc(r.total) + ' / ' + esc(r.limit) + '</div>' +
+        (isHost ? '<div class="hint host-tip">👑 你是房主：双击房间名、人数或简介即可修改</div>' : '');
+}
+function beginHostEdit(kind, targetEl) {
+    const st = S.state;
+    if (!st || !st.room || !st.room.selfIsHost) return;
+    if (S.hostEditing || S.hostSaving) {
+        if (S.hostSaving) toast('正在保存房间设置，请稍候…');
+        return;
+    }
+    let target = null;
+    if (targetEl) target = targetEl.closest ? targetEl.closest('[data-host-edit="' + kind + '"]') : null;
+    else {
+        const box = $('roomInfo');
+        target = box ? box.querySelector('[data-host-edit="' + kind + '"]') : null;
+    }
+    if (!target) return;
+    const room = st.room;
+    const edit = { kind, accountId: S.accountId, el: null };
+    const input = document.createElement(kind === 'description' ? 'textarea' : 'input');
+    input.className = 'host-inline-input';
+    if (kind === 'name') {
+        input.type = 'text';
+        input.value = room.name || '';
+        input.maxLength = 20;
+        input.placeholder = '房间名';
+        input.title = 'Enter 保存 · Esc 取消';
+    } else if (kind === 'limit') {
+        input.type = 'number';
+        input.value = String(room.limit != null ? room.limit : '');
+        input.min = 2; input.max = 50; input.step = 1;
+        input.title = '人数上限 2–50 · Enter 保存 · Esc 取消';
+    } else if (kind === 'description') {
+        input.value = room.description || '';
+        input.maxLength = 1000;
+        input.rows = 4;
+        input.placeholder = '房间简介（可留空）';
+        input.title = 'Ctrl+Enter 保存 · Esc 取消';
+        input.classList.add('host-inline-textarea');
+    } else return;
+    edit.el = input;
+    S.hostEditing = edit;
+    target.textContent = '';
+    target.classList.add('editing');
+    target.appendChild(input);
+    let done = false;
+    const finish = async (save) => {
+        if (done) return;
+        done = true;
+        const raw = input.value;
+        if (S.accountId !== edit.accountId) {
+            if (S.hostEditing === edit) S.hostEditing = null;
+            return;
+        }
+        if (S.hostEditing === edit) S.hostEditing = null;
+        renderTopRoom(S.state);
+        renderRoomInfo(S.state);
+        if (save) await saveHostSettings(kind, raw);
+    };
+    input.addEventListener('keydown', ev => {
+        ev.stopPropagation();
+        if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+        else if (ev.key === 'Enter' && (kind !== 'description' || ev.ctrlKey || ev.metaKey)) {
+            ev.preventDefault(); finish(true);
+        }
+    });
+    input.addEventListener('blur', () => { finish(true); });
+    input.addEventListener('dblclick', ev => ev.stopPropagation());
+    try { input.focus(); if (kind !== 'description') input.select(); } catch { /* 忽略 */ }
+}
+
+// ============================================================
+// 在线成员 / 房主操作
+// ============================================================
+async function memberAction(action, name) {
+    if (!name) return;
+    const label = action === 'kick' ? '踢出房间' : action === 'ban' ? '封禁' : action === 'host' ? '转让房主给' : action === 'unban' ? '解封' : action;
+    if (action === 'kick' || action === 'ban' || action === 'host') {
+        if (!(await uiConfirm('确定把「' + name + '」' + label + '？', { title: '成员操作', okText: label, danger: action !== 'host' }))) return;
+    }
+    post('/api/mod', { action, name, accountId: S.accountId }).then(r => {
+        if (!r.ok) { toast('操作失败：' + (r.error || '')); return; }
+        toast('已执行：' + label + ' ' + name);
+        setTimeout(refreshState, 800);
+    });
+}
+function copyText(text) {
+    const t = String(text || '');
+    if (!t) return;
+    const done = () => toast('已复制：' + t);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(t).then(done).catch(() => { fallbackCopy(t); done(); });
+    } else { fallbackCopy(t); done(); }
+}
+function fallbackCopy(t) {
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    } catch { /* 忽略 */ }
+}
+/** 房主原版功能（与 DRRR 设置面板一致）：隐藏早期消息 / DJ 模式 / 限制敲门 */
+function renderHostOptions(st) {
+    const box = $('hostOptions');
+    if (!box) return;
+    const room = st && st.room;
+    const isHost = !!(room && room.selfIsHost);
+    box.style.display = isHost ? '' : 'none';
+    if (!isHost) return;
+    const dj = $('hostOptDj'), knock = $('hostOptKnock'), hide = $('hostOptHideEarly');
+    const busy = !!S.hostSaving;
+    if (dj) { dj.checked = !!(room.djMode ?? room.dj_mode); dj.disabled = busy; }
+    if (knock) { knock.checked = !!(room.knockLimited ?? room.knock_limit ?? room.knockLimit); knock.disabled = busy; }
+    if (hide) hide.disabled = busy;
+}
+
+function renderMembers(st) {
+    const box = $('users');
+    if (!box) return;
+    box.innerHTML = '';
+    const room = st.room;
+    const users = (room && room.users) || [];
+    const host = room && room.host;
+    const selfId = st.profile && st.profile.id;
+    const canManage = !!(room && room.selfIsHost);
+    const cnt = $('memberCount');
+    if (cnt) cnt.textContent = room ? (users.length + ' 人') : '';
+    if (!room) {
+        const e = document.createElement('div');
+        e.className = 'hint';
+        e.style.padding = '6px 8px';
+        e.textContent = st.mode === 'offline' ? '账号已下线' : '尚未进入房间';
+        box.appendChild(e);
+        return;
+    }
+    if (!canManage) {
+        const note = document.createElement('div');
+        note.className = 'hint';
+        note.style.padding = '4px 8px';
+        note.textContent = '当前不是房主，只能查看成员（踢人 / 封禁 / 转让需要房主权限）';
+        box.appendChild(note);
+    }
+    if (!users.length) {
+        const e = document.createElement('div');
+        e.className = 'hint';
+        e.style.padding = '6px 8px';
+        e.textContent = '还没有成员信息，等下一次轮询会自动同步';
+        box.appendChild(e);
+        return;
+    }
+    for (const u of users) {
+        const row = document.createElement('div');
+        row.className = 'userrow';
+        row.style.color = u.color || '';
+        const memberKey = u.id || u.name;
+        if (canManage && S.selectedMember && S.selectedMember === memberKey) row.classList.add('selected');
+        const nm = document.createElement('span');
+        nm.className = 'uname';
+        nm.textContent = u.name || u.id;
+        nm.style.color = u.color || '';
+        nm.title = (u.name || '') + (u.id ? '\nID: ' + u.id : '');
+        if (canManage) {
+            nm.classList.add('tap-select');
+            nm.onclick = (ev) => {
+                ev.stopPropagation();
+                if (!isMobileSideLayout()) return;
+                const wasSelected = row.classList.contains('selected');
+                box.querySelectorAll('.userrow.selected').forEach(r => r.classList.remove('selected'));
+                if (wasSelected) {
+                    S.selectedMember = null;
+                } else {
+                    row.classList.add('selected');
+                    S.selectedMember = memberKey;
+                }
+            };
+        }
+        row.appendChild(nm);
+        if (u.tripcode) {
+            const t = document.createElement('span');
+            t.className = 'dev tc';
+            t.textContent = '#' + u.tripcode;
+            t.title = 'Tripcode：' + u.tripcode;
+            row.appendChild(t);
+        }
+        const isHost = host && (host.id === u.id || (host.name && host.name === u.name));
+        if (isHost) {
+            const tag = document.createElement('span');
+            tag.className = 'tag';
+            tag.textContent = '房主';
+            row.appendChild(tag);
+        }
+        const dev = deviceText(u.device);
+        if (dev) {
+            const d = document.createElement('span');
+            d.className = 'udev';
+            d.textContent = dev;
+            d.title = '设备：' + dev;
+            row.appendChild(d);
+        }
+        const isSelf = !!(selfId && u.id === selfId) || !!(st.profile && st.profile.name && st.profile.name === u.name);
+        if (canManage && !isSelf && u.id) {
+            const ops = document.createElement('span');
+            ops.className = 'ops';
+            const mk = (text, cls, title, fn) => {
+                const b = document.createElement('button');
+                b.type = 'button'; b.textContent = text; if (cls) b.className = cls; b.title = title || '';
+                b.onclick = (ev) => { ev.stopPropagation(); fn(); };
+                return b;
+            };
+            ops.appendChild(mk('tc', 'op-tc', '复制该成员的 Tripcode', () => {
+                if (!u.tripcode) { toast('该成员没有 Tripcode'); return; }
+                copyText(u.tripcode);
+            }));
+            ops.appendChild(mk('踢', 'danger', '踢出房间', () => memberAction('kick', u.name)));
+            ops.appendChild(mk('封', 'danger', '封禁', () => memberAction('ban', u.name)));
+            ops.appendChild(mk('转', 'op-green', '转让房主（绿色“转”）', () => memberAction('host', u.name)));
+            row.appendChild(ops);
+        }
+        box.appendChild(row);
+    }
+}
+/** 与 CSS 手机端断点保持一致：窄屏或触屏（粗指针） */
+function isMobileSideLayout() {
+    try { return window.matchMedia('(max-width: 760px), (max-width: 960px) and (pointer: coarse)').matches; }
+    catch { return false; }
+}
+
+
+// ============================================================
+// 聊天内容渲染
+// ============================================================
+const DEVICE_MAP = {
+    bot: ['🔧', '机器人'], desktop: ['💻', '电脑'], mobile: ['📱', '手机'], tablet: ['📱', '平板'],
+    tv: ['📺', '电视'], console: ['🎮', '游戏机'], glass: ['🥽', '眼镜'], watch: ['⌚', '手表']
+};
+function deviceText(d) {
+    if (!d) return '';
+    const v = DEVICE_MAP[d];
+    return v ? v[0] + ' ' + v[1] : String(d);
+}
+/** 聊天里设备只显示图标（不写文字名），完整名称放在 title 悬浮提示 */
+function deviceIcon(d) {
+    if (!d) return '';
+    const v = DEVICE_MAP[d];
+    return v ? v[0] : '🔌';
+}
+function fmtTalkTime(ts, fallback) {
+    if (Number(ts) > 0) {
+        try {
+            return new Date(Number(ts)).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+        } catch { /* 忽略 */ }
+    }
+    return fallback || '';
+}
+/** 日期键：按本地时区 YYYY-MM-DD（用于跨天分隔与导出） */
+function dayKeyOfTs(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+/** 界面/导出用中文日期：2026年12月21日 */
+function fmtChatDate(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日';
+}
+function renderDateSep(ts) {
+    const el = document.createElement('div');
+    el.className = 'talk date-sep';
+    el.dataset.date = dayKeyOfTs(ts);
+    const line = document.createElement('span');
+    line.className = 'date-sep-line';
+    line.textContent = fmtChatDate(ts) || String(el.dataset.date || '');
+    el.appendChild(line);
+    return el;
+}
+/** 依据聊天区里各条消息的时间戳重排居中的日期分隔（跨天 / 每天首条前显示） */
+function refreshDateSeparators(box) {
+    if (!box) return;
+    Array.from(box.children).forEach(n => { if (n.classList && n.classList.contains('date-sep')) n.remove(); });
+    let prevKey = '';
+    for (const node of Array.from(box.children)) {
+        const ts = Number(node.dataset && node.dataset.ts) || 0;
+        const key = dayKeyOfTs(ts);
+        if (!key) continue;
+        if (key !== prevKey) {
+            box.insertBefore(renderDateSep(ts), node);
+            prevKey = key;
+        }
+    }
+}
+function colorForUser(from, fallbackName) {
+    const st = S.state;
+    const byId = (st && st.colors && st.colors.byId) || {};
+    const byName = (st && st.colors && st.colors.byName) || {};
+    // 以「成员列表」同一份颜色表（byId/byName）为准，保证聊天框与成员列表一致；
+    // 只有当该用户尚未出现在房间颜色表里时，才退回消息自带的颜色。
+    const uid = from && from.id ? String(from.id).toLowerCase() : '';
+    if (uid && byId[uid]) return byId[uid];
+    const nm = String((from && from.name) || fallbackName || '').toLowerCase();
+    if (nm && byName[nm]) return byName[nm];
+    if (from && from.color) return from.color;
+    return '#c4b5fd';
+}
+function readableOn(hex) {
+    const h = String(hex || '').replace('#', '');
+    if (h.length !== 6) return '#fff';
+    const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+    if (![r, g, b].every(Number.isFinite)) return '#fff';
+    return ((0.299 * r + 0.587 * g + 0.114 * b) / 255) > 0.62 ? '#14121a' : '#fff';
+}
+/** 状态/成员颜色更新后，把已渲染的聊天名字颜色重新对齐成员列表 */
+function recolorChatNames() {
+    const box = $('talks');
+    if (!box) return;
+    for (const nm of box.querySelectorAll('.who .nm')) {
+        const from = {
+            id: nm.dataset.uid || '',
+            name: nm.dataset.name || '',
+            color: nm.dataset.fallbackColor || ''
+        };
+        nm.style.color = colorForUser(from, from.name);
+    }
+    for (const av of box.querySelectorAll('.msg-av')) {
+        const from = {
+            id: av.dataset.uid || '',
+            name: av.dataset.name || '',
+            color: av.dataset.fallbackColor || ''
+        };
+        const c = colorForUser(from, from.name);
+        // 私聊消息头像反色：文字色与背景色互换
+        const dmTalk = av.closest ? av.closest('.talk.dm') : null;
+        if (dmTalk) {
+            av.style.background = readableOn(c);
+            av.style.color = c;
+        } else {
+            av.style.background = c;
+            av.style.color = readableOn(c);
+        }
+    }
+}
+
+function trimUrlTail(raw) {
+    let url = String(raw || '');
+    const trailingPunct = '.,!?;:，。！？、；：';
+    const closingBrackets = '）】》」』”’';
+    let guard = 0;
+    while (url.length && guard++ < 200) {
+        const last = url[url.length - 1];
+        if (trailingPunct.includes(last) || closingBrackets.includes(last)) { url = url.slice(0, -1); continue; }
+        if (last === ')' && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) { url = url.slice(0, -1); continue; }
+        if (last === ']' && (url.match(/\[/g) || []).length < (url.match(/\]/g) || []).length) { url = url.slice(0, -1); continue; }
+        if (last === '}' && (url.match(/\{/g) || []).length < (url.match(/\}/g) || []).length) { url = url.slice(0, -1); continue; }
+        if (last === '>') {
+            const lt = url.lastIndexOf('<');
+            if (lt > url.lastIndexOf('http') && lt > url.lastIndexOf('www.')) { url = url.slice(0, -1); continue; }
+        }
+        break;
+    }
+    return url.trim();
+}
+function isImageUrl(rawUrl) {
+    try {
+        const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl) ? rawUrl : 'https://' + rawUrl);
+        if (/\.(?:png|jpe?g|gif|webp|bmp|avif|svg|jfif|heic)$/i.test(u.pathname)) return true;
+        if (/mmbiz_(?:gif|jpg|jpeg|png|webp)/i.test(u.pathname)) return true;
+        const imgTypes = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'svg', 'jfif', 'heic'];
+        for (const key of ['format', 'wx_fmt', 'fm', 'type', 'ext']) {
+            const val = (u.searchParams.get(key) || '').toLowerCase().replace(/^image\//, '');
+            if (imgTypes.includes(val)) return true;
+        }
+        return false;
+    } catch {
+        return /\.(?:png|jpe?g|gif|webp|bmp|avif|svg|jfif|heic)(?:[?#]|$)/i.test(rawUrl);
+    }
+}
+/** 把文本里的链接变成胶囊；图片链接内联显示缩略图（失败回退为胶囊） */
+function appendChatText(container, text) {
+    const re = /(https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+|www\.[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+)/gi;
+    let last = 0, m, imageCount = 0;
+    while ((m = re.exec(text))) {
+        const start = m.index;
+        if (start > last) container.append(document.createTextNode(text.slice(last, start)));
+        const raw = m[0];
+        const url = trimUrlTail(raw);
+        if (url) {
+            const href = /^www\./i.test(url) ? 'https://' + url : url;
+            let host = '链接';
+            try { host = new URL(href).hostname.replace(/^www\./i, '') || host; } catch { /* 忽略 */ }
+            const chip = (label) => {
+                const link = document.createElement('a');
+                link.className = 'chat-link chat-url-chip';
+                link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+                link.textContent = label; link.title = href;
+                return link;
+            };
+            const image = isImageUrl(url);
+            if (image && imageCount < 4) {
+                imageCount++;
+                const wrap = document.createElement('a');
+                wrap.className = 'chat-img-link';
+                wrap.href = href; wrap.target = '_blank'; wrap.rel = 'noopener noreferrer';
+                wrap.title = '点击打开原图';
+                const img = document.createElement('img');
+                img.className = 'chat-img';
+                img.src = href; img.alt = '图片'; img.loading = 'lazy'; img.decoding = 'async';
+                img.referrerPolicy = 'no-referrer';
+                img.addEventListener('error', () => {
+                    if (wrap.parentNode) wrap.replaceWith(chip('🖼 ' + host));
+                });
+                wrap.append(img);
+                container.append(wrap);
+            } else {
+                container.append(chip((image ? '🖼 ' : '🔗 ') + host));
+            }
+            const tail = raw.slice(url.length);
+            if (tail) container.append(document.createTextNode(tail));
+        } else {
+            container.append(document.createTextNode(raw));
+        }
+        last = start + raw.length;
+    }
+    if (last < text.length) container.append(document.createTextNode(text.slice(last)));
+}
+
+const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host']);
+function talkNameOf(v) {
+    if (!v) return '';
+    if (typeof v === 'string') return v.trim();
+    if (typeof v === 'object') return String(v.name || v.nickname || '').trim();
+    return '';
+}
+function talkMentionOf(name) {
+    const n = String(name || '').trim();
+    if (!n || n === '系统' || n === '?' || n === '有人') return '';
+    return '@' + n;
+}
+function talkPlaylistName(p) {
+    if (!p) return '';
+    if (typeof p === 'string') return p.trim();
+    return String(p.name || p.title || '').trim();
+}
+function talkMusicLabel(music) {
+    if (!music) return '';
+    if (typeof music === 'string') return music.trim();
+    let artist = music.artists ?? music.artist ?? music.ar;
+    if (Array.isArray(artist)) artist = artist.map(a => (typeof a === 'string' ? a : ((a && (a.name || a.nickname)) || ''))).filter(Boolean).join(' / ');
+    else if (artist && typeof artist === 'object') artist = artist.name || artist.nickname || '';
+    else artist = String(artist || '').trim();
+    const name = String(music.name || music.song || music.title || '').trim();
+    if (!name) return artist;
+    if (!artist || name.includes(artist)) return name;
+    return name + ' - ' + artist;
+}
+function talkMusicEventText(type, m) {
+    const label = talkMusicLabel(m.music);
+    const plName = talkPlaylistName(m.playlist);
+    const actor = talkNameOf(m.from);
+    const actorAt = talkMentionOf(actor) || '有人';
+    if (type === 'music') {
+        if (!label && !plName) return '';
+        return actorAt + ' 分享了' + (label ? '「' + label + '」' : '歌曲') + (plName ? '（来自「' + plName + '」）' : '');
+    }
+    if (type === 'playlist-add') {
+        if (!label && !plName) return '';
+        return actorAt + ' 把' + (label ? '「' + label + '」' : '歌曲') + '加入了' + (plName ? '「' + plName + '」' : '') + '播放队列';
+    }
+    if (type === 'playlist') {
+        if (!label && !plName) return '';
+        return actorAt + ' 分享了歌单「' + (plName || label) + '」';
+    }
+    return '';
+}
+function localizeTalkEventText(raw, m) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    const type = m.type || '';
+    const actor = talkNameOf(m.from);
+    const actorIsSystem = !actor || actor === '系统' || actor === '?';
+    const actorText = actorIsSystem ? '有人' : actor;
+    const actorAt = actorIsSystem ? '有人' : (talkMentionOf(actor) || actor);
+    const rawTarget = talkNameOf(m.to);
+    const target = rawTarget && rawTarget !== '系统' && rawTarget !== '?' ? rawTarget : '';
+    const label = talkMusicLabel(m.music);
+    const plName = talkPlaylistName(m.playlist);
+    const desc = String(m.description || '').trim();
+    const who = target || (!actorIsSystem ? actor : '') || '有人';
+    const whoAt = who === '有人' ? '有人' : '@' + who;
+
+    switch (s) {
+        case 'Someone is knocking the door.': return '🚪 有人 在敲门';
+        case '{1} logged in.': return '👉 ' + actorText + ' 加入了房间';
+        case '{1} logged out.': return '👈 ' + actorText + ' 离开了房间';
+        case '{1} timeout.': return '⏱️ ' + actorText + ' 连接超时';
+        case '{1} lost the connection.': return '⏱️ ' + who + ' 掉线了';
+        case '{1} is a new host.': return '👑 ' + actorText + ' 成为了新房主';
+        case '{1} set the room topic: {2}': return '📝 ' + actorAt + ' 修改了房间主题' + (desc ? '：' + desc : '');
+        case '{1} has rolled @{2}': return '🎲 ' + actorAt + ' 掷出了 @' + (target || '有人');
+        case '{1} was kicked.': return '👢 ' + whoAt + ' 被踢出了房间';
+        case '{1} was banned.': return '⛔ ' + whoAt + ' 被封禁';
+        case '{1} was unbanned.': return '✅ ' + whoAt + ' 被解封';
+        case 'Banned {1}.': return target ? '⛔ @' + target + ' 被封禁' : '⛔ 封禁了一名成员';
+        case 'Unbanned @{1}.': return target ? '✅ @' + target + ' 被解封' : '✅ 解封了一名成员';
+        case '{1} shared {2}': return actorAt + ' 分享了' + (label ? '「' + label + '」' : '歌曲');
+        case '{1} shared {2} from {3}': return actorAt + ' 分享了' + (label ? '「' + label + '」' : '歌曲') + (plName ? '（来自「' + plName + '」）' : '');
+        case '{1} added {2} to {3}': return actorAt + ' 把' + (label ? '「' + label + '」' : '歌曲') + '加入了' + (plName ? '「' + plName + '」' : '') + '播放队列';
+        case 'Song from play queue is missing information.': return '⚠️ 播放队列中的歌曲缺少信息';
+        case 'Queue Stopped. /skip to continue.': return '⏹️ 播放队列已停止（发送 /skip 继续）';
+        case 'Playlist finished': return '🎵 播放列表已结束';
+        case 'Skipped to next song.': return '⏭️ 已跳到下一首歌';
+        default: break;
+    }
+    if (/\{\d+\}/.test(s)) {
+        const args = [actorAt, target || label || desc || '…', plName || '…'];
+        return s.replace(/\{(\d+)\}/g, (x, n) => {
+            const v = args[Number(n) - 1];
+            return v != null && String(v).trim() ? String(v) : '…';
+        });
+    }
+    return s;
+}
+function finalizeTalkMessage(m) {
+    const type = m.type || 'message';
+    const fromName = talkNameOf(m.from);
+    // 换房分隔条：原样保留后端写入的「已切换至房间【…】」
+    if (type === 'room-switch') return String(m.message || '');
+    if (type === 'self-join') return String(m.message || '加入了房间');
+    if (type === 'message' || type === 'me') {
+        let text = m.message || '';
+        if (m.systemMe) return '';
+        if (m.url && !text.includes(m.url)) text = text ? text + ' ' + m.url : m.url;
+        return text;
+    }
+    const special = talkMusicEventText(type, m);
+    if (special) return special;
+    let text = localizeTalkEventText(m.message || '', m);
+    if (!text) {
+        if (type === 'join' && fromName) text = '👉 ' + fromName + ' 加入了房间';
+        else if (type === 'leave' && fromName) text = '👈 ' + fromName + ' 离开了房间';
+        else if (type === 'timeout' && fromName) text = '⏱️ ' + fromName + ' 连接超时';
+        else if (type === 'new-host' && fromName) text = '👑 ' + fromName + ' 成为了新房主';
+    }
+    return text;
+}
+function fromLiveTalk(t) {
+    const from = t.from && typeof t.from === 'object' ? t.from : (t.from ? { name: String(t.from) } : null);
+    let ts = Number(t.time) || Date.now();
+    if (ts > 0 && ts < 1e12) ts *= 1000; // 兼容秒级时间戳
+    let message = t.message != null ? String(t.message) : '';
+    if (t.type === 'me' && t.content && typeof t.content === 'string') message = t.content;
+    const key = t.id ? 'id:' + t.id : 'live:' + ts + ':' + ((from && (from.id || from.name)) || '') + ':' + message.slice(0, 40);
+    const m = {
+        key, id: t.id || '', ts, type: t.type || 'message', message, from, rawMessage: t.rawMessage || '',
+        systemMe: !!t.systemMe, self: !!t.self, to: t.to || '', toName: t.toName || '',
+        secret: !!t.secret || !!(t.to && t.to !== '' && t.type !== 'room-switch'),
+        loudness: t.loudness, device: t.device || (from && from.device) || '',
+        url: typeof t.url === 'string' ? t.url : '', music: t.music || null, playlist: t.playlist || null,
+        description: t.description || '',
+        intervals: Array.isArray(t.intervals) ? t.intervals : null
+    };
+    m.message = finalizeTalkMessage(m);
+    return m;
+}
+function fromHistoryItem(it) {
+    if (!it) return null;
+    let ts = Number(it.ts) || Date.now();
+    if (ts > 0 && ts < 1e12) ts *= 1000;
+    const from = it.from && typeof it.from === 'object' ? it.from : (it.from ? { name: String(it.from) } : null);
+    let message = it.message != null ? String(it.message) : '';
+    if (it.message == null && it.content) {
+        const c = String(it.content);
+        const mm = c.match(/^\[[^\]]*\]\s*[^:：]*[:：]\s?([\s\S]*)$/);
+        message = mm ? mm[1] : c;
+    }
+    const key = it.id ? 'id:' + it.id : 'h:' + (it.key || (ts + ':' + message.slice(0, 40)));
+    const m = {
+        key, id: it.id || '', ts, type: it.type || 'message', message, from, rawMessage: it.rawMessage || '',
+        systemMe: false, self: !!it.self, to: it.to || '', toName: it.toName || '',
+        secret: !!it.secret || !!(it.to && it.to !== '' && it.type !== 'room-switch'),
+        loudness: it.loudness, device: it.device || (from && from.device) || '',
+        url: typeof it.url === 'string' ? it.url : '', music: it.music || null, playlist: it.playlist || null,
+        description: it.description || ''
+    };
+    m.message = finalizeTalkMessage(m);
+    return m;
+}
+function renderTalkNode(m) {
+    const el = document.createElement('div');
+    el.dataset.ts = String(m.ts || 0);
+    el.dataset.key = m.key || '';
+
+    // 自己加入房间的位置标记（在房间历史之后、最新消息之前）
+    if (m.type === 'self-join') {
+        el.className = 'talk self-join';
+        const line = document.createElement('div');
+        line.className = 'self-join-line';
+        line.textContent = m.message || '加入了房间';
+        el.appendChild(line);
+        return el;
+    }
+
+    // 换房分隔：醒目的「已切换至房间【…】」（不属于系统消息，不参与普通灰条排版）
+    if (m.type === 'room-switch') {
+        el.className = 'talk room-sep';
+        const line = document.createElement('div');
+        line.className = 'room-sep-line';
+        line.textContent = m.message || '已切换至房间';
+        el.appendChild(line);
+        return el;
+    }
+
+    const from = m.from;
+    const fromName = (from && from.name) || (m.self && S.state && S.state.profile && S.state.profile.name) || '';
+    const isPseudoSystem = !!(from && !from.id && from.name === '系统');
+    const isSystem = SYSTEM_TYPES.has(m.type) || isPseudoSystem || (!fromName && !m.self && m.type !== 'me');
+    const isMe = m.type === 'me';
+    const quiet = m.loudness === 3 && !isSystem;
+    const dmToLabel = m.toName || talkNameOf(m.to) || (typeof m.to === 'string' ? m.to : '') || '';
+    const dm = !!(m.secret || m.to || m.toName) && !isSystem;
+    let cls = 'talk';
+    if (m.self) cls += ' self';
+    if (quiet) cls += ' quiet';
+    if (dm) cls += ' dm';
+    if (isMe && !isSystem) cls += ' me';
+    if (isSystem) cls += ' system';
+    el.className = cls;
+    if (dm) el.dataset.dm = '1';
+
+    const timeStr = fmtTalkTime(m.ts, m.time || '');
+    if (isSystem) {
+        const line = document.createElement('div');
+        line.className = 'sysline';
+        let text = m.message || '';
+        if (!text && fromName) {
+            if (m.type === 'join') text = '👉 ' + fromName + ' 加入了房间';
+            else if (m.type === 'leave') text = '👈 ' + fromName + ' 离开了房间';
+            else if (m.type === 'timeout') text = '⏱️ ' + fromName + ' 连接超时';
+            else if (m.type === 'new-host') text = '👑 房主转移给 ' + fromName;
+            else text = '[' + m.type + ']';
+        }
+        if (m.type === 'join' && fromName && (!text || !/加入|登录/.test(text))) text = '👉 ' + fromName + ' 加入了房间';
+        if (m.type === 'leave' && fromName && (!text || !/离开|退出|超时|掉线|断开|踢/.test(text))) text = '👈 ' + fromName + ' 离开了房间';
+        if (m.type === 'timeout' && fromName && (!text || !/超时|掉线|断开/.test(text))) text = '⏱️ ' + fromName + ' 连接超时';
+        if (!text) text = '[' + m.type + ']';
+        if (timeStr) {
+            const ts = document.createElement('span');
+            ts.className = 'tstamp';
+            ts.textContent = timeStr;
+            line.appendChild(ts);
+            line.appendChild(document.createTextNode(' ' + text));
+        } else line.textContent = text;
+        el.appendChild(line);
+        return el;
+    }
+
+    const userColor = colorForUser(from, fromName);
+    const avatar = document.createElement('div');
+    avatar.className = 'msg-av';
+    avatar.textContent = String(fromName || (m.self ? '我' : '?')).trim().charAt(0).toUpperCase() || '?';
+    // 私聊消息头像反色（文字色 / 背景色互换）
+    if (dm) {
+        avatar.style.background = readableOn(userColor);
+        avatar.style.color = userColor;
+    } else {
+        avatar.style.background = userColor;
+        avatar.style.color = readableOn(userColor);
+    }
+    avatar.title = (fromName || '') + '\n单击：在输入框插入 @' + (fromName || '') + ' · 双击：进入私聊';
+    avatar.style.cursor = 'pointer';
+    avatar.dataset.uid = (from && from.id) || '';
+    avatar.dataset.name = fromName || '';
+    if (from && from.color) avatar.dataset.fallbackColor = from.color;
+    avatar.addEventListener('click', () => {
+        if (!fromName) return;
+        if (S.avClickTimer) clearTimeout(S.avClickTimer);
+        S.avClickTimer = setTimeout(() => {
+            S.avClickTimer = null;
+            insertMention(fromName);
+        }, 240);
+    });
+    avatar.addEventListener('dblclick', (ev) => {
+        ev.preventDefault();
+        if (S.avClickTimer) { clearTimeout(S.avClickTimer); S.avClickTimer = null; }
+        if (!fromName) return;
+        if (m.self) { toast('不能私聊自己'); return; }
+        enterDm(fromName, (from && from.id) || '');
+    });
+    el.appendChild(avatar);
+
+    const who = document.createElement('div');
+    who.className = 'who';
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = fromName || (m.self ? '我' : '未知');
+    nm.dataset.uid = (from && from.id) || '';
+    nm.dataset.name = fromName || '';
+    if (from && from.color) nm.dataset.fallbackColor = from.color;
+    nm.style.color = userColor;
+    who.appendChild(nm);
+    const tc = (from && from.tripcode) || '';
+    if (tc) {
+        const t = document.createElement('span');
+        t.className = 'dev tc';
+        t.textContent = '#' + tc;
+        t.title = 'Tripcode：' + tc;
+        who.appendChild(t);
+    }
+    const devRaw = m.device || (from && from.device) || '';
+    const devIcon = deviceIcon(devRaw);
+    if (devIcon) {
+        const d = document.createElement('span');
+        d.className = 'dev dev-icon';
+        d.textContent = devIcon;
+        d.title = '设备：' + deviceText(devRaw) + (devRaw ? '（' + devRaw + '）' : '');
+        who.appendChild(d);
+    }
+    if (dm) {
+        const toEl = document.createElement('span');
+        toEl.className = 'dmto';
+        toEl.textContent = '🔒 私聊' + (dmToLabel ? '@' + dmToLabel : '');
+        toEl.title = '私聊消息' + (dmToLabel ? ' → @' + dmToLabel : '');
+        who.appendChild(toEl);
+    }
+    if (isMe) {
+        const act = document.createElement('span');
+        act.className = 'qt';
+        act.textContent = '（动作）';
+        who.appendChild(act);
+    }
+    if (timeStr) {
+        const ts = document.createElement('span');
+        ts.className = 'tstamp';
+        ts.textContent = timeStr;
+        who.appendChild(ts);
+    }
+    el.appendChild(who);
+
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble x';
+    let text = m.message || '';
+    if (isMe && !text) text = m.rawMessage && !/^\s*\{\d+\}/.test(m.rawMessage) ? m.rawMessage : '';
+    appendChatText(bubble, text);
+    el.appendChild(bubble);
+    return el;
+}
+function talksAtBottom(box) {
+    box = box || $('talks');
+    if (!box) return true;
+    return box.scrollHeight - box.scrollTop - box.clientHeight <= 48;
+}
+function scrollTalksToBottom(force) {
+    const box = $('talks');
+    if (!box) return;
+    if (force) box.scrollTop = box.scrollHeight;
+    S.stickBottom = true;
+    setUnreadNew(0);
+}
+/** 回到最新（快速定位到最底部最新消息） */
+function scrollTalksToLatest() {
+    const box = $('talks');
+    if (!box) return;
+    box.scrollTop = box.scrollHeight;
+    S.stickBottom = true;
+    setUnreadNew(0);
+    updateLoadOlderBtn();
+}
+/** 加载更早后，快速定位到此时已加载的最早一条记录 */
+function scrollTalksToEarliest(box) {
+    if (!box) return;
+    const first = box.firstElementChild;
+    if (!first) return;
+    box.scrollTop = Math.max(0, box.scrollTop + first.getBoundingClientRect().top - box.getBoundingClientRect().top - 6);
+    S.stickBottom = false;
+}
+
+// ============================================================
+// 消息效果音（声音资源位于 /public/sounds/）
+// ============================================================
+const SFX_BASE = '/public/sounds/';
+const SFX_FILES = {
+    bubble: 'bubble.wav', whisper: 'whisper.wav', userin: 'userin.wav',
+    userout: 'userout.wav', 'knock-mid': 'knock-mid.wav', 'knock-end': 'knock-end.wav'
+};
+const SFX_VOLUME = 0.8;   // 与 DRRR 官方默认 soundeffectvol 一致
+const SFX_POOL = new Map();
+const SFX_SYSTEM_TYPES = new Set([
+    'join', 'me', 'roll', 'kick', 'ban', 'unban', 'new-host', 'new-description',
+    'playlist', 'playlist-add', 'player', 'alive', 'game_default'
+]);
+
+function soundFxEnabled() {
+    return !(S.state && S.state.client && S.state.client.soundEffects === false);
+}
+
+/** 官方 renderLoudness：没写 loudness 或 >=4 视为普通音量(5)，3/2/1 逐级衰减 */
+function officialLoudness(v) {
+    if (v === null || v === undefined || v === '') return 5;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 5;
+    return n >= 4 ? 5 : (n >= 3 ? 3 : (n >= 2 ? 2 : 1));
+}
+
+function sfxAudio(name) {
+    let pool = SFX_POOL.get(name);
+    if (!pool) { pool = []; SFX_POOL.set(name, pool); }
+    let a = pool.find(x => x.paused || x.ended);
+    if (!a && pool.length < 4) {
+        a = new Audio(SFX_BASE + (SFX_FILES[name] || (name + '.wav')));
+        a.preload = 'auto';
+        pool.push(a);
+    }
+    if (!a) a = pool[pool.length - 1];
+    return a;
+}
+
+function playSfx(name, volumeScale, force) {
+    if (!force && !soundFxEnabled()) return;
+    if (!SFX_FILES[name]) return;
+    try {
+        const a = sfxAudio(name);
+        a.volume = Math.max(0, Math.min(1, SFX_VOLUME * (Number.isFinite(Number(volumeScale)) ? Number(volumeScale) : 1)));
+        try { a.currentTime = 0; } catch { /* 忽略 */ }
+        const p = a.play();
+        if (p && typeof p.catch === 'function') p.catch(() => { /* 浏览器自动播放策略拦截时静默 */ });
+    } catch { /* 忽略 */ }
+}
+
+function preloadSfx() {
+    for (const n of Object.keys(SFX_FILES)) { try { sfxAudio(n); } catch { /* 忽略 */ } }
+}
+
+/** 新到达的实时消息 → 选对应官方音效 */
+function playTalkSound(raw, m) {
+    if (!m || m.self || !soundFxEnabled()) return;
+    const type = String(m.type || 'message');
+    if (type === 'message') {
+        const ld = officialLoudness(m.loudness);
+        if (ld >= 5) playSfx('bubble', 1);
+        else playSfx('whisper', ld >= 3 ? 1 : (ld === 2 ? 0.6 : 0.3));
+        return;
+    }
+    if (type === 'music') { playSfx('bubble', 1); return; }
+    if (type === 'leave' || type === 'timeout') { playSfx('userout', 1); return; }
+    if (type === 'knock') {
+        const rawIntervals = (raw && Array.isArray(raw.intervals)) ? raw.intervals : (m.intervals || null);
+        const intervals = (rawIntervals && rawIntervals.length ? rawIntervals : [160, 160])
+            .map(n => Math.max(0, Number(n) || 0));
+        const seq = [0].concat(intervals);
+        let elapsed = 0;
+        for (let k = 0; k < seq.length - 1; k++) {
+            const startAt = elapsed + seq[k];
+            const dur = seq[k + 1];
+            setTimeout(() => playSfx(dur < 400 ? 'knock-mid' : 'knock-end', 1), startAt);
+            elapsed += seq[k];
+        }
+        setTimeout(() => playSfx('knock-end', 1), elapsed + seq[seq.length - 1]);
+        return;
+    }
+    if (SFX_SYSTEM_TYPES.has(type)) playSfx('userin', 1);
+}
+
+/** 手动发言的送达状态（来自服务端 talk-status 事件）：失败红标 / 重发成功提示 */
+function applyTalkStatusToEl(el, d) {
+    if (!el || !d) return;
+    let note = el.querySelector('.send-status');
+    if (d.status === 'failed') {
+        el.classList.add('send-failed');
+        if (!note) {
+            note = document.createElement('span');
+            note.className = 'send-status';
+            const who = el.querySelector('.who') || el;
+            who.appendChild(note);
+        }
+        note.textContent = '⚠ 未确认送达';
+        note.title = String(d.error || '发送失败');
+    } else if (d.status === 'sent') {
+        el.classList.remove('send-failed');
+        if (d.attempts > 1 || d.alreadySent) {
+            if (!note) {
+                note = document.createElement('span');
+                note.className = 'send-status ok';
+                const who = el.querySelector('.who') || el;
+                who.appendChild(note);
+            }
+            note.className = 'send-status ok';
+            note.textContent = d.alreadySent ? '✓ 已确认送达（去重）' : '✓ 自动重发后已确认送达';
+            note.title = '共尝试 ' + (Number(d.attempts) || 1) + ' 次';
+        } else if (note) {
+            note.remove();
+        }
+    }
+}
+
+function onTalkStatus(d) {
+    if (!d || !d.id) return;
+    S.talkStatuses[d.id] = d;
+    const box = $('talks');
+    if (!box) return;
+    const key = 'id:' + d.id;
+    const el = Array.from(box.querySelectorAll('.talk')).find(x => x.dataset && x.dataset.key === key);
+    if (el) applyTalkStatusToEl(el, d);
+}
+
+function addLiveTalk(t) {
+    const m = fromLiveTalk(t);
+    if (S.seenTalkKeys.has(m.key)) return;
+    S.seenTalkKeys.add(m.key);
+    rememberSelfTalkText(m);
+    const box = $('talks');
+    if (!box) return;
+    const near = talksAtBottom(box);
+    const node = renderTalkNode(m);
+    if (m.id && S.talkStatuses[m.id]) applyTalkStatusToEl(node, S.talkStatuses[m.id]);
+    box.appendChild(node);
+    while (box.children.length > 1200) box.removeChild(box.firstChild);
+    refreshDateSeparators(box);
+    if (near || m.self) {
+        box.scrollTop = box.scrollHeight;
+        S.stickBottom = true;
+        setUnreadNew(0);
+    } else {
+        S.stickBottom = false;
+        setUnreadNew((Number(S.unreadNew) || 0) + 1);
+    }
+    updateLoadOlderBtn();
+    playTalkSound(t, m);
+}
+function onTalkEvent(t) {
+    if (!S.historyReady) { S.pendingTalks.push(t); return; }
+    addLiveTalk(t);
+}
+function isNarrowChatBar() {
+    try { return window.matchMedia('(max-width: 760px), (max-width: 960px) and (pointer: coarse)').matches; } catch { return false; }
+}
+// ---------------- 手机端左侧账号栏（固定 / 点击名称固定拉开 / 右滑覆盖拉开） ----------------
+/** 把开合状态同步到 #app 的类名：#rail-mobile / #rail-fixed / #rail-pinned / #rail-overlay-open */
+function syncMobileRailUi() {
+    const app = $('app');
+    if (!app) return;
+    const mobile = isNarrowChatBar();
+    if (!mobile) { S.railPinned = false; S.railOverlay = false; }
+    const fixed = mobile && !!S.railFirstEntry;
+    const pinned = mobile && !fixed && !!S.railPinned;
+    const overlay = mobile && !fixed && !pinned && !!S.railOverlay;
+    app.classList.toggle('rail-mobile', mobile);
+    app.classList.toggle('rail-fixed', fixed);
+    app.classList.toggle('rail-pinned', pinned);
+    app.classList.toggle('rail-overlay-open', overlay);
+    const pn = $('profileName');
+    if (pn) {
+        const open = fixed || pinned || overlay;
+        pn.classList.toggle('rail-toggle', mobile);
+        pn.classList.toggle('is-open', open);
+        if (mobile) {
+            pn.setAttribute('role', 'button');
+            pn.setAttribute('tabindex', '0');
+            pn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            pn.setAttribute('aria-label', '账号栏：' + (open ? '已展开，点击收起' : '已收起，点击展开'));
+        } else {
+            pn.removeAttribute('role');
+            pn.removeAttribute('tabindex');
+            pn.removeAttribute('aria-expanded');
+            pn.removeAttribute('aria-label');
+        }
+    }
+    const bd = $('railBackdrop');
+    if (bd) bd.setAttribute('aria-hidden', overlay ? 'false' : 'true');
+}
+/** 选择/进入账号后收起手机端账号栏（首次进入的固定状态也一并结束） */
+function markMobileAccountEntered() {
+    S.railFirstEntry = false;
+    S.railPinned = false;
+    S.railOverlay = false;
+    syncMobileRailUi();
+}
+/** 点击左上角账号名：固定展开占位 / 再次点击收回（初次进入未选账号时保持固定） */
+function toggleMobileRailPinned() {
+    if (!isNarrowChatBar()) return;
+    if (S.railFirstEntry) return;
+    S.railOverlay = false;
+    S.railPinned = !S.railPinned;
+    if (S.railPinned) {
+        const m = document.querySelector('main');
+        if (m && m.classList.contains('side-open')) setSideOpen(false, true);
+    }
+    syncMobileRailUi();
+}
+function closeMobileRailOverlay() {
+    if (!S.railOverlay) return false;
+    S.railOverlay = false;
+    syncMobileRailUi();
+    return true;
+}
+function updateHistoryMeta() {
+    const meta = $('chatMeta');
+    if (!meta) return;
+    if (!S.state) { meta.textContent = ''; return; }
+    if (isNarrowChatBar()) {
+        const mode = normMode(S.state.mode);
+        meta.textContent = '显示 ' + S.seenTalkKeys.size + ' 条 · ' + (MODE_LABEL[mode] || mode);
+    } else {
+        meta.textContent = '已显示 ' + S.seenTalkKeys.size + ' 条 · 聊天记录完整保存（不设上限）';
+    }
+}
+/** 非最新位置时的新消息气泡：数字为尚未查看的新消息条数 */
+function updateChatNewBtn() {
+    const b = $('btnChatNew');
+    if (!b) return;
+    const n = Math.max(0, Number(S.unreadNew) || 0);
+    if (!n) {
+        b.hidden = true;
+        b.textContent = '';
+        return;
+    }
+    b.hidden = false;
+    b.textContent = n > 999 ? '999+' : String(n);
+    b.title = n + ' 条新消息，点击回到最新';
+    b.setAttribute('aria-label', n + ' 条新消息，点击回到最新');
+}
+function setUnreadNew(n) {
+    const v = Math.max(0, Math.floor(Number(n) || 0));
+    if (v === S.unreadNew) { updateChatNewBtn(); return; }
+    S.unreadNew = v;
+    updateChatNewBtn();
+}
+function updateLoadOlderBtn() {
+    const b = $('btnLoadOlder');
+    if (!b) return;
+    const narrow = isNarrowChatBar();
+    if (S.loadingOlder) {
+        b.disabled = true;
+        b.textContent = '加载中…';
+        b.title = '正在加载更早记录';
+    } else if (!S.historyReady) {
+        b.disabled = true;
+        b.textContent = narrow ? '加载更早' : '⬆ 加载更早';
+        b.title = '';
+    } else if (S.hasMore) {
+        // 只要还有更早的记录可加载，按钮就保持「加载更早」；每次加载后定位到新加载的最早一条，
+        // 可连续点击继续向前翻，直到确实没有更早记录时才变为「回到最新」。
+        b.disabled = false;
+        b.textContent = narrow ? '加载更早' : '⬆ 加载更早';
+        b.title = '加载更早记录';
+    } else {
+        b.disabled = false;
+        b.textContent = '回到最新';
+        b.title = '回到最新消息';
+    }
+    updateChatNewBtn();
+    updateHistoryMeta();
+}
+/** 有更早记录时始终加载更早；没有更早记录时才回到最新 */
+function onLoadOlderClick() {
+    if (S.loadingOlder) return;
+    if (S.hasMore) { loadOlderTalks(); return; }
+    scrollTalksToLatest();
+}
+async function loadOlderTalks() {
+    if (S.loadingOlder || !S.hasMore || !S.accountId) return;
+    const id = S.accountId;
+    const hseq = S.histSeq;
+    S.loadingOlder = true;
+    updateLoadOlderBtn();
+    const r = await apiGet('/api/history?account=' + encodeURIComponent(id) +
+        (S.olderCursor != null ? '&before=' + encodeURIComponent(S.olderCursor) : '&beforeTs=' + encodeURIComponent(S.oldestTs || 0)) + '&limit=100');
+    if (S.accountId !== id || hseq !== S.histSeq) return;
+    S.loadingOlder = false;
+    if (r && r.ok && Array.isArray(r.items)) {
+        const box = $('talks');
+        const frag = document.createDocumentFragment();
+        for (const it of r.items) {
+            if (it && it.type === 'room-switch' && !S.showRoomSwitchHistory) continue;
+            const m = fromHistoryItem(it);
+            if (!m || S.seenTalkKeys.has(m.key)) continue;
+            S.seenTalkKeys.add(m.key);
+            rememberSelfTalkText(m);
+            frag.appendChild(renderTalkNode(m));
+        }
+        if (box) {
+            box.insertBefore(frag, box.firstChild);
+            refreshDateSeparators(box);
+            // 新规则：加载更早后快速定位到此刻已加载的最早一条记录
+            scrollTalksToEarliest(box);
+        }
+        recolorChatNames();
+        S.oldestTs = Number(r.oldestTs) || S.oldestTs;
+        S.olderCursor = r.beforeIdx != null && Number.isFinite(Number(r.beforeIdx)) ? Number(r.beforeIdx) : null;
+        S.hasMore = !!r.hasMore;
+    } else {
+        toast('加载更早记录失败：' + ((r && r.error) || ''));
+    }
+    updateLoadOlderBtn();
+}
+
+// ---------------- 日志 / 思考 ----------------
+function nowHms() {
+    return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+function setTraysOpen(open, persist) {
+    const box = $('trays'), btn = $('traysToggle');
+    if (!box) return;
+    box.classList.toggle('open', !!open);
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (persist !== false) {
+        try { localStorage.setItem(TRAYS_KEY, open ? '1' : '0'); } catch { /* 忽略 */ }
+    }
+    if (open) {
+        const thought = $('thought'), ailog = $('ailog');
+        if (thought) thought.scrollTop = thought.scrollHeight;
+        if (ailog) ailog.scrollTop = ailog.scrollHeight;
+    }
+    updateTraysSummary();
+}
+function initTrays() {
+    const btn = $('traysToggle');
+    if (btn) btn.onclick = () => setTraysOpen(!($('trays') && $('trays').classList.contains('open')), true);
+    let open = false;
+    try { open = localStorage.getItem(TRAYS_KEY) === '1'; } catch { /* 忽略 */ }
+    setTraysOpen(open, false);
+}
+// 房间栏（右侧边抽屉）
+function setSideOpen(open, persist) {
+    const main = document.querySelector('main');
+    const side = $('side');
+    const btn = $('sideEdge');
+    if (!main) return;
+    // 打开右侧房间/配置抽屉时收起覆盖式账号栏，避免两个抽屉同时出现
+    if (open && S.railOverlay) { S.railOverlay = false; syncMobileRailUi(); }
+    main.classList.toggle('side-open', !!open);
+    if (!open) {
+        // 关掉抽屉后复原：收起点开的成员操作条
+        S.selectedMember = null;
+        document.querySelectorAll('#users .userrow.selected').forEach(r => r.classList.remove('selected'));
+    }
+    if (side) {
+        side.setAttribute('aria-hidden', open ? 'false' : 'true');
+        try { side.inert = !open; } catch { /* 忽略 */ }
+    }
+    if (btn) {
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        btn.title = open ? '收起房间栏' : '展开房间栏（房间信息 / 成员）';
+    }
+    if (persist !== false) {
+        try { localStorage.setItem(SIDE_KEY, open ? '1' : '0'); } catch { /* 忽略 */ }
+    }
+}
+function initSideDrawer() {
+    const btn = $('sideEdge');
+    if (btn) btn.onclick = () => {
+        const main = document.querySelector('main');
+        setSideOpen(!(main && main.classList.contains('side-open')), true);
+    };
+    let open = false;
+    try { open = localStorage.getItem(SIDE_KEY) === '1'; } catch { /* 忽略 */ }
+    setSideOpen(open, false);
+}
+
+function updateTraysSummary() {
+    const sum = $('traysSummary');
+    if (!sum) return;
+    const thought = $('thought');
+    const logs = $('ailog');
+    const t = thought ? String(thought.textContent || '').replace(/^💭\s*/, '').trim() : '';
+    const lastRow = logs && logs.lastElementChild ? String(logs.lastElementChild.textContent || '').trim() : '';
+    const parts = [];
+    if (t) parts.push('💭 ' + t);
+    if (lastRow) parts.push('📜 ' + lastRow);
+    const text = parts.join(' · ');
+    sum.textContent = text;
+    sum.title = text;
+}
+function appendLogLine(line, t) {
+    const box = $('ailog');
+    if (!box || !line) return;
+    const near = box.scrollHeight - box.scrollTop - box.clientHeight < 50;
+    const d = document.createElement('div');
+    d.textContent = '[' + (t || nowHms()) + '] ' + line;
+    if (/❌|异常|失败|错误/.test(line)) d.className = 'errline';
+    else if (/⚠️|⏳|被限速|超时/.test(line)) d.className = 'warnline';
+    box.appendChild(d);
+    while (box.children.length > 300) box.removeChild(box.firstChild);
+    if (near) box.scrollTop = box.scrollHeight;
+    updateTraysSummary();
+}
+
+function firstImageUrlInText(text) {
+    const re = /(https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+|www\.[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+)/gi;
+    let m;
+    while ((m = re.exec(String(text || '')))) {
+        let url = trimUrlTail(m[0]);
+        if (!url) continue;
+        if (/^www\./i.test(url)) url = 'https://' + url;
+        else if (/^\/\//.test(url)) url = 'https:' + url;
+        if (isImageUrl(url)) return url;
+    }
+    return '';
+}
+
+// ---------------- 发送消息 ----------------
+const COMPOSER_PLACEHOLDER_WIDE = '以此账号发言…（Enter 发送，Shift+Enter 换行，↑ 加载上一条）';
+const COMPOSER_PLACEHOLDER_NARROW = '以此账号发言…';
+/** 窄屏（手机）隐藏括号内的操作提示，只保留「以此账号发言…」 */
+function updateComposerPlaceholder() {
+    const inp = $('msgInput');
+    if (!inp) return;
+    inp.placeholder = isNarrowChatBar() ? COMPOSER_PLACEHOLDER_NARROW : COMPOSER_PLACEHOLDER_WIDE;
+}
+function autoGrowComposer() {
+    const inp = $('msgInput');
+    if (!inp || inp.tagName !== 'TEXTAREA') return;
+    if (!inp.value) {
+        // 空内容：清掉内联尺寸，回到 CSS 初始单行大小（修复长消息发送后输入框不回收）
+        inp.style.height = '';
+        inp.style.overflowY = 'hidden';
+        return;
+    }
+    inp.style.height = 'auto';
+    const max = 132;
+    const h = Math.min(inp.scrollHeight || 24, max);
+    inp.style.height = h + 'px';
+    inp.style.overflowY = (inp.scrollHeight || 0) > max ? 'auto' : 'hidden';
+}
+// 发送队列：按发送时立刻清空输入框（不等网络），消息按顺序交给后端做“回显确认 + 自动重发”
+const SEND_QUEUE = { items: [], running: false };
+function resetComposerAfterSubmit() {
+    const inp = $('msgInput');
+    if (inp) {
+        inp.value = '';
+        inp.style.height = '';
+        inp.style.width = '';
+        inp.style.overflowY = 'hidden';
+    }
+    resetMsgHistory();
+    const mediaInp = $('mediaUrl');
+    if (mediaInp) mediaInp.value = '';
+    const bar = $('composerMedia'), mb = $('btnMedia');
+    if (bar) bar.style.display = 'none';
+    if (mb) mb.classList.remove('open');
+    updateMediaButton();
+    autoGrowComposer();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => autoGrowComposer());
+    hideMentionPopup();
+}
+async function pumpSendQueue() {
+    if (SEND_QUEUE.running) return;
+    SEND_QUEUE.running = true;
+    try {
+        while (SEND_QUEUE.items.length) {
+            const payload = SEND_QUEUE.items[0];
+            let r;
+            try { r = await post('/api/send', payload); }
+            catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
+            SEND_QUEUE.items.shift();
+            if (!r || !r.ok) {
+                const msg = (r && r.error) || '未知错误';
+                toast('发送失败（已自动重试仍未送达）：' + msg, 6500);
+                appendLogLine('❌ 手动发言失败：' + msg);
+            } else if (r.confirmed === false) {
+                toast('消息已提交，但暂未检测到房间回显', 4200);
+            }
+        }
+    } finally {
+        SEND_QUEUE.running = false;
+        if (SEND_QUEUE.items.length) pumpSendQueue();
+    }
+}
+function sendChat() {
+    const inp = $('msgInput');
+    if (!inp) return;
+    const text = inp.value.trim();
+    if (!S.accountId) { toast('还没有选择账号'); return; }
+    if (S.state && S.state.id !== S.accountId) return;
+    const mediaInp = $('mediaUrl');
+    let manualUrl = mediaInp ? mediaInp.value.trim() : '';
+    if (manualUrl && !/^https?:\/\//i.test(manualUrl)) {
+        if (/^www\./i.test(manualUrl)) manualUrl = 'https://' + manualUrl;
+        else { toast('URL 需要以 http:// 或 https:// 开头'); return; }
+    }
+    if (!text && !manualUrl) return;
+    const imageUrl = manualUrl || firstImageUrlInText(text);
+    // 轻言轻语统一由账号 ai.meMode 控制（不传 quiet 时服务端按 meMode 决定是否 /me 小字）
+    const payload = { accountId: S.accountId, text };
+    if (imageUrl) payload.url = imageUrl;
+    // 私聊：胶囊只作为显示标识，不写入正文；发送时带上目标用户
+    if (S.dmTarget && S.dmTarget.name) {
+        const tid = String(S.dmTarget.id || '');
+        payload.to = /^[a-f0-9]{32}$/i.test(tid) ? tid : S.dmTarget.name;
+        payload.toName = S.dmTarget.name;
+    }
+    // 发送后立即清空发言框（以及已提交的 URL 栏），不等 /api/send 返回
+    resetComposerAfterSubmit();
+    try { inp.focus(); } catch { /* 忽略 */ }
+    SEND_QUEUE.items.push(payload);
+    pumpSendQueue();
+}
+function updateMediaButton() {
+    const btn = $('btnMedia'), inp = $('mediaUrl');
+    if (!btn) return;
+    btn.classList.toggle('has-url', !!(inp && inp.value.trim()));
+}
+function bindMediaBar() {
+    const btn = $('btnMedia'), bar = $('composerMedia'), inp = $('mediaUrl'), clear = $('mediaClear');
+    if (!bar || !btn) return;
+    btn.onclick = () => {
+        const show = bar.style.display === 'none' || !bar.style.display;
+        bar.style.display = show ? 'flex' : 'none';
+        btn.classList.toggle('open', show);
+        if (show && inp) inp.focus();
+    };
+    if (clear) clear.onclick = () => { if (inp) inp.value = ''; updateMediaButton(); if (inp) inp.focus(); };
+    if (inp) {
+        inp.addEventListener('input', updateMediaButton);
+        inp.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); sendChat(); }
+        });
+    }
+    updateMediaButton();
+}
+async function exportLog() {
+    if (!S.accountId) { toast('还没有选择账号'); return; }
+    const id = S.accountId;
+    const r = await apiGet('/api/history/rooms?account=' + encodeURIComponent(id));
+    if (!r || !r.ok) { toast('读取房间记录列表失败：' + ((r && r.error) || '')); return; }
+    const rooms = Array.isArray(r.rooms) ? r.rooms : [];
+    if (!rooms.length) { toast('该账号还没有聊天记录可导出'); return; }
+    const dl = (key, fmt) => {
+        const a = document.createElement('a');
+        a.href = '/api/export?account=' + encodeURIComponent(id) + (key ? '&room=' + encodeURIComponent(key) : '') + '&format=' + encodeURIComponent(fmt);
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    };
+    // 选择要导出的房间（可多选）+ 右下角选择导出格式
+    const body = document.createElement('div');
+    body.innerHTML = '<div class="hint" style="margin-bottom:8px">选择要导出的聊天记录房间（可多选），再点右下角的格式按钮：</div>' +
+        '<label class="export-all"><input type="checkbox" id="exportCheckAll" checked> 全选 / 取消全选（' + rooms.length + ' 个房间）</label>' +
+        '<div class="export-rooms" id="exportRooms">' +
+        rooms.map((rm, i) => {
+            const when = rm.updatedAt ? new Date(rm.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+            const isCur = rm.key === r.activeRoom;
+            return '<label class="export-room">' +
+                '<input type="checkbox" class="export-room-chk" data-idx="' + i + '" checked>' +
+                '<span class="er-body"><span class="er-name">' + esc(rm.name || rm.id || rm.key) + (isCur ? ' <span class="badge-act">当前</span>' : '') + '</span>' +
+                '<span class="er-meta">' + esc(String(rm.count || 0)) + ' 条' + (when ? ' · 最近记录 ' + esc(when) : '') + '</span></span>' +
+            '</label>';
+        }).join('') +
+        '</div>' +
+        '<div class="export-format-hint">导出格式：「查看器格式 JSON」含头像颜色、名字、Tripcode、设备、时间，可由临时聊天记录查看器（🗒️）直接导入查看；「纯文本 TXT」为原来的文本日志格式。</div>' +
+        '<div class="export-actions">' +
+            '<button type="button" id="exportCancel">取消</button>' +
+            '<button type="button" id="exportTxt" title="原来的纯文本日志格式">纯文本 TXT</button>' +
+            '<button type="button" id="exportJson" class="primary" title="含头像颜色、名字、Tripcode、设备、时间，可导入临时聊天记录查看器">查看器格式 JSON</button>' +
+        '</div>';
+    openFormModal('⤓ 导出聊天记录', body);
+    const chkAll = body.querySelector('#exportCheckAll');
+    const roomChks = [...body.querySelectorAll('.export-room-chk')];
+    const syncAll = () => { if (chkAll) chkAll.checked = roomChks.length > 0 && roomChks.every(c => c.checked); };
+    if (chkAll) chkAll.onchange = () => { roomChks.forEach(c => { c.checked = chkAll.checked; }); };
+    roomChks.forEach(c => { c.onchange = syncAll; });
+    const selected = () => roomChks.filter(c => c.checked).map(c => rooms[Number(c.dataset.idx)]).filter(Boolean);
+    const cancel = body.querySelector('#exportCancel');
+    if (cancel) cancel.onclick = closeModal;
+    const doExport = (fmt) => {
+        const sel = selected();
+        if (!sel.length) { toast('请至少选择一个要导出的房间'); return; }
+        sel.forEach((rm, i) => {
+            setTimeout(() => {
+                dl(rm.key, fmt);
+                if (i === sel.length - 1) toast('已开始导出 ' + sel.length + ' 个房间（' + (fmt === 'json' ? '查看器格式 JSON' : '纯文本 TXT') + '；导出后仍继续记录）');
+            }, i * 400);
+        });
+        closeModal();
+    };
+    const bTxt = body.querySelector('#exportTxt'), bJson = body.querySelector('#exportJson');
+    if (bTxt) bTxt.onclick = () => doExport('txt');
+    if (bJson) bJson.onclick = () => doExport('json');
+}
+
+// ============================================================
+// 音乐同步听（npbar）
+// ============================================================
+// 音频里当前装载/播放的歌（可能属于当前查看账号，也可能是切账号时被保留的上一账号的歌）
+let npActive = null;         // { accountId, info }
+let npWantedPlay = false;
+// 已同意过自动同步听的账号（localStorage 持久化；首次询问同意后写入）
+let npConsent = null;
+// 本次会话中拒绝过首次询问的账号（不再自动弹询问，只保留手动同步按钮）
+const npDeclined = new Set();
+const NP_CONSENT_KEY = 'drrr-np-consent';
+// 切换询问去重键（accountId|key），避免同一首歌重复弹窗
+let npPromptedKey = '';
+let npPromptBusy = '';   // 正在显示的音乐询问（防止 npTick 每秒重复弹窗）
+// 超过歌曲时长后允许的极小容差（秒），避免刚好卡在末尾 1 秒内仍弹询问
+const NP_END_GRACE_SEC = 0.25;
+function npConsentSet() {
+    if (npConsent) return npConsent;
+    npConsent = new Set();
+    try {
+        const arr = JSON.parse(localStorage.getItem(NP_CONSENT_KEY) || '[]');
+        if (Array.isArray(arr)) for (const x of arr) if (x) npConsent.add(String(x));
+    } catch { /* 忽略 */ }
+    return npConsent;
+}
+function npSetConsent(accountId, on) {
+    if (!accountId) return;
+    const set = npConsentSet();
+    if (on) set.add(String(accountId)); else set.delete(String(accountId));
+    try { localStorage.setItem(NP_CONSENT_KEY, JSON.stringify([...set])); } catch { /* 忽略 */ }
+}
+function npHasConsent(accountId) {
+    return !!(accountId && npConsentSet().has(String(accountId)));
+}
+function npAccountLabel(accountId) {
+    const a = (S.accounts || []).find(x => x && x.id === accountId);
+    if (a) return a.label || (a.profile && a.profile.name) || a.name || accountId;
+    if (S.state && S.state.id === accountId) return S.state.label || (S.state.profile && S.state.profile.name) || accountId;
+    return accountId || '当前账号';
+}
+function npActiveInfo() { return npActive ? npActive.info : null; }
+/** 同房间多账号 np 校准：同房账号里取开始时间最新的那首歌（兼容单个账号轮询滞后），切账号/刷新时自动对齐为同一首 */
+function roomSyncedNpInfo() {
+    const st = S.state;
+    const acctId = S.accountId || '';
+    const acc = accountById(acctId);
+    const curNp = (st && ((st.room && st.room.np) || (st.music && st.music.np))) || (acc && acc.np) || null;
+    let best = npInfo(curNp);
+    let bestStart = best ? best.start : -1;
+    const roomId = String((st && st.room && (st.room.id || st.room.roomId)) || (acc && acc.roomId) || '');
+    if (roomId) {
+        for (const a of (S.accounts || [])) {
+            if (!a || a.id === acctId || !a.np) continue;
+            if (String(a.roomId || '') !== roomId) continue;
+            if (a.mode === 'offline' || a.mode === 'full') continue;
+            const info = npInfo(a.np);
+            if (!info) continue;
+            if (info.start > bestStart) { best = info; bestStart = info.start; }
+        }
+    }
+    return best;
+}
+function viewedNpInfo() { return roomSyncedNpInfo(); }
+function artistText(value) {
+    if (Array.isArray(value)) return value.map(a => (typeof a === 'string' ? a : (a && a.name) || '')).filter(Boolean).join(' / ');
+    if (value && typeof value === 'object') return value.name || '';
+    return String(value || '').trim();
+}
+function songLabel(name, artist) {
+    const n = String(name || '未知歌曲').trim();
+    const a = artistText(artist);
+    if (!a || n.includes(a)) return n;
+    return n + ' - ' + a;
+}
+function npInfo(np) {
+    if (!np) return null;
+    let url = np.playURL || np.url || '';
+    if (url && url.charAt(0) === '/') url = 'https://drrr.com' + url;
+    else if (url && url.startsWith('//')) url = 'https:' + url;
+    let title = np.name || np.song || np.title || (np.music && np.music.name) || (url ? '未知歌曲' : '');
+    if (!title) return null;
+    const artist = artistText(np.artists ?? np.artist ?? (np.music && (np.music.artists ?? np.music.artist)));
+    title = songLabel(title, artist);
+    const start = Number(np.time || 0);
+    const dur = Number(np.duration || np.duration_full || 0);
+    return {
+        url, title, start, dur,
+        key: String(np.id || url || title) + '|' + start + '|' + (url ? '1' : '0'),
+        share: np.shareURL || np.url || url
+    };
+}
+function currentNp() {
+    const st = S.state;
+    if (!st) return null;
+    return (st.room && st.room.np) || (st.music && st.music.np) || null;
+}
+function npRawPosition(info, audio) {
+    if (info && info.start) return Math.max(0, Date.now() / 1000 - info.start);
+    if (!audio) return 0;
+    if (info && audio.dataset && audio.dataset.npKey !== info.key) return 0;
+    return audio.currentTime || 0;
+}
+function npPosition(info, audio) {
+    const a = audio || $('npAudio');
+    const pos = npRawPosition(info, a);
+    const limit = info && info.dur > 0 ? info.dur : Infinity;
+    return Math.min(pos, limit);
+}
+/** 仅按歌曲时间判断是否已经播完：房间音乐开始时间 + 可播放时长 <= 当前时间（不依赖本地音频是否已装载） */
+function npTimeExpired(info) {
+    if (!info || !(info.dur > 0) || !(info.start > 0)) return false;
+    return (Date.now() / 1000) >= info.start + info.dur + NP_END_GRACE_SEC;
+}
+function npEnded(info, audio) {
+    if (!info || !(info.dur > 0)) return false;
+    // 先按时间判定：超过可播放时长即默认已结束（切账号/切房间时即使音频里还是别的歌也算结束）
+    if (npTimeExpired(info)) return true;
+    const a = audio || $('npAudio');
+    const same = !!(a && a.dataset && a.dataset.npKey === info.key);
+    if (same && a.ended) return true;
+    if (info.start) return npRawPosition(info, a) >= info.dur;
+    return !!(same && a.currentTime >= info.dur);
+}
+function npFmt(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function loadNpAudio(info) {
+    const audio = $('npAudio');
+    if (!audio) return;
+    if (info && info.url) {
+        if (audio.dataset) audio.dataset.npKey = info.key;
+        if (audio.src !== info.url) {
+            audio.src = info.url;
+            try { audio.load(); } catch { /* 忽略 */ }
+        }
+    } else {
+        if (!audio.paused) audio.pause();
+        audio.removeAttribute('src');
+        try { audio.load(); } catch { /* 忽略 */ }
+        if (audio.dataset) delete audio.dataset.npKey;
+        npWantedPlay = false;
+    }
+}
+function updateNpTime() {
+    const info = npActiveInfo();
+    const el = $('npTime');
+    if (!el) return;
+    if (!info) { el.textContent = ''; return; }
+    el.textContent = npFmt(npPosition(info)) + (info.dur ? ' / ' + npFmt(info.dur) : '');
+}
+function syncListenEnabled() {
+    return !(S.state && S.state.client && S.state.client.syncListen === false);
+}
+function setNpPlayButton(icon, text) {
+    const b = $('npPlay');
+    if (!b) return;
+    const icoEl = b.querySelector('.np-ico');
+    const txtEl = b.querySelector('.np-txt');
+    if (icoEl) icoEl.textContent = icon; else b.textContent = icon;
+    if (txtEl) txtEl.textContent = text;
+    b.title = icon + (text ? ' ' + text : '');
+}
+function syncNpPlay() {
+    if (!syncListenEnabled()) return;
+    const info = npActiveInfo();
+    if (!info || !info.url) return;
+    const audio = $('npAudio');
+    if (!audio) return;
+    if (audio.dataset) audio.dataset.npKey = info.key;
+    if (audio.src !== info.url) {
+        audio.src = info.url;
+        try { audio.load(); } catch { /* 忽略 */ }
+    }
+    const pos = npPosition(info, audio);
+    try { if (isFinite(pos) && Math.abs((audio.currentTime || 0) - pos) > 1) audio.currentTime = pos; } catch { /* 忽略 */ }
+    audio.play().then(() => {
+        npWantedPlay = true;
+        setNpPlayButton('⏸', '暂停');
+    }).catch(e => {
+        npWantedPlay = false;
+        setNpPlayButton('▶', '同步听');
+        if (e && e.name === 'NotAllowedError') toast('浏览器拦截了自动播放，请点击「▶ 同步听」或页面任意处');
+        else toast('同步听播放失败：' + ((e && e.message) || ''));
+    });
+}
+function updateNpBar() {
+    const titleEl = $('npTitle'), playBtn = $('npPlay'), openEl = $('npOpen'), audio = $('npAudio');
+    if (!titleEl || !playBtn || !audio) return;
+    const acct = S.accountId || '';
+    const viewed = viewedNpInfo();
+    if (!syncListenEnabled()) {
+        if (audio && !audio.paused) audio.pause();
+        if (audio && audio.getAttribute('src')) { audio.removeAttribute('src'); try { audio.load(); } catch { /* 忽略 */ } }
+        if (audio && audio.dataset) delete audio.dataset.npKey;
+        npWantedPlay = false;
+        npActive = null;
+        playBtn.disabled = true;
+        setNpPlayButton('🔇', '同步听已关闭');
+        titleEl.textContent = viewed ? viewed.title + '（同步听已关闭）' : '当前没有播放';
+        titleEl.title = viewed ? viewed.title : '';
+        if (openEl) {
+            if (viewed && viewed.share) { openEl.style.display = ''; openEl.href = viewed.share; }
+            else openEl.style.display = 'none';
+        }
+        const npBox = $('npBox');
+        if (npBox && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+            npBox.textContent = viewed ? '🔇 同步听已关闭；房间正在播放：' + viewed.title : '🔇 同步听已关闭；当前没有播放音乐';
+        }
+        updateNpTime();
+        return;
+    }
+
+    // ---- 决定 npActive（音频里该放哪首歌）----
+    if (viewed) {
+        if (!npActive || npActive.accountId === acct) {
+            if (npActive && npActive.info.key !== viewed.key) {
+                // 同一账号换歌：已同意同步听则自动跟着换
+                npActive = { accountId: acct, info: viewed };
+                loadNpAudio(viewed);
+                if (npHasConsent(acct) && !npEnded(viewed, audio)) syncNpPlay();
+            } else if (!npActive) {
+                // 该账号首次遇到歌曲；若按时间已超过可播放时长则默认已结束，不再弹询问
+                npActive = { accountId: acct, info: viewed };
+                loadNpAudio(viewed);
+                if (!npHasConsent(acct) && !npDeclined.has(acct) && !npEnded(viewed, audio)) {
+                    if (!npPromptBusy) {
+                        npPromptBusy = 'first|' + acct + '|' + viewed.key;
+                        const askedAcct = acct, askedView = viewed;
+                        uiConfirm('账号「' + npAccountLabel(askedAcct) + '」所在房间正在播放「' + askedView.title + '」，是否播放？', { title: '同步听', okText: '播放', cancelText: '不播放' }).then(ok => {
+                            npPromptBusy = '';
+                            if (ok) {
+                                npSetConsent(askedAcct, true);
+                                npDeclined.delete(askedAcct);
+                                if (S.accountId === askedAcct && npActive && npActive.info && npActive.info.key === askedView.key && !npEnded(askedView, audio)) syncNpPlay();
+                            } else {
+                                npDeclined.add(askedAcct);
+                            }
+                            updateNpBar();
+                        });
+                    }
+                } else if (npHasConsent(acct) && !npEnded(viewed, audio)) {
+                    syncNpPlay();
+                }
+            }
+        } else {
+            // 切账号后的音乐切换：先检测两个账号是否在同一房间
+            const ownerId = npActive.accountId;
+            const ownerAcc = accountById(ownerId);
+            const curAcc = accountById(acct);
+            const ownerRoomId = String((ownerAcc && ownerAcc.roomId) || '');
+            const curRoomId = String((S.state && S.state.room && S.state.room.id) || (curAcc && curAcc.roomId) || '');
+            if (ownerRoomId && curRoomId && ownerRoomId === curRoomId) {
+                // 同一房间：本来就是同一首歌 → 不弹「是否切换为当前房间的歌曲」，直接归属当前账号并保持播放状态
+                const wasPlaying = !audio.paused;
+                if (npHasConsent(ownerId)) npSetConsent(acct, true);
+                npActive = { accountId: acct, info: viewed };
+                loadNpAudio(viewed);
+                npPromptedKey = acct + '|' + viewed.key;
+                if (wasPlaying && !npEnded(viewed, audio)) { npWantedPlay = true; syncNpPlay(); }
+            } else {
+                // 不同房间：音频里在放别的账号的歌，而当前账号也在放歌 → 询问是否切换（旧歌继续播，取消则继续）
+                // 当前房间的歌若已超过可播放时长则默认已结束，不再弹询问窗口
+                const promptKey = acct + '|' + viewed.key;
+                if (!npEnded(viewed, audio) && !npPromptBusy && npPromptedKey !== promptKey) {
+                    npPromptedKey = promptKey;
+                    npPromptBusy = promptKey;
+                    const askedAcct = acct, askedView = viewed, ownerLabel = npAccountLabel(npActive.accountId), ownerTitle = npActive.info.title;
+                    uiConfirm('账号「' + ownerLabel + '」正在播放「' + ownerTitle + '」。\n' +
+                        '当前账号「' + npAccountLabel(askedAcct) + '」所在房间正在播放「' + askedView.title + '」，是否切换为当前房间的歌曲？', { title: '切换播放歌曲', okText: '切换', cancelText: '保持当前' }).then(ok => {
+                            npPromptBusy = '';
+                            if (ok && S.accountId === askedAcct) {
+                                npActive = { accountId: askedAcct, info: askedView };
+                                loadNpAudio(askedView);
+                                npSetConsent(askedAcct, true);
+                                npDeclined.delete(askedAcct);
+                                syncNpPlay();
+                            }
+                            // 取消：npActive 不变，旧歌继续播放
+                            updateNpBar();
+                        });
+                }
+            }
+        }
+    }
+
+    // ---- 根据 npActive 渲染 npbar ----
+    const info = npActiveInfo();
+    if (!info) {
+        titleEl.textContent = '当前没有播放';
+        playBtn.disabled = true; setNpPlayButton('▶', '同步听');
+        if (openEl) openEl.style.display = 'none';
+        if (!audio.paused) audio.pause();
+        if (audio.getAttribute('src')) { audio.removeAttribute('src'); try { audio.load(); } catch { /* 忽略 */ } }
+        if (audio.dataset) delete audio.dataset.npKey;
+        npWantedPlay = false;
+        updateNpTime();
+        return;
+    }
+    playBtn.disabled = !info.url;
+    const ended = npEnded(info, audio);
+    if (ended) {
+        playBtn.disabled = true;
+        if (!audio.paused) audio.pause();
+        npWantedPlay = false;
+        setNpPlayButton('▶', '同步听');
+    }
+    titleEl.textContent = info.title + (ended ? '（已结束）' : '');
+    titleEl.title = info.title;
+    if (openEl) {
+        if (info.share) { openEl.style.display = ''; openEl.href = info.share; }
+        else openEl.style.display = 'none';
+    }
+    updateNpTime();
+}
+function npTick() {
+    const info = npActiveInfo();
+    if (!info) return;
+    updateNpBar();
+    if (npWantedPlay) {
+        const audio = $('npAudio');
+        if (audio && !audio.paused) {
+            const pos = npPosition(info);
+            if (Math.abs((audio.currentTime || 0) - pos) > 2.5) {
+                try { audio.currentTime = pos; } catch { /* 忽略 */ }
+            }
+        }
+    }
+    if (S.state && S.state.mode !== 'offline') {
+        const box = $('npBox');
+        if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+            const pos = npPosition(info);
+            box.textContent = '♪ 正在播放：' + info.title + ' ' + npFmt(pos) + (info.dur ? ' / ' + npFmt(info.dur) : '') + '（' + (npEnded(info) ? '已结束' : '同步中') + '）';
+        }
+    }
+}
+// ---------------- 同步听音量（默认 30%，每次调整写入 localStorage，刷新/下次打开沿用） ----------------
+function clampNpVolume(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return NP_VOL_DEFAULT;
+    return Math.round(Math.max(0, Math.min(1, n)) * 100) / 100;
+}
+function npSavedVolume() {
+    try {
+        const raw = localStorage.getItem(NP_VOL_KEY);
+        if (raw !== null && raw !== '') return clampNpVolume(raw);
+    } catch { /* 忽略 */ }
+    return NP_VOL_DEFAULT;
+}
+function applyNpVolume(v, persist) {
+    const vol = $('npVol'), audio = $('npAudio');
+    const val = clampNpVolume(v);
+    if (vol) vol.value = String(val);
+    if (audio) audio.volume = val;
+    const label = $('npVolVal');
+    if (label) label.textContent = Math.round(val * 100) + '%';
+    if (persist) {
+        try { localStorage.setItem(NP_VOL_KEY, String(val)); } catch { /* 忽略 */ }
+    }
+    return val;
+}
+function bindNpBar() {
+    const play = $('npPlay'), audio = $('npAudio'), vol = $('npVol');
+    if (play) play.onclick = () => {
+        if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return; }
+        const a = $('npAudio');
+        if (!a) return;
+        const info = npActiveInfo();
+        const viewed = viewedNpInfo();
+        // 正在播放 → 暂停
+        if (info && !a.paused) {
+            a.pause(); npWantedPlay = false;
+            setNpPlayButton('▶', '同步听');
+            return;
+        }
+        // 未在播放：优先播当前查看账号的歌；没有则恢复 npActive（保留的旧歌）
+        let target = (viewed && viewed.url) ? viewed : info;
+        if (!target) { toast('当前没有可播放的音乐'); return; }
+        if (viewed && viewed.url) {
+            npActive = { accountId: S.accountId || '', info: viewed };
+            loadNpAudio(viewed);
+            npPromptedKey = (S.accountId || '') + '|' + viewed.key;
+        }
+        if (npEnded(target, a)) { toast('这首歌已经播完了'); return; }
+        const ownerAcct = npActive ? npActive.accountId : (S.accountId || '');
+        if (ownerAcct) { npSetConsent(ownerAcct, true); npDeclined.delete(ownerAcct); }
+        npWantedPlay = true;
+        syncNpPlay();
+    };
+    if (vol && audio) {
+        applyNpVolume(npSavedVolume(), false);
+        vol.addEventListener('input', () => applyNpVolume(vol.value, true));
+        vol.addEventListener('change', () => applyNpVolume(vol.value, true));
+    } else if (audio) {
+        audio.volume = npSavedVolume();
+    }
+    if (audio) {
+        audio.addEventListener('ended', () => {
+            npWantedPlay = false;
+            setNpPlayButton('▶', '同步听');
+            updateNpBar();
+        });
+        audio.addEventListener('error', () => {
+            if (audio.getAttribute('src')) appendLogLine('同步听：音频加载失败（可能是音源限制或需要登录）');
+        });
+    }
+    setInterval(npTick, 1000);
+}
+
+// ============================================================
+// 通用模态
+// ============================================================
+// 内部对话框：替代浏览器原生 confirm / prompt（支持 Esc / Enter / 点遮罩）
+const uiDialogState = { resolve: null, mode: '', lastFocus: null, busy: false };
+function uiDialogClose(result) {
+    const mask = $('uiDialogMask');
+    if (mask) {
+        mask.classList.remove('open');
+        mask.setAttribute('aria-hidden', 'true');
+    }
+    const st = uiDialogState;
+    st.busy = false;
+    const resolve = st.resolve;
+    st.resolve = null;
+    st.mode = '';
+    const last = st.lastFocus;
+    st.lastFocus = null;
+    if (last && typeof last.focus === 'function') { try { last.focus(); } catch { /* 忽略 */ } }
+    if (typeof resolve === 'function') resolve(result);
+}
+/**
+ * 打开内部对话框
+ * @param {{mode?:string,title?:string,message?:string,defaultValue?:string,okText?:string,cancelText?:string,danger?:boolean,placeholder?:string}} opts
+ * @returns {Promise<boolean|string|null>}
+ */
+function uiDialogOpen(opts = {}) {
+    const mask = $('uiDialogMask');
+    if (!mask) return Promise.resolve(opts.mode === 'prompt' ? null : false);
+    // 已有对话未关闭：先按取消结束，避免 Promise 悬挂
+    if (uiDialogState.resolve) uiDialogClose(opts.mode === 'prompt' ? null : false);
+    return new Promise(resolve => {
+        const st = uiDialogState;
+        st.resolve = resolve;
+        st.mode = opts.mode || 'confirm';
+        st.busy = true;
+        st.lastFocus = document.activeElement;
+        const title = $('uiDialogTitle'), msg = $('uiDialogMsg'), input = $('uiDialogInput');
+        const okBtn = $('uiDialogOk'), cancelBtn = $('uiDialogCancel');
+        if (title) title.textContent = String(opts.title || (st.mode === 'prompt' ? '请输入' : '请确认'));
+        if (msg) {
+            msg.textContent = String(opts.message || '');
+            msg.style.display = opts.message ? '' : 'none';
+        }
+        if (input) {
+            if (st.mode === 'prompt') {
+                input.style.display = '';
+                input.value = opts.defaultValue == null ? '' : String(opts.defaultValue);
+                input.placeholder = opts.placeholder ? String(opts.placeholder) : '';
+            } else {
+                input.style.display = 'none';
+                input.value = '';
+            }
+        }
+        if (okBtn) {
+            okBtn.textContent = String(opts.okText || '确定');
+            okBtn.classList.toggle('danger', !!opts.danger);
+        }
+        if (cancelBtn) {
+            cancelBtn.style.display = opts.hideCancel ? 'none' : '';
+            cancelBtn.textContent = String(opts.cancelText || '取消');
+        }
+        mask.classList.add('open');
+        mask.setAttribute('aria-hidden', 'false');
+        setTimeout(() => {
+            if (!uiDialogState.resolve) return;
+            if (st.mode === 'prompt' && input) {
+                try { input.focus(); input.select(); } catch { /* 忽略 */ }
+            } else if (okBtn) {
+                try { okBtn.focus(); } catch { /* 忽略 */ }
+            }
+        }, 0);
+    });
+}
+function uiConfirm(message, opts = {}) {
+    return uiDialogOpen({ ...opts, mode: 'confirm', message }).then(v => v === true);
+}
+function uiPrompt(message, defaultValue = '', opts = {}) {
+    return uiDialogOpen({ ...opts, mode: 'prompt', message, defaultValue }).then(v => (v === null || v === undefined ? null : String(v)));
+}
+function bindUiDialog() {
+    const mask = $('uiDialogMask');
+    if (!mask) return;
+    const okBtn = $('uiDialogOk'), cancelBtn = $('uiDialogCancel'), input = $('uiDialogInput');
+    const accept = () => {
+        if (!uiDialogState.resolve) return;
+        if (uiDialogState.mode === 'prompt') uiDialogClose(input ? input.value : '');
+        else uiDialogClose(true);
+    };
+    const cancel = () => {
+        if (!uiDialogState.resolve) return;
+        uiDialogClose(uiDialogState.mode === 'prompt' ? null : false);
+    };
+    if (okBtn) okBtn.addEventListener('click', accept);
+    if (cancelBtn) cancelBtn.addEventListener('click', cancel);
+    mask.addEventListener('mousedown', ev => { if (ev.target === mask) cancel(); });
+    document.addEventListener('keydown', ev => {
+        if (!uiDialogState.resolve) return;
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); return; }
+        if (ev.key === 'Enter') {
+            const t = ev.target;
+            if (t && t.tagName === 'TEXTAREA') return;
+            if (t && t.tagName === 'BUTTON' && t !== okBtn) return;
+            ev.preventDefault(); ev.stopPropagation(); accept(); return;
+        }
+        if (ev.key === 'Tab') {
+            // 简单焦点循环：输入框 ↔ 取消 ↔ 确定
+            const list = [];
+            if (input && input.style.display !== 'none') list.push(input);
+            if (cancelBtn && cancelBtn.style.display !== 'none') list.push(cancelBtn);
+            if (okBtn) list.push(okBtn);
+            if (!list.length) return;
+            const idx = list.indexOf(document.activeElement);
+            ev.preventDefault();
+            const next = ev.shiftKey ? (idx <= 0 ? list.length - 1 : idx - 1) : (idx >= list.length - 1 ? 0 : idx + 1);
+            try { list[next].focus(); } catch { /* 忽略 */ }
+        }
+    }, true);
+}
+function runModalCleanup() {
+    const fn = S.modalCleanup;
+    S.modalCleanup = null;
+    if (typeof fn === 'function') { try { fn(); } catch { /* 忽略 */ } }
+}
+function closeModal() {
+    const m = $('modalMask');
+    if (m) m.classList.remove('open');
+    runModalCleanup();
+    closeCtxMenu();
+}
+function openFormModal(title, nodeOrHtml) {
+    runModalCleanup();
+    $('mTitle').textContent = title || '';
+    const b = $('mBody');
+    b.innerHTML = '';
+    b.style.whiteSpace = 'normal';
+    b.style.fontFamily = 'inherit';
+    if (typeof nodeOrHtml === 'string') b.innerHTML = nodeOrHtml;
+    else if (nodeOrHtml) b.appendChild(nodeOrHtml);
+    $('modalMask').classList.add('open');
+}
+function openTextModal(title, text) {
+    runModalCleanup();
+    $('mTitle').textContent = title || '';
+    const b = $('mBody');
+    b.innerHTML = '';
+    b.style.whiteSpace = 'pre-wrap';
+    b.style.fontFamily = 'Consolas, "Microsoft YaHei", monospace';
+    b.textContent = text || '';
+    $('modalMask').classList.add('open');
+}
+
+// ============================================================
+// 配置抽屉（模块化：bot = 账号 → API 模型 → 人设 → 功能；chat = 账号 → 功能）
+// ============================================================
+const ICON_OPTIONS = [
+    ['kanra', 'kanra（橙）'], ['zaika', 'zaika（红）'], ['tanaka', 'tanaka（蓝）'], ['zawa', 'zawa（绿）'],
+    ['kakka', 'kakka（黄绿）'], ['eight', 'eight（紫）'], ['gg', 'gg（粉）'], ['bakyura', 'bakyura（青绿）'],
+    ['setton', 'setton（灰）'], ['admin', 'admin（粉红）'],
+    ['junsui-2x', 'junsui（棕）'], ['san-2x', 'san（蓝紫）'], ['kyo-2x', 'kyo（天蓝）'], ['sharo-2x', 'sharo（浅蓝）'],
+    ['saki-2x', 'saki（金黄）'], ['kuromu-2x', 'kuromu（紫）'], ['gaki-2x', 'gaki（草绿）'], ['ya-2x', 'ya（灰蓝）'],
+    ['rotchi-2x', 'rotchi（黄绿）'], ['kanra-2x', 'kanra-2x'], ['zaika-2x', 'zaika-2x'], ['tanaka-2x', 'tanaka-2x'],
+    ['bakyura-2x', 'bakyura-2x'], ['setton-2x', 'setton-2x']
+];
+const LANG_OPTIONS = [['zh-CN', '中文（简体）'], ['zh-TW', '中文（繁體）'], ['ja-JP', '日本語'], ['en-US', 'English'], ['ko-KR', '한국어']];
+function optionsHtml(list, current) {
+    let html = '';
+    let found = false;
+    for (const [v, label] of list) {
+        if (String(v) === String(current)) found = true;
+        html += '<option value="' + esc(v) + '"' + (String(v) === String(current) ? ' selected' : '') + '>' + esc(label) + '</option>';
+    }
+    if (!found && current) html += '<option value="' + esc(current) + '" selected>' + esc(current) + '</option>';
+    return html;
+}
+function chkHtml(id, label, on, title) {
+    return '<label title="' + esc(title || '') + '"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '> ' + esc(label) + '</label>';
+}
+let cfgDrawerAccountId = null;
+
+function cfgModuleHead(num, name, mod) {
+    return '<button type="button" class="cfg-mod-head" data-cfg-toggle="' + mod + '">' +
+        '<span class="cfg-num">' + num + '</span>' +
+        '<span class="cfg-name">' + esc(name) + '</span>' +
+        '<span class="cfg-caret">▾</span>' +
+    '</button>';
+}
+function cfgModule(mod, headHtml, bodyHtml) {
+    return '<div class="cfg-mod" data-cfg-mod="' + mod + '">' + headHtml +
+        '<div class="cfg-mod-body" data-cfg-body="' + mod + '">' + bodyHtml + '</div></div>';
+}
+function featBar(key, label, on, editHtml) {
+    const main =
+        '<div class="feat-main">' +
+            '<span class="feat-name" data-feat-expand="' + key + '">' + esc(label) + '</span>' +
+            '<span class="feat-light' + (on ? ' on' : '') + '" data-feat-toggle="' + key + '" title="点击切换开关"></span>' +
+        '</div>';
+    const edit = editHtml ? '<div class="feat-edit" data-feat-edit="' + key + '">' + editHtml + '</div>' : '';
+    return '<div class="feat-bar" data-feat="' + key + '">' + main + edit + '</div>';
+}
+function whitelistToLines(arr) {
+    return (Array.isArray(arr) ? arr : []).map(e => {
+        const nm = String((e && e.name) || '').trim();
+        const tc = String((e && e.tripcode) || '').trim();
+        return nm + (tc ? '|' + tc : '');
+    }).join('\n');
+}
+const WHITELIST_PROTECT_HEADER = '# 保护白名单（每行：名字 或 名字|Tripcode；不会被踢出或封禁，可被 AI「只回复保护白名单成员」复用）';
+/** 把保护白名单渲染到列表框（仅保留保护白名单；旧版客人段会在解析时忽略） */
+function combinedWhitelistToLines(whitelist) {
+    return WHITELIST_PROTECT_HEADER + '\n' + whitelistToLines(whitelist);
+}
+function parseWhitelistLines(text) {
+    const out = [];
+    for (const raw of String(text == null ? '' : text).split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const i = line.indexOf('|');
+        if (i >= 0) {
+            const nm = line.slice(0, i).trim();
+            const tc = line.slice(i + 1).trim().replace(/^#/, '');
+            if (nm || tc) out.push({ name: nm, tripcode: tc });
+        } else {
+            out.push({ name: line, tripcode: '' });
+        }
+    }
+    return out;
+}
+/** 解析白名单文本：`# 保护…` 段 → 保护白名单；旧版 `# 客人…` 段兼容忽略 */
+function parseCombinedWhitelist(text) {
+    const protectLines = [];
+    let section = 'protect';
+    for (const raw of String(text == null ? '' : text).split(/\r?\n/)) {
+        const line = raw.trim();
+        if (/^#\s*客人/.test(line)) { section = 'guest'; continue; }
+        if (/^#\s*保护/.test(line)) { section = 'protect'; continue; }
+        if (!line || line.startsWith('#')) continue;
+        if (section === 'protect') protectLines.push(line);
+    }
+    return { whitelist: parseWhitelistLines(protectLines.join('\n')) };
+}
+
+function buildFeatureBars(st, isBot) {
+    const ai = st.ai || {};
+    const tg = ai.toggles || {};
+    const prompts = ai.prompts || {};
+    const bars = [];
+    // 轻言轻语开关：bot 与聊天账号都有（bot 默认开启；聊天账号默认关闭）
+    bars.push(featBar('meMode', '轻言轻语', isBot ? (ai.meMode !== false) : (ai.meMode === true), ''));
+    if (isBot) {
+        bars.push(featBar('enabled', 'AI 引擎', ai.enabled !== false, ''));
+        bars.push(featBar('autoSend', '自动回复', ai.autoSend !== false, ''));
+        bars.push(featBar('welcome', '欢迎新人', !!tg.welcome,
+            '<div class="field"><label>欢迎新人提示词（{name} 会替换为新人名字）</label><textarea id="cfg-p-welcome" rows="3">' + esc(prompts.welcome || '') + '</textarea></div>'));
+        bars.push(featBar('leave', '送别离开', !!tg.leave,
+            '<div class="field"><label>送别提示词（{name} 会替换为离开者名字）</label><textarea id="cfg-p-farewell" rows="3">' + esc(prompts.farewell || '') + '</textarea></div>'));
+        bars.push(featBar('interject', '主动插嘴', !!tg.interject,
+            '<div class="field"><label>主动插嘴概率（%）</label><input type="number" id="cfg-interject-chance" min="0" max="100" step="1" value="' + esc(Number.isFinite(Number(ai.interjectChance)) ? ai.interjectChance : 10) + '"></div>' +
+            '<div class="field"><label>主动插嘴提示词</label><textarea id="cfg-p-interject" rows="3">' + esc(prompts.interject || '') + '</textarea></div>'));
+        bars.push(featBar('guard', '脏话安保', tg.guard !== false,
+            '<div class="field"><label>违禁词（安保用，逗号 / 换行分隔）</label><textarea id="cfg-banned" rows="3">' + esc(ai.bannedWords || '') + '</textarea></div>'));
+    }
+    return bars.join('') +
+        (isBot ? ('<div class="field" style="margin-top:4px"><label>日结 / AI 日记时间（HH:MM）</label><input type="text" id="cfg-diary-time" value="' + esc(ai.diaryTime || '23:57') + '" placeholder="23:57"></div>' +
+            '<div class="hint">日记/日结按上面的时间自动生成；欢迎、送别、主动插嘴和安保开关仍由右侧按钮即时切换。</div>') : '') +
+        '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="features">💾 保存功能设置</button></div>';
+}
+
+function buildListSection(st, isBot) {
+    const ai = st.ai || {};
+    let html =
+        '<div class="field"><label>封禁名单（房主时生效；每行一个：用户名 / Tripcode / 32 位用户 ID）</label><textarea id="cfgBanlist" rows="5" placeholder="加载中…"></textarea></div>' +
+        '<div class="hint">名单内的人进房或发言时会被自动封禁。</div>';
+    if (isBot) {
+        html +=
+            '<div class="field" style="margin-top:12px"><label>保护白名单（每行：名字 或 名字|Tripcode）</label><textarea id="cfgWhitelist" rows="7" placeholder="' + esc(PERSONAL.whitelistExample || '主人|XXXXXXXXXX.\n某位朋友') + '"></textarea></div>' +
+            '<div class="hint">每行 <code>名字</code> 或 <code>名字|Tripcode</code>，名单内的人不会被踢出或封禁，并被 AI 配置 → 触发 →「只回复保护白名单成员」复用；有 Tripcode 主要校验 Tripcode，无则校验名字（完全一致）。以 <code>#</code> 开头的说明行会被忽略。</div>' +
+            '<div class="field" style="margin-top:12px"><label>主人白名单（Tripcode，多个用逗号 / 换行分隔）</label><textarea id="cfg-owner" rows="3" placeholder="每个 Tripcode 一行">' + esc(ai.masterTripcode || '') + '</textarea></div>' +
+            '<div class="hint">主人可识别并执行 /房主、/封禁 等指令。</div>';
+    }
+    return html + '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="lists">💾 保存名单</button></div>';
+}
+
+function splitListText(v) {
+    return String(v == null ? '' : v).split(/[,，、\n]/).map(s => s.trim()).filter(Boolean);
+}
+
+function aiTypeOptions(current) {
+    return optionsHtml([
+        ['openai', 'OpenAI 兼容'],
+        ['anthropic', 'Anthropic'],
+        ['gemini', 'Gemini'],
+        ['webhook', 'Webhook'],
+        ['custom', '自定义模块']
+    ], current || 'openai');
+}
+
+function aiAddrPlaceholder(type) {
+    if (type === 'webhook') return 'https://example.com/ai';
+    if (type === 'custom') return '例如：./my-ai.js';
+    if (type === 'anthropic') return 'https://api.anthropic.com';
+    if (type === 'gemini') return 'https://generativelanguage.googleapis.com';
+    return 'https://open.bigmodel.cn/api/paas/v4';
+}
+
+function buildAiCardHtml(a, idx) {
+    const p = (a && a.provider) || {};
+    const type = p.type || 'openai';
+    const addr = type === 'webhook' ? (p.url || '') : (type === 'custom' ? (p.module || '') : (p.baseUrl || ''));
+    const keyMask = p.apiKey ? '已保存 ' + p.apiKey + '（留空不修改）' : '未设置，可留空';
+    const opts = p.options && Object.keys(p.options).length ? JSON.stringify(p.options, null, 2) : '';
+    const headers = p.headers && Object.keys(p.headers).length ? JSON.stringify(p.headers, null, 2) : '';
+    return '<div class="ai-card" data-ai-id="' + esc(a.id || ('ai-' + idx)) + '">' +
+        '<div class="ai-card-head">' +
+            '<span class="ai-index">' + (idx + 1) + '</span>' +
+            '<label class="ai-enable"><input type="checkbox" class="ai-enabled"' + (a.enabled !== false ? ' checked' : '') + '> 启用</label>' +
+            '<input type="text" class="ai-name" value="' + esc(a.name || ('AI ' + (idx + 1))) + '" placeholder="AI 名称">' +
+            '<button type="button" class="ai-del" title="移除这个 AI">✕</button>' +
+        '</div>' +
+        '<div class="field row2 ai-row">' +
+            '<div><label>类型</label><select class="ai-type">' + aiTypeOptions(type) + '</select></div>' +
+            '<div><label>接口地址 / URL / 模块</label><input type="text" class="ai-addr" value="' + esc(addr) + '" placeholder="' + esc(aiAddrPlaceholder(type)) + '"></div>' +
+        '</div>' +
+        '<div class="field row2 ai-row">' +
+            '<div><label>模型</label><input type="text" class="ai-model" value="' + esc(p.model || '') + '" placeholder="例如：doubao-seed-2-1-turbo-260628"></div>' +
+            '<div><label>API Key <span class="ai-key-hint">留空不改</span></label><input type="password" class="ai-key" value="" autocomplete="new-password" placeholder="' + esc(keyMask) + '"></div>' +
+        '</div>' +
+        '<div class="field"><label>独立人设（留空 = 使用账号默认人设）</label><textarea class="ai-persona" rows="4" placeholder="可选：这个模型独立的人设">' + esc(a.persona || '') + '</textarea></div>' +
+        '<details class="ai-adv"><summary>高级参数（模型选项 / 请求头 / 温度 / 最大 tokens）</summary>' +
+            '<div class="field"><label>模型选项 options（JSON 对象，例如 {"thinking":{"type":"disabled"}}）</label><textarea class="ai-options" rows="2">' + esc(opts) + '</textarea></div>' +
+            '<div class="field"><label>额外请求头 headers（JSON 对象，可选）</label><textarea class="ai-headers" rows="2">' + esc(headers) + '</textarea></div>' +
+            '<div class="field row2">' +
+                '<div><label>Temperature（0–2）</label><input type="number" class="ai-temp" step="0.1" min="0" max="2" value="' + (p.temperature !== undefined ? esc(p.temperature) : '') + '"></div>' +
+                '<div><label>最大 tokens</label><input type="number" class="ai-max" step="1" min="1" value="' + (p.maxTokens !== undefined ? esc(p.maxTokens) : '') + '"></div>' +
+            '</div>' +
+        '</details>' +
+    '</div>';
+}
+
+function renderAiCards() {
+    const box = $('aiCards');
+    if (!box) return;
+    const list = Array.isArray(S.aiDraft) ? S.aiDraft : [];
+    box.innerHTML = list.length ? list.map((a, i) => buildAiCardHtml(a, i)).join('')
+        : '<div class="hint ai-empty">还没有 AI，点击下面「添加 AI」创建一个。</div>';
+}
+
+function collectAiCards() {
+    const old = Array.isArray(S.aiDraft) ? S.aiDraft : [];
+    const cards = Array.from(document.querySelectorAll('#aiCards .ai-card'));
+    const out = [];
+    const parseObj = (card, selector, label) => {
+        const raw = (card.querySelector(selector).value || '').trim();
+        if (!raw) return {};
+        try {
+            const v = JSON.parse(raw);
+            if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('需要 JSON 对象');
+            return v;
+        } catch (e) {
+            throw new Error(label + ' JSON 格式错误：' + e.message);
+        }
+    };
+    for (const card of cards) {
+        const id = card.getAttribute('data-ai-id') || ('ai-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5));
+        const orig = old.find(x => x && x.id === id) || { id, provider: {} };
+        const provider = { ...(orig.provider || {}) };
+        const type = card.querySelector('.ai-type').value;
+        const addr = card.querySelector('.ai-addr').value.trim();
+        provider.type = type;
+        if (type === 'webhook') { provider.url = addr; delete provider.baseUrl; delete provider.module; }
+        else if (type === 'custom') { provider.module = addr; delete provider.baseUrl; delete provider.url; }
+        else { provider.baseUrl = addr; delete provider.url; delete provider.module; }
+        provider.model = card.querySelector('.ai-model').value.trim();
+        const keyVal = card.querySelector('.ai-key').value.trim();
+        if (keyVal) provider.apiKey = keyVal;
+        else if (!provider.apiKey) provider.apiKey = '';
+        provider.options = parseObj(card, '.ai-options', '模型选项');
+        provider.headers = parseObj(card, '.ai-headers', '请求头');
+        for (const [sel, key, label] of [['.ai-temp', 'temperature', 'Temperature'], ['.ai-max', 'maxTokens', '最大 tokens']]) {
+            const raw = card.querySelector(sel).value.trim();
+            if (!raw) { delete provider[key]; continue; }
+            const n = Number(raw);
+            if (!Number.isFinite(n)) throw new Error(label + ' 必须是数字');
+            provider[key] = n;
+        }
+        out.push({
+            ...orig,
+            id,
+            name: card.querySelector('.ai-name').value.trim() || ('AI ' + (out.length + 1)),
+            enabled: card.querySelector('.ai-enabled').checked,
+            persona: card.querySelector('.ai-persona').value,
+            provider
+        });
+    }
+    return out;
+}
+
+function bindAiEditor() {
+    const box = $('aiCards');
+    if (!box) return;
+    renderAiCards();
+    if ($('btnAddAi')) $('btnAddAi').onclick = () => {
+        try {
+            S.aiDraft = collectAiCards();
+            const used = new Set(S.aiDraft.map(x => x.id));
+            let id;
+            do { id = 'ai-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5); } while (used.has(id));
+            S.aiDraft.push({
+                id, name: '新 AI', enabled: true, persona: '',
+                provider: { type: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', apiKey: '', options: {} }
+            });
+            renderAiCards();
+        } catch (e) { toast(e.message); }
+    };
+    box.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.ai-del');
+        if (!btn) return;
+        try {
+            S.aiDraft = collectAiCards();
+            const card = btn.closest('.ai-card');
+            const id = card && card.getAttribute('data-ai-id');
+            S.aiDraft = S.aiDraft.filter(x => x.id !== id);
+            renderAiCards();
+        } catch (e) { toast(e.message); }
+    });
+    box.addEventListener('change', (ev) => {
+        if (!ev.target.classList.contains('ai-type')) return;
+        const card = ev.target.closest('.ai-card');
+        const addr = card && card.querySelector('.ai-addr');
+        if (addr) addr.placeholder = aiAddrPlaceholder(ev.target.value);
+    });
+}
+
+function bindAiTabs() {
+    const tabs = Array.from(document.querySelectorAll('.cfg-ai-tab'));
+    if (!tabs.length) return;
+    tabs.forEach(tab => {
+        tab.onclick = () => {
+            const target = tab.getAttribute('data-ai-tab');
+            tabs.forEach(t => t.classList.toggle('active', t === tab));
+            document.querySelectorAll('.cfg-ai-panel').forEach(panel => {
+                panel.classList.toggle('active', panel.getAttribute('data-ai-panel') === target);
+            });
+        };
+    });
+}
+
+function validateAiListForSave(list) {
+    if (!Array.isArray(list) || !list.length) throw new Error('至少保留一个 AI');
+    for (const a of list) {
+        const p = (a && a.provider) || {};
+        const type = String(p.type || 'openai');
+        if (!String(a && a.name || '').trim()) throw new Error('AI 名称不能为空');
+        if (type === 'webhook') {
+            if (!p.url) throw new Error('Webhook 类型的「' + a.name + '」缺少 URL');
+        } else if (type === 'custom') {
+            if (!p.module) throw new Error('自定义模块「' + a.name + '」缺少模块路径');
+        } else {
+            if (!p.model) throw new Error('AI「' + a.name + '」缺少模型名称');
+            if (!p.baseUrl) throw new Error('AI「' + a.name + '」缺少接口地址');
+        }
+    }
+    return list;
+}
+
+function readRulesPayload() {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    const prob = Number(val('cfg-trigger-prob'));
+    const cooldown = Number(val('cfg-cooldown-sec'));
+    const globalCooldown = Number(val('cfg-global-cooldown-sec'));
+    const contextMessages = Number(val('cfg-context-messages'));
+    const maxReplyChars = Number(val('cfg-max-reply-chars'));
+    const ignoreStale = Number(val('cfg-ignore-stale'));
+    if (!Number.isFinite(prob) || prob < 0 || prob > 100) throw new Error('随机回复概率需在 0–100 之间');
+    for (const [v, label] of [[cooldown, '用户冷却'], [globalCooldown, '全局冷却'], [ignoreStale, '忽略过期消息']]) {
+        if (!Number.isFinite(v) || v < 0) throw new Error(label + '需为不小于 0 的数字');
+    }
+    if (!Number.isFinite(contextMessages) || contextMessages < 0 || contextMessages > 200 || !Number.isInteger(contextMessages)) {
+        throw new Error('上下文条数需为 0–200 的整数');
+    }
+    if (!Number.isFinite(maxReplyChars) || maxReplyChars < 1 || maxReplyChars > 4000) {
+        throw new Error('回复最大字数需在 1–4000 之间');
+    }
+    return {
+        mentionOnly: checked('cfg-mention-only'),
+        replyOnly: checked('cfg-reply-only'),
+        ignoreDM: checked('cfg-ignore-dm'),
+        ignoreBots: checked('cfg-ignore-bots'),
+        interjectAdaptive: checked('cfg-interject-adaptive'),
+        trigger: {
+            mention: true,
+            prefixes: splitListText(val('cfg-trigger-prefix')),
+            all: checked('cfg-trigger-all'),
+            probability: prob / 100
+        },
+        cooldownSec: cooldown,
+        globalCooldownSec: globalCooldown,
+        contextMessages: contextMessages,
+        maxReplyChars: maxReplyChars,
+        ignoreStaleSec: ignoreStale
+    };
+}
+
+/** 从当前配置表单里取一份完整的 AI 配置（人设 + 模型/API + 规则 + 提示词 + 行为开关） */
+function collectAiPresetFromForm() {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    const featOn = (key) => {
+        const el = document.querySelector('.feat-light[data-feat-toggle="' + key + '"]');
+        if (el) return el.classList.contains('on');
+        return !!(S.state && S.state.ai && S.state.ai[key]);
+    };
+    const list = validateAiListForSave(collectAiCards());
+    const rules = readRulesPayload();
+    const chanceRaw = val('cfg-interject-chance').trim();
+    let interjectChance = 10;
+    if (chanceRaw !== '') {
+        const n = Number(chanceRaw);
+        if (!Number.isFinite(n)) throw new Error('主动插嘴概率需为数字');
+        interjectChance = Math.max(0, Math.min(100, n));
+    } else if (S.state && S.state.ai && Number.isFinite(Number(S.state.ai.interjectChance))) {
+        interjectChance = Number(S.state.ai.interjectChance);
+    }
+    const toggles = {};
+    for (const k of ['welcome', 'leave', 'interject', 'guard']) toggles[k] = featOn(k);
+    return {
+        persona: val('cfg-persona'),
+        ais: list,
+        prompts: {
+            welcome: val('cfg-p-welcome'),
+            farewell: val('cfg-p-farewell'),
+            interject: val('cfg-p-interject')
+        },
+        toggles,
+        enabled: featOn('enabled'),
+        autoSend: featOn('autoSend'),
+        meMode: featOn('meMode'),
+        bannedWords: val('cfg-banned'),
+        interjectChance,
+        diaryTime: val('cfg-diary-time').trim() || '23:57',
+        nicknames: Array.isArray(S.nicknames) ? S.nicknames.slice() : [],
+        ...rules
+    };
+}
+
+let aiPresets = [];
+function renderAiPresetList() {
+    const box = $('aiPresetList');
+    if (!box) return;
+    if (!aiPresets.length) {
+        box.innerHTML = '<div class="hint preset-empty">还没有保存的预设。保存当前 AI 配置后可以在这里一键调用。</div>';
+        return;
+    }
+    box.innerHTML = aiPresets.map(p => {
+        const models = (p.models || []).map(m => (m.name || 'AI') + (m.model ? '（' + m.model + '）' : '')).join('、');
+        const when = p.updatedAt ? new Date(Number(p.updatedAt)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+        return '<div class="preset-row" data-preset-id="' + esc(p.id || '') + '">' +
+            '<div class="preset-info">' +
+                '<div class="preset-name">' + esc(p.name || '未命名预设') + '</div>' +
+                '<div class="preset-meta">' + esc(String(p.aiCount || 0) + ' 个 AI' + (models ? ' · ' + models : '') + (when ? ' · ' + when : '')) + '</div>' +
+            '</div>' +
+            '<div class="preset-ops">' +
+                '<button type="button" class="primary preset-apply">应用</button>' +
+                '<button type="button" class="preset-del">删除</button>' +
+            '</div>' +
+        '</div>';
+    }).join('');
+}
+async function loadAiPresetsIntoDrawer(accountId) {
+    const r = await apiGet('/api/ai/presets');
+    if (cfgDrawerAccountId !== accountId) return;
+    if (r && r.ok) aiPresets = Array.isArray(r.presets) ? r.presets : [];
+    else aiPresets = [];
+    renderAiPresetList();
+}
+function bindAiPresets() {
+    const saveBtn = $('btnSavePreset');
+    if (saveBtn) saveBtn.onclick = async () => {
+        const nameEl = $('cfg-preset-name');
+        const name = nameEl ? nameEl.value.trim() : '';
+        if (!name) { toast('请填写预设名称'); return; }
+        let ai;
+        try { ai = collectAiPresetFromForm(); } catch (e) { toast(e.message); return; }
+        const orig = saveBtn.textContent;
+        saveBtn.disabled = true; saveBtn.textContent = '保存中…';
+        try {
+            const r = await post('/api/ai/presets', { action: 'save', accountId: S.accountId, name, ai });
+            if (!r.ok) { toast('保存预设失败：' + (r.error || '')); return; }
+            aiPresets = Array.isArray(r.presets) ? r.presets : aiPresets;
+            renderAiPresetList();
+            toast('已保存预设「' + name + '」，并同步到当前账号');
+            refreshState();
+            loadAccounts();
+        } finally {
+            saveBtn.disabled = false; saveBtn.textContent = orig;
+        }
+    };
+    const box = $('aiPresetList');
+    if (box) box.addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('button');
+        if (!btn) return;
+        const row = btn.closest('.preset-row');
+        const id = row && row.getAttribute('data-preset-id');
+        const item = aiPresets.find(p => p && p.id === id);
+        if (!item) return;
+        if (btn.classList.contains('preset-apply')) {
+            if (!(await uiConfirm('应用预设「' + item.name + '」会覆盖当前账号的 AI 模型/API、人设、触发规则、提示词和 AI 行为开关，确定？', { title: '应用预设', okText: '应用' }))) return;
+            btn.disabled = true;
+            const r = await post('/api/ai/presets', { action: 'apply', accountId: S.accountId, id });
+            btn.disabled = false;
+            if (!r.ok) { toast('应用预设失败：' + (r.error || '')); return; }
+            toast('已应用预设「' + item.name + '」');
+            await openConfig();
+            return;
+        }
+        if (btn.classList.contains('preset-del')) {
+            if (!(await uiConfirm('删除预设「' + item.name + '」？', { title: '删除预设', okText: '删除', danger: true }))) return;
+            const r = await post('/api/ai/presets', { action: 'delete', id });
+            if (!r.ok) { toast('删除预设失败：' + (r.error || '')); return; }
+            aiPresets = Array.isArray(r.presets) ? r.presets : aiPresets.filter(p => p.id !== id);
+            renderAiPresetList();
+            toast('已删除预设');
+        }
+    });
+}
+
+function buildScheduleSection(st) {
+    const ai = st.ai || {};
+    const tg = ai.toggles || {};
+    const mode = ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
+    return '<div class="checks">' + chkHtml('cfg-schedule-enabled', '启用定时播报', !!tg.hourly, '独立于 AI 引擎；账号在线时按规则发送') + '</div>' +
+        '<div class="field row2">' +
+            '<div><label>模式</label><select id="cfg-schedule-mode">' + optionsHtml([['fixed', '固定时刻网格（每 N 分钟整点）'], ['interval', '间隔 + 随机抖动']], mode) + '</select></div>' +
+            '<div><label>间隔（分钟）</label><input type="number" id="cfg-hourly-min" min="1" step="1" value="' + esc(ai.hourlyIntervalMin || 30) + '"></div>' +
+            '<div><label>抖动（分钟）</label><input type="number" id="cfg-schedule-jitter" min="0" step="1" value="' + esc(ai.hourlyJitterMin ?? 2) + '" title="仅 interval 模式生效"></div>' +
+        '</div>' +
+        '<div class="field"><label>播报内容池（每行一条，随机抽取，尽量不连续重复）</label><textarea id="cfg-schedule-messages" rows="5" placeholder="例如：&#10;{cn_time}，休息一下喵～&#10;{time} {weekday}，陪我说说话吧">' + esc((ai.hourlyMessages || []).join('\n')) + '</textarea></div>' +
+        '<div class="hint">占位符：<code>{time}</code> 15:07 · <code>{cn_time}</code> 一五〇七 · <code>{hour}</code> 15 · <code>{minute}</code> 07 · <code>{weekday}</code> 周六</div>' +
+        '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="schedule">💾 保存定时播报</button></div>';
+}
+
+function buildRulesSection(st) {
+    const ai = st.ai || {};
+    const trig = ai.trigger || {};
+    const pct = Math.round((Number(trig.probability) || 0) * 1000) / 10;
+    return '<div class="checks">' +
+            chkHtml('cfg-mention-only', '仅回复 @ / 点名', ai.mentionOnly === true, '开启后忽略前缀、全部消息和随机概率触发（私聊也会被忽略）') +
+            chkHtml('cfg-trigger-all', '所有消息都回复', !!trig.all, '除命令外，每条真人消息都触发') +
+            chkHtml('cfg-reply-only', '只回复保护白名单成员', ai.replyOnly === true, '开启后仅回复「保护白名单」内的成员（名单在配置 → 名单中维护；有 Tripcode 主要校验 Tripcode，无则校验名字）') +
+            chkHtml('cfg-ignore-dm', '忽略私信', ai.ignoreDM === true, '私信不触发 AI，也不进入 AI 上下文') +
+            chkHtml('cfg-ignore-bots', '忽略其他 bot 设备', ai.ignoreBots === true, '发送者设备为 bot 时忽略') +
+            chkHtml('cfg-interject-adaptive', '自适应回复', ai.interjectAdaptive !== false, '自适应回复：按最近 3 分钟真人消息活跃度自动调整主动插嘴概率，房间越活跃实际概率越低；关闭时始终使用「主动插嘴概率」的基础值') +
+        '</div>' +
+        '<div class="field row2">' +
+            '<div><label>触发前缀（逗号 / 换行分隔）</label><input type="text" id="cfg-trigger-prefix" value="' + esc((trig.prefixes || []).join(', ')) + '" placeholder="例如：/聊, !ai"></div>' +
+            '<div><label>随机回复概率（%）</label><input type="number" id="cfg-trigger-prob" min="0" max="100" step="0.1" value="' + esc(pct) + '"></div>' +
+        '</div>' +
+        '<div class="field row2">' +
+            '<div><label>用户冷却（秒）</label><input type="number" id="cfg-cooldown-sec" min="0" step="1" value="' + esc(Number(ai.cooldownSec) || 0) + '"></div>' +
+            '<div><label>全局冷却（秒）</label><input type="number" id="cfg-global-cooldown-sec" min="0" step="1" value="' + esc(Number(ai.globalCooldownSec) || 0) + '"></div>' +
+            '<div><label>上下文条数</label><input type="number" id="cfg-context-messages" min="0" max="200" step="1" value="' + esc(Number(ai.contextMessages ?? 10)) + '"></div>' +
+        '</div>' +
+        '<div class="field row2">' +
+            '<div><label>回复最大字数</label><input type="number" id="cfg-max-reply-chars" min="1" max="4000" step="1" value="' + esc(Number(ai.maxReplyChars ?? 200)) + '"></div>' +
+            '<div><label>忽略过期消息（秒，0=不限）</label><input type="number" id="cfg-ignore-stale" min="0" step="1" value="' + esc(Number(ai.ignoreStaleSec) || 0) + '"></div>' +
+        '</div>' +
+        '<div class="hint">这些规则只影响 AI 回复/插嘴触发；「保护白名单」统一在「名单」模块维护（有 Tripcode 主要校验 Tripcode，无则校验名字），白名单内成员同时不会被踢出或封禁。AI 引擎关闭、自动回复关闭或主人指令仍然优先生效。</div>';
+}
+
+function buildConfigHtml(st, isBot) {
+    const a = st.account || {};
+    const room = st.targetRoom || {};
+    const ai = st.ai || {};
+    const deviceList = Object.entries(DEVICE_MAP).map(([k, v]) => [k, v[0] + ' ' + k + '（' + v[1] + '）']);
+
+    const accBody =
+        '<div class="field"><label>用户名（游戏内名称，最多 10 字符）</label><input type="text" id="cfg-name" maxlength="10" value="' + esc(a.name || '') + '" placeholder="例如：Kanra"></div>' +
+        (isBot ?
+            '<div class="field"><label>昵称（被点名时会触发回复；可多个，回车 / 逗号分隔）</label>' +
+                '<div class="capsule-box" id="nickCapsules"><input class="capsule-input" id="nickInput" placeholder="输入昵称后回车添加…" autocomplete="off"></div>' +
+            '</div>' : '') +
+        '<div class="field"><label>登录 Tripcode（' + (a.hasTripcode ? '已设置，留空不修改' : '未设置，可留空') + '）</label><input type="password" id="cfg-tripcode" value="" autocomplete="new-password" placeholder="' + (a.hasTripcode ? '••••••（留空保持不变）' : '可选') + '"></div>' +
+        '<div class="field row2">' +
+            '<div><label>头像 Icon</label><select id="cfg-icon">' + optionsHtml(ICON_OPTIONS, a.icon || 'kanra') + '</select></div>' +
+            '<div><label>设备（重新登录后生效）</label><select id="cfg-device">' + optionsHtml(deviceList, a.device || 'desktop') + '</select></div>' +
+        '</div>' +
+        '<div class="field"><label>语言</label><select id="cfg-language">' + optionsHtml(LANG_OPTIONS, a.language || 'zh-CN') + '</select></div>' +
+        '<div class="sec-title">目标房间</div>' +
+        '<div class="field row2">' +
+            '<div><label>房间 ID</label><input type="text" id="cfg-room-id" value="' + esc(room.id || '') + '" placeholder="房间 ID"></div>' +
+            '<div><label>房间名（不知道 ID 时按名字查找）</label><input type="text" id="cfg-room-name" value="' + esc(room.name || '') + '" placeholder="房间名"></div>' +
+        '</div>' +
+        '<div class="checks">' +
+            chkHtml('cfg-auto-first', '自动进入大厅第一个房间', !!room.autoJoinFirstRoom, '没有填房间 ID / 名字时，自动进大厅第一个房间') +
+            chkHtml('cfg-auto-rejoin', '掉线 / 被踢后自动回房', room.autoRejoin !== false, '关闭后只会在首次进房，之后离开不再自动回房') +
+        '</div>' +
+        '<div class="hint">修改用户名 / 头像 / 设备 / 语言 / Tripcode 会让该账号自动重新登录。</div>' +
+        '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="account">💾 保存账号</button></div>';
+
+    const aiBody = isBot ?
+        '<input type="hidden" id="cfg-persona" value="' + esc(ai.persona || '') + '">' +
+        '<div class="hint">支持 OpenAI 兼容、Anthropic、Gemini、Webhook 和自定义模块；每个启用的 AI 都会独立回复，多个 AI 按顺序发送。每个模型的「独立人设」留空时使用账号默认人设。</div>' +
+        '<div id="aiCards" class="ai-cards"></div>' +
+        '<div class="ai-tools"><button type="button" id="btnAddAi">＋ 添加 AI</button><span class="hint">API Key 只保存在本机 config.json，面板只显示后四位。</span></div>' : '';
+
+    const presetBody = isBot ?
+        '<div class="hint">保存当前表单里的 AI 模型 / API Key / 独立人设 / 触发规则 / 提示词 / AI 行为开关，并同时保存到当前账号；应用预设只覆盖这些 AI 配置，不会改账号、房间、音乐、定时播报和身份白名单。</div>' +
+        '<div class="field row2 preset-save-row">' +
+            '<div><label>预设名称</label><input type="text" id="cfg-preset-name" maxlength="60" placeholder="例如：猫娘 · 豆包"></div>' +
+            '<div style="flex:0 0 auto"><button type="button" class="primary" id="btnSavePreset">💾 保存为预设</button></div>' +
+        '</div>' +
+        '<div id="aiPresetList" class="preset-list"><div class="hint">加载中…</div></div>' : '';
+
+    const rulesBody = isBot ? buildRulesSection(st) : '';
+    const aiConfigBody = isBot ?
+        '<div class="cfg-ai-tabs" role="tablist" aria-label="AI 配置">' +
+            '<button type="button" class="cfg-ai-tab active" data-ai-tab="models">模型</button>' +
+            '<button type="button" class="cfg-ai-tab" data-ai-tab="rules">触发</button>' +
+            '<button type="button" class="cfg-ai-tab" data-ai-tab="presets">预设</button>' +
+        '</div>' +
+        '<div class="cfg-ai-panel active" data-ai-panel="models">' + aiBody + '</div>' +
+        '<div class="cfg-ai-panel" data-ai-panel="rules">' + rulesBody + '</div>' +
+        '<div class="cfg-ai-panel" data-ai-panel="presets">' + presetBody + '</div>' +
+        '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="ai">💾 保存 AI 配置</button></div>' : '';
+
+    const mods = [];
+    let num = 1;
+    mods.push(cfgModule('account', cfgModuleHead(num++, '账号', 'account'), accBody));
+    const soundOn = !(st.client && st.client.soundEffects === false);
+    const soundBody =
+        '<div class="checks">' +
+            chkHtml('cfg-sound-effects', '收到新消息时播放 DRRR 效果音（动画原版）', soundOn, '普通消息=气泡音；轻言轻语/私聊=耳语音（按音量衰减）；成员进出等系统事件有对应音效。自己的消息与历史加载不播放。') +
+        '</div>' +
+        '<div class="hint">全局设置（所有账号共用，立即生效并写入 config.json）；只影响本面板浏览器里的播放。' +
+            ' <button type="button" id="btnTestSfx" class="sfx-test-btn">🔊 试听</button></div>';
+    mods.push(cfgModule('sound', cfgModuleHead(num++, '音效（全局）', 'sound'), soundBody));
+    if (isBot) mods.push(cfgModule('ai', cfgModuleHead(num++, 'AI 配置', 'ai'), aiConfigBody));
+    mods.push(cfgModule('schedule', cfgModuleHead(num++, '定时播报', 'schedule'), buildScheduleSection(st)));
+    mods.push(cfgModule('features', cfgModuleHead(num++, '功能', 'features'), buildFeatureBars(st, isBot)));
+    mods.push(cfgModule('lists', cfgModuleHead(num++, '名单（封禁' + (isBot ? ' / 白名单 / 身份' : '') + '）', 'lists'), buildListSection(st, isBot)));
+
+    return '<div class="cfg-accordion">' + mods.join('') + '</div>' +
+        '<div class="cfg-actions">' +
+            '<button id="cfgRelogin">🔄 重新登录</button>' +
+            '<button id="cfgCloseBtn">关闭</button>' +
+        '</div>' +
+        '<div class="hint">保存后立即写入 config.json；修改用户名 / 头像 / 设备 / 语言 / Tripcode 会自动重新登录。</div>';
+}
+
+function renderNickCapsules() {
+    const box = $('nickCapsules');
+    if (!box) return;
+    const inp = $('nickInput');
+    box.querySelectorAll('.capsule').forEach(n => n.remove());
+    S.nicknames.forEach((name, i) => {
+        const c = document.createElement('span');
+        c.className = 'capsule';
+        const sp = document.createElement('span');
+        sp.textContent = name;
+        const b = document.createElement('button');
+        b.type = 'button'; b.textContent = '×'; b.title = '移除昵称';
+        b.onclick = (ev) => { ev.stopPropagation(); S.nicknames.splice(i, 1); renderNickCapsules(); if (inp) inp.focus(); };
+        c.append(sp, b);
+        box.insertBefore(c, inp);
+    });
+}
+function addNicknames(raw) {
+    const parts = String(raw == null ? '' : raw).split(/[,，、\n]/).map(s => s.trim()).filter(Boolean);
+    for (const p of parts) {
+        if (!S.nicknames.some(n => n.toLowerCase() === p.toLowerCase())) S.nicknames.push(p);
+    }
+    renderNickCapsules();
+}
+function bindNickCapsules() {
+    renderNickCapsules();
+    const box = $('nickCapsules'), inp = $('nickInput');
+    if (!box || !inp) return;
+    box.addEventListener('click', () => inp.focus());
+    inp.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ',' || ev.key === '，' || ev.key === '、') {
+            ev.preventDefault();
+            if (inp.value.trim()) { addNicknames(inp.value); inp.value = ''; }
+        } else if (ev.key === 'Backspace' && !inp.value && S.nicknames.length) {
+            S.nicknames.pop(); renderNickCapsules();
+        }
+    });
+    inp.addEventListener('blur', () => {
+        if (inp.value.trim()) { addNicknames(inp.value); inp.value = ''; }
+    });
+}
+async function loadBanlistIntoDrawer(accountId) {
+    const r = await apiGet('/api/banlist?account=' + encodeURIComponent(accountId));
+    if (cfgDrawerAccountId !== accountId) return;
+    const ta = $('cfgBanlist');
+    if (!ta || S.banlistDirty) return;
+    if (r && r.ok) {
+        const lines = [];
+        for (const n of (r.names || [])) lines.push(n);
+        for (const id of (r.ids || [])) lines.push(id);
+        ta.value = lines.join('\n');
+    } else {
+        ta.placeholder = '读取封禁名单失败：' + ((r && r.error) || '');
+    }
+}
+async function openConfig() {
+    if (!S.accountId) return;
+    if (cfgDrawerAccountId !== S.accountId || !S.state || S.state.id !== S.accountId) {
+        const st = await apiGet(accountUrl('/api/state'));
+        if (!st || !st.id) { toast('读取账号配置失败：' + ((st && st.error) || '账号不存在')); return; }
+        onState(st);
+    }
+    const st = S.state;
+    if (!st || st.id !== S.accountId) { toast('读取账号配置失败'); return; }
+    const isBot = st.type === 'bot';
+    cfgDrawerAccountId = S.accountId;
+    S.nicknames = Array.isArray(st.ai && st.ai.nicknames) ? st.ai.nicknames.slice() : [];
+    S.aiDraft = Array.isArray(st.ai && st.ai.ais) ? JSON.parse(JSON.stringify(st.ai.ais)) : [];
+    aiPresets = [];
+    S.banlistDirty = false;
+    $('drawerTitle').textContent = isBot ? '⚙ 配置 · bot账号' : '⚙ 配置 · 聊天账号';
+    const body = $('drawerBody');
+    body.innerHTML = buildConfigHtml(st, isBot);
+    body.scrollTop = 0;
+    $('musicDrawer').classList.remove('open');
+    $('drawer').classList.add('open');
+    if (isBot) bindNickCapsules();
+    if (isBot) bindAiTabs();
+    if (isBot) bindAiEditor();
+    if (isBot) bindAiPresets();
+    if (isBot) loadAiPresetsIntoDrawer(S.accountId);
+
+    // 效果音开关（全局，点击即保存）
+    const sfxChk = $('cfg-sound-effects');
+    if (sfxChk) sfxChk.onchange = async () => {
+        const on = !!sfxChk.checked;
+        sfxChk.disabled = true;
+        const r = await post('/api/client/config', { soundEffects: on });
+        sfxChk.disabled = false;
+        if (!r || !r.ok) {
+            sfxChk.checked = !on;
+            toast('保存音效开关失败：' + ((r && r.error) || ''));
+            return;
+        }
+        if (S.state) S.state.client = { ...(S.state.client || {}), ...(r.client || {}), soundEffects: on };
+        toast(on ? '已开启消息效果音' : '已关闭消息效果音');
+        if (on) playSfx('bubble', 1);
+    };
+    const sfxTest = $('btnTestSfx');
+    if (sfxTest) sfxTest.onclick = () => playSfx('bubble', 1, true);
+
+    // 保护白名单文本框（以 # 说明行开头，保存时解析为 whitelist）
+    const wl = $('cfgWhitelist');
+    if (wl) wl.value = combinedWhitelistToLines(st.whitelist);
+
+    const ta = $('cfgBanlist');
+    if (ta) ta.addEventListener('input', () => { S.banlistDirty = true; });
+
+    // 模块折叠（点击模块名展开/收起）
+    body.querySelectorAll('.cfg-mod-head').forEach(h => {
+        h.onclick = () => {
+            const mod = h.closest('.cfg-mod');
+            if (mod) mod.classList.toggle('open');
+        };
+    });
+
+    // 功能条：点击名称展开编辑内容，点击右侧亮灯切换开关（立即保存）
+    body.querySelectorAll('.feat-name').forEach(n => {
+        n.onclick = (ev) => {
+            ev.stopPropagation();
+            const bar = n.closest('.feat-bar');
+            if (bar) bar.classList.toggle('open');
+        };
+    });
+    body.querySelectorAll('.feat-light').forEach(lt => {
+        lt.onclick = (ev) => {
+            ev.stopPropagation();
+            const key = lt.getAttribute('data-feat-toggle');
+            const on = !lt.classList.contains('on');
+            lt.classList.toggle('on', on);
+            saveFeatureToggle(key, on, lt);
+        };
+    });
+
+    // 各模块的保存按钮
+    body.querySelectorAll('[data-cfg-save]').forEach(b => {
+        b.onclick = () => saveConfigModule(b.getAttribute('data-cfg-save'), st, isBot);
+    });
+
+    $('cfgRelogin').onclick = async () => {
+        if (!(await uiConfirm('确定让当前账号重新登录并回房？', { title: '重新登录', okText: '重新登录' }))) return;
+        const r = await post('/api/ai', { action: 'relogin', accountId: S.accountId });
+        if (!r.ok) toast('重新登录失败：' + (r.error || '')); else toast('已触发重新登录');
+    };
+    $('cfgCloseBtn').onclick = () => $('drawer').classList.remove('open');
+    loadBanlistIntoDrawer(S.accountId);
+}
+
+async function saveFeatureToggle(key, on, el) {
+    let payload;
+    if (key === 'enabled') payload = { ai: { enabled: on } };
+    else if (key === 'autoSend') payload = { ai: { autoSend: on } };
+    else if (key === 'meMode') payload = { ai: { meMode: on } };
+    else payload = { ai: { toggles: { [key]: on } } };
+    const r = await post('/api/ai', { action: 'save', accountId: S.accountId, payload });
+    if (!r.ok) {
+        if (el) el.classList.toggle('on', !on);   // 回滚
+        toast('保存失败：' + (r.error || ''));
+        return;
+    }
+    toast(on ? '已开启' : '已关闭');
+}
+
+async function saveConfigModule(module, st, isBot) {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    const btn = document.querySelector('[data-cfg-save="' + module + '"]');
+    const orig = btn ? btn.textContent : '';
+    const setBusy = (busy) => { if (btn) { btn.disabled = busy; btn.textContent = busy ? '保存中…' : orig; } };
+
+    let payload;
+    if (module === 'account') {
+        const name = val('cfg-name').trim();
+        if (name.length > 10) { toast('用户名不能超过 10 个字符'); return; }
+        payload = {
+            account: { name, icon: val('cfg-icon'), device: val('cfg-device'), language: val('cfg-language'), tripcode: val('cfg-tripcode') },
+            room: { id: val('cfg-room-id').trim(), name: val('cfg-room-name').trim(), autoJoinFirstRoom: checked('cfg-auto-first'), autoRejoin: checked('cfg-auto-rejoin') }
+        };
+        if (isBot) payload.ai = { nicknames: S.nicknames.slice() };
+    } else if (module === 'ai') {
+        let list, rules;
+        try { list = validateAiListForSave(collectAiCards()); } catch (e) { toast(e.message); return; }
+        try { rules = readRulesPayload(); } catch (e) { toast(e.message); return; }
+        S.aiDraft = JSON.parse(JSON.stringify(list));
+        payload = { ai: { ais: list, persona: val('cfg-persona'), ...rules } };
+    } else if (module === 'features') {
+        const chance = Number(val('cfg-interject-chance'));
+        const meLight = document.querySelector('.feat-light[data-feat-toggle="meMode"]');
+        const meOnNow = meLight
+            ? meLight.classList.contains('on')
+            : (isBot ? !!(st.ai && st.ai.meMode !== false) : !!(st.ai && st.ai.meMode === true));
+        const aiP = {
+            meMode: meOnNow,
+            bannedWords: val('cfg-banned'),
+            prompts: {
+                welcome: val('cfg-p-welcome'),
+                farewell: val('cfg-p-farewell'),
+                interject: val('cfg-p-interject')
+            }
+        };
+        if (isBot) {
+            aiP.diaryTime = val('cfg-diary-time').trim() || '23:57';
+            aiP.interjectChance = Number.isFinite(chance) ? Math.max(0, Math.min(100, chance)) : 10;
+        }
+        payload = { ai: aiP };
+    } else if (module === 'schedule') {
+        const interval = Number(val('cfg-hourly-min'));
+        const jitter = Number(val('cfg-schedule-jitter') || 0);
+        if (!Number.isFinite(interval) || interval < 1) { toast('播报间隔需为不小于 1 的分钟数'); return; }
+        if (!Number.isFinite(jitter) || jitter < 0) { toast('随机抖动需为不小于 0 的分钟数'); return; }
+        const messages = String(val('cfg-schedule-messages') || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const enabled = checked('cfg-schedule-enabled');
+        if (enabled && !messages.length) {
+            toast('启用定时播报时，至少填写一条播报内容'); return;
+        }
+        payload = {
+            ai: {
+                toggles: { hourly: enabled },
+                hourlyMode: val('cfg-schedule-mode') === 'interval' ? 'interval' : 'fixed',
+                hourlyIntervalMin: interval,
+                hourlyJitterMin: jitter,
+                hourlyMessages: messages
+            }
+        };
+    } else if (module === 'lists') {
+        setBusy(true);
+        let err = '';
+        if (isBot) {
+            const merged = parseCombinedWhitelist(val('cfgWhitelist'));
+            const ownerTcs = splitListText(val('cfg-owner')).join(', ');
+            const wr = await post('/api/ai', {
+                action: 'save', accountId: S.accountId,
+                payload: { whitelist: merged.whitelist, ai: { masterTripcode: ownerTcs } }
+            });
+            if (!wr.ok) err = '白名单保存失败：' + (wr.error || '');
+        }
+        const ta = $('cfgBanlist');
+        if (ta) {
+            const br = await post('/api/banlist', { action: 'set', accountId: S.accountId, text: ta.value });
+            if (!br.ok) err = (err ? err + '；' : '') + '封禁名单保存失败：' + (br.error || '');
+            else S.banlistDirty = false;
+        }
+        setBusy(false);
+        toast(err || '名单已保存');
+        return;
+    } else {
+        return;
+    }
+
+    setBusy(true);
+    try {
+        const r = await post('/api/ai', { action: 'save', accountId: S.accountId, payload });
+        if (!r.ok) { toast('保存失败：' + (r.error || '')); return; }
+        toast(r.relogin ? '已保存；登录信息有变更，正在重新登录…' : '已保存');
+        await loadAccounts();
+        setTimeout(refreshState, 500);
+    } finally {
+        setBusy(false);
+    }
+}
+
+// ============================================================
+// 音乐抽屉（搜索 / 点播 / FM / 配置）
+// ============================================================
+function renderMusicDrawerFromState() {
+    const st = S.state;
+    const auto = $('m-autoplay'), fmBtn = $('btnFm'), box = $('npBox');
+    if (!st) return;
+    const mu = st.music || {};
+    const syncChk = $('m-sync-listen');
+    if (syncChk && document.activeElement !== syncChk) {
+        syncChk.checked = !(st.client && st.client.syncListen === false);
+    }
+    if (auto && document.activeElement !== auto) auto.checked = mu.autoPlay !== false;
+    const fmOn = !!(mu.fm && mu.fm.enabled);
+    S.fmEnabled = fmOn;
+    if (fmBtn) {
+        fmBtn.classList.toggle('on', fmOn);
+        fmBtn.classList.toggle('off', !fmOn);
+        fmBtn.textContent = '📻 FM漫游';
+        fmBtn.title = fmOn ? 'FM 漫游已开启（点击结束）' : 'FM 漫游未开启（点击开启）';
+    }
+    if (box) {
+        const info = npInfo(mu.np || (st.room && st.room.np));
+        if (!info) box.textContent = '当前没有播放音乐（在下方搜索并点播，或在房间发送「/点播 歌名」）';
+        else box.textContent = '♪ 当前播放：' + info.title + (info.url ? '' : '（无可用播放地址）');
+    }
+    renderMusicLibrary();
+}
+function musicKeyOf(song) {
+    if (!song) return '';
+    const id = String(song.id || '').trim();
+    const src = String(song.source || '').trim().toLowerCase();
+    if (id) return src + ':' + id;
+    return src + ':' + String(song.name || '').trim().toLowerCase() + ':' + String(song.artist || '').trim().toLowerCase();
+}
+function isMusicFav(song) {
+    const favs = (S.state && S.state.music && S.state.music.favorites) || [];
+    const key = musicKeyOf(song);
+    return !!key && favs.some(x => musicKeyOf(x) === key);
+}
+function appendLibrarySongRow(box, song, showTime) {
+    const row = document.createElement('div');
+    row.className = 'songrow';
+    const info = document.createElement('div');
+    info.className = 'sinfo';
+    const nm = document.createElement('div');
+    nm.className = 'sname';
+    nm.textContent = song.name || '未知歌曲';
+    nm.title = nm.textContent;
+    const meta = document.createElement('div');
+    meta.className = 'smeta';
+    const bits = [];
+    if (song.artist) bits.push(song.artist);
+    if (showTime && song.at) bits.push(new Date(Number(song.at)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }));
+    meta.textContent = bits.join(' · ') || '未知歌手';
+    info.append(nm, meta);
+    row.appendChild(info);
+    const star = document.createElement('button');
+    star.type = 'button';
+    star.className = 'music-star' + (isMusicFav(song) ? ' on' : '');
+    star.textContent = isMusicFav(song) ? '★' : '☆';
+    star.title = isMusicFav(song) ? '取消收藏' : '加入收藏';
+    star.onclick = () => toggleMusicFavorite(song, star);
+    row.appendChild(star);
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'primary';
+    play.style.cssText = 'padding:5px 12px;flex-shrink:0';
+    play.textContent = '点播';
+    play.onclick = () => {
+        // 历史记录可能只有房间 np 信息，补成 play() 能接受的结构
+        const target = {
+            id: song.id, name: song.name, artist: song.artist, source: song.source,
+            duration: song.duration, fee: song.fee, shareURL: song.shareURL || song.url || '', url: song.url || song.shareURL || ''
+        };
+        playSong(target, play);
+    };
+    row.appendChild(play);
+    box.appendChild(row);
+}
+function renderMusicLibrary() {
+    const mu = (S.state && S.state.music) || {};
+    const favs = Array.isArray(mu.favorites) ? mu.favorites : [];
+    const hist = Array.isArray(mu.history) ? mu.history : [];
+    const favBox = $('musicFavList'), favHint = $('musicFavHint');
+    const hisBox = $('musicHistoryList'), hisHint = $('musicHistoryHint');
+    if (favBox) {
+        favBox.innerHTML = '';
+        favs.forEach(song => appendLibrarySongRow(favBox, song, false));
+    }
+    if (favHint) favHint.style.display = favs.length ? 'none' : '';
+    if (hisBox) {
+        hisBox.innerHTML = '';
+        hist.forEach(song => appendLibrarySongRow(hisBox, song, true));
+    }
+    if (hisHint) hisHint.style.display = hist.length ? 'none' : '';
+}
+function switchMusicTab(tab) {
+    const id = ['search', 'fav', 'history'].includes(tab) ? tab : 'search';
+    document.querySelectorAll('.music-tab').forEach(b => b.classList.toggle('active', b.getAttribute('data-music-tab') === id));
+    document.querySelectorAll('.music-tab-panel').forEach(p => p.classList.toggle('active', p.id === 'musicTab' + id.charAt(0).toUpperCase() + id.slice(1)));
+}
+async function toggleMusicFavorite(song, btn) {
+    if (!S.accountId || !song) return;
+    if (btn) btn.disabled = true;
+    const r = await post('/api/music/fav', { accountId: S.accountId, song });
+    if (btn) btn.disabled = false;
+    if (!r.ok) { toast('收藏失败：' + (r.error || '')); return; }
+    if (S.state && S.state.id === S.accountId) {
+        S.state.music = S.state.music || {};
+        S.state.music.favorites = Array.isArray(r.favorites) ? r.favorites : (S.state.music.favorites || []);
+        renderMusicSongs();
+        renderMusicLibrary();
+    }
+    toast(r.added ? '已加入收藏' : '已取消收藏');
+}
+function openMusicDrawer() {
+    if (!S.state || S.state.id !== S.accountId) refreshState();
+    $('drawer').classList.remove('open');
+    renderMusicDrawerFromState();
+    $('musicDrawer').classList.add('open');
+}
+async function musicSearch() {
+    const inp = $('m-keyword'), list = $('musicList');
+    const kw = inp ? inp.value.trim() : '';
+    if (!kw) { toast('请输入歌名或歌手'); return; }
+    if (list) list.innerHTML = '<div class="hint">搜索中…（网易云 + QQ 音乐）</div>';
+    const r = await apiGet('/api/music/search?keyword=' + encodeURIComponent(kw));
+    if (!r.ok) { if (list) list.innerHTML = '<div class="hint">搜索失败：' + esc(r.error || '') + '</div>'; return; }
+    S.musicSongs = Array.isArray(r.songs) ? r.songs : [];
+    renderMusicSongs();
+}
+function renderMusicSongs() {
+    const list = $('musicList');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!S.musicSongs.length) {
+        list.innerHTML = '<div class="hint">没有找到歌曲，换个关键词试试。</div>';
+        return;
+    }
+    S.musicSongs.forEach((song, idx) => {
+        const row = document.createElement('div');
+        row.className = 'songrow';
+        if (song.cover) {
+            const img = document.createElement('img');
+            img.src = song.cover; img.alt = ''; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer';
+            img.style.cssText = 'width:34px;height:34px;border-radius:6px;object-fit:cover;flex-shrink:0;background:var(--hover)';
+            img.onerror = () => { img.style.display = 'none'; };
+            row.appendChild(img);
+        }
+        const info = document.createElement('div');
+        info.className = 'sinfo';
+        const nm = document.createElement('div');
+        nm.className = 'sname';
+        nm.textContent = song.name || '未知歌曲';
+        nm.title = song.name || '';
+        const meta = document.createElement('div');
+        meta.className = 'smeta';
+        const dur = Number(song.duration) || 0;
+        meta.textContent = [song.artist || '', song.album || '', dur ? npFmt(dur) : ''].filter(Boolean).join(' · ');
+        info.append(nm, meta);
+        row.appendChild(info);
+        const src = document.createElement('span');
+        const isQQ = /qq/i.test(String(song.source || ''));
+        src.className = 'badge ' + (isQQ ? 'qq' : 'ne');
+        src.textContent = isQQ ? 'QQ' : '网易';
+        row.appendChild(src);
+        if (Number(song.fee) === 1 || Number(song.fee) === 4) {
+            const vip = document.createElement('span');
+            vip.className = 'badge vip';
+            vip.textContent = 'VIP';
+            row.appendChild(vip);
+        }
+        const star = document.createElement('button');
+        star.type = 'button';
+        star.className = 'music-star' + (isMusicFav(song) ? ' on' : '');
+        star.textContent = isMusicFav(song) ? '★' : '☆';
+        star.title = isMusicFav(song) ? '取消收藏' : '加入收藏';
+        star.onclick = () => toggleMusicFavorite(song, star);
+        row.appendChild(star);
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'primary';
+        play.style.cssText = 'padding:5px 12px;flex-shrink:0';
+        play.textContent = '点播';
+        play.onclick = () => playSong(song, play);
+        row.appendChild(play);
+        list.appendChild(row);
+    });
+}
+async function playSong(song, btn) {
+    if (!S.accountId || !song) return;
+    if (btn) { btn.disabled = true; btn.textContent = '点播中…'; }
+    const r = await post('/api/music/play', { accountId: S.accountId, song });
+    if (btn) { btn.disabled = false; btn.textContent = '点播'; }
+    if (!r.ok) { toast('点播失败：' + (r.error || '')); return; }
+    toast('已点歌：' + (song.name || '').slice(0, 30));
+    setTimeout(refreshState, 1200);
+    setTimeout(refreshState, 4000);
+}
+
+// ============================================================
+// 大厅
+// ============================================================
+function loungeDetailOn() {
+    try { return localStorage.getItem(LOUNGE_DETAIL_KEY) !== '0'; } catch { return true; }
+}
+/** 大厅排序模式：longest=时长最长→最短，shortest=时长最短→最长，region=按地区 */
+function loungeSortMode() {
+    let v = '';
+    try { v = localStorage.getItem(LOUNGE_SORT_KEY) || ''; } catch { /* 忽略 */ }
+    if (v === 'region' || v === 'shortest') return v;
+    return 'longest';   // 默认：开房时长从最长到最短（旧值 time 也归到这里）
+}
+function nextLoungeSortMode(mode) {
+    if (mode === 'longest') return 'shortest';
+    if (mode === 'shortest') return 'region';
+    return 'longest';
+}
+function updateLoungeSortButton() {
+    const btn = $('btnLoungeSort');
+    if (!btn) return;
+    const mode = loungeSortMode();
+    if (mode === 'region') {
+        btn.textContent = '🌐 按地区排序';
+        btn.title = '当前按地区（房间语言）排序，点击切换为按时间：最长→最短';
+    } else if (mode === 'shortest') {
+        btn.textContent = '🕒 时长：最短→最长';
+        btn.title = '当前按开房时长从最短到最长排序，点击切换为按地区排序';
+    } else {
+        btn.textContent = '🕒 时长：最长→最短';
+        btn.title = '当前按开房时长从最长到最短排序，点击切换为最短→最长';
+    }
+}
+/** 大厅语言筛选：保存所选语言代码数组；空数组 = 不筛选 */
+function loungeLangFilter() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(LOUNGE_LANG_KEY) || '[]');
+        return Array.isArray(raw) ? raw.map(x => String(x || '').trim()).filter(Boolean) : [];
+    } catch { return []; }
+}
+function saveLoungeLangFilter(list) {
+    const clean = [...new Set((Array.isArray(list) ? list : []).map(x => String(x || '').trim()).filter(Boolean))];
+    try { localStorage.setItem(LOUNGE_LANG_KEY, JSON.stringify(clean)); } catch { /* 忽略 */ }
+    return clean;
+}
+function loungeLanguageName(code) {
+    const c = String(code || '').trim().toLowerCase();
+    const hit = LANG_OPTIONS.find(o => o[0].toLowerCase() === c);
+    return hit ? hit[1] : String(code || '');
+}
+/** 固定语言候选（常用语言 + 当前大厅里出现的其他语言），不需要手动输入 */
+function loungeLanguageOptions(rooms) {
+    const out = LANG_OPTIONS.map(o => o[0]);
+    for (const r of (Array.isArray(rooms) ? rooms : [])) {
+        const code = String((r && r.language) || '').trim();
+        if (code && !out.some(x => x.toLowerCase() === code.toLowerCase())) out.push(code);
+    }
+    return out;
+}
+function filterLoungeRooms(rooms, langs) {
+    const arr = Array.isArray(rooms) ? rooms : [];
+    const want = (Array.isArray(langs) ? langs : []).map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
+    if (!want.length) return arr.slice();
+    return arr.filter(r => want.includes(String((r && r.language) || '').trim().toLowerCase()));
+}
+function sortedLoungeRooms(rooms, mode) {
+    const arr = (Array.isArray(rooms) ? rooms : []).slice();
+    const since = (r) => Number(r && r.since) || 0;
+    if (mode === 'region') {
+        arr.sort((a, b) => {
+            const ra = String((a && a.language) || '').trim().toLowerCase();
+            const rb = String((b && b.language) || '').trim().toLowerCase();
+            const byRegion = ra.localeCompare(rb, 'en', { sensitivity: 'base' });
+            if (byRegion) return byRegion;
+            return since(b) - since(a);
+        });
+    } else if (mode === 'shortest') {
+        // 开房时长最短 → 最长：开房时间越晚（since 越大）时长越短
+        arr.sort((a, b) => since(b) - since(a));
+    } else {
+        // 开房时长最长 → 最短：开房时间越早（since 越小）时长越长；缺时间的垫底
+        arr.sort((a, b) => {
+            const sa = since(a), sb = since(b);
+            if (!sa && !sb) return 0;
+            if (!sa) return 1;
+            if (!sb) return -1;
+            return sa - sb;
+        });
+    }
+    return arr;
+}
+function updateLoungeLangButton() {
+    const btn = $('btnLoungeLang');
+    if (!btn) return;
+    const sel = loungeLangFilter();
+    btn.textContent = sel.length ? '＋ 语言 · ' + sel.length : '＋ 语言';
+    btn.classList.toggle('on', sel.length > 0);
+    btn.title = sel.length ? '语言筛选：' + sel.map(loungeLanguageName).join('、') + '（点击修改）' : '按语言筛选大厅房间（可多选）';
+}
+function renderLoungeLangMenu() {
+    const menu = $('loungeLangMenu');
+    if (!menu) return;
+    const selected = loungeLangFilter();
+    const selLower = new Set(selected.map(x => x.toLowerCase()));
+    const rooms = Array.isArray(S.loungeRooms) ? S.loungeRooms : [];
+    const options = loungeLanguageOptions(rooms);
+    menu.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'lounge-lang-head';
+    const title = document.createElement('span');
+    title.textContent = '语言（可多选）';
+    const clear = document.createElement('button');
+    clear.type = 'button'; clear.className = 'lounge-lang-clear'; clear.textContent = '清空';
+    clear.disabled = !selected.length;
+    clear.onclick = (ev) => { ev.stopPropagation(); saveLoungeLangFilter([]); afterLoungeLangChange(); };
+    head.append(title, clear);
+    menu.appendChild(head);
+    const chips = document.createElement('div');
+    chips.className = 'lounge-lang-chips';
+    for (const code of options) {
+        const on = selLower.has(code.toLowerCase());
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'lang-cap' + (on ? ' on' : '');
+        chip.textContent = (on ? '✓ ' : '') + code + ' ' + loungeLanguageName(code);
+        chip.title = on ? '点击取消筛选：' + code : '只看 ' + code + ' 的房间';
+        chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+        chip.onclick = (ev) => {
+            ev.stopPropagation();
+            const cur = loungeLangFilter();
+            const idx = cur.findIndex(x => x.toLowerCase() === code.toLowerCase());
+            if (idx >= 0) cur.splice(idx, 1); else cur.push(code);
+            saveLoungeLangFilter(cur);
+            afterLoungeLangChange();
+        };
+        chips.appendChild(chip);
+    }
+    menu.appendChild(chips);
+    const hint = document.createElement('div');
+    hint.className = 'lounge-lang-hint';
+    hint.textContent = selected.length ? '只显示所选语言的房间' : '未选择语言 = 不筛选';
+    menu.appendChild(hint);
+}
+function afterLoungeLangChange() {
+    updateLoungeLangButton();
+    renderLoungeLangMenu();
+    renderLoungeRooms();
+}
+function toggleLoungeLangMenu(force) {
+    const menu = $('loungeLangMenu');
+    if (!menu) return;
+    const open = force !== undefined ? !!force : !!menu.hidden;
+    menu.hidden = !open;
+    if (open) renderLoungeLangMenu();
+}
+function loungeTypeSymbols(rm) {
+    const out = [];
+    if (rm.musicRoom) out.push({ sym: '🎵', label: '音乐房' });
+    if (rm.gameRoom) out.push({ sym: '🎮', label: '游戏房' });
+    if (rm.adultRoom) out.push({ sym: '🔞', label: '成人房' });
+    if (!out.length) out.push({ sym: '💬', label: '普通房' });
+    return out;
+}
+function formatRoomAge(sinceSec) {
+    const since = Number(sinceSec) || 0;
+    if (!since) return '';
+    const sec = Math.max(0, Math.floor(Date.now() / 1000 - since));
+    if (sec < 60) return '刚刚';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + ' 分钟';
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + ' 小时' + (min % 60 ? ' ' + (min % 60) + ' 分' : '');
+    const day = Math.floor(hr / 24);
+    if (day < 365) return day + ' 天' + (hr % 24 ? ' ' + (hr % 24) + ' 小时' : '');
+    const yr = Math.floor(day / 365);
+    const rem = day % 365;
+    return yr + ' 年' + (rem ? ' ' + rem + ' 天' : '');
+}
+function renderLoungeRooms() {
+    const list = $('loungeList');
+    if (!list) return;
+    const showDetail = $('loungeShowDetail') ? $('loungeShowDetail').checked : loungeDetailOn();
+    const allRooms = Array.isArray(S.loungeRooms) ? S.loungeRooms : [];
+    list.innerHTML = '';
+    if (!allRooms.length) { list.innerHTML = '<div class="hint">大厅里暂时没有房间。</div>'; return; }
+    const rooms = filterLoungeRooms(allRooms, loungeLangFilter());
+    if (!rooms.length) {
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = '没有符合所选语言筛选的房间（大厅共 ' + allRooms.length + ' 个房间）。';
+        list.appendChild(hint);
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.textContent = '清空语言筛选';
+        reset.style.alignSelf = 'flex-start';
+        reset.onclick = () => { saveLoungeLangFilter([]); afterLoungeLangChange(); };
+        list.appendChild(reset);
+        return;
+    }
+    const sorted = sortedLoungeRooms(rooms, loungeSortMode());
+    for (const rm of sorted.slice(0, 80)) {
+        const row = document.createElement('div');
+        row.className = 'lrow';
+        const body = document.createElement('div');
+        body.className = 'lbody';
+
+        const top = document.createElement('div');
+        top.className = 'ltop';
+        const lang = document.createElement('span');
+        lang.className = 'llang';
+        lang.textContent = '[' + (rm.language || '?') + ']';
+        lang.title = '语言：' + (rm.language || '未知');
+        const nm = document.createElement('span');
+        nm.className = 'lname';
+        nm.textContent = rm.name || rm.roomId || '(无名房间)';
+        nm.title = nm.textContent;
+        const count = document.createElement('span');
+        count.className = 'lcount';
+        count.textContent = (rm.total != null ? rm.total : '?') + '/' + (rm.limit != null ? rm.limit : '?');
+        top.append(lang, nm, count);
+        body.appendChild(top);
+
+        const meta = document.createElement('div');
+        meta.className = 'lmeta';
+        for (const tp of loungeTypeSymbols(rm)) {
+            const s = document.createElement('span');
+            s.className = 'ltype';
+            s.textContent = tp.sym;
+            s.title = tp.label;
+            meta.appendChild(s);
+        }
+        const age = formatRoomAge(rm.since);
+        if (age) {
+            const a = document.createElement('span');
+            a.className = 'lage';
+            a.textContent = '⏳ ' + age;
+            a.title = '开房时长';
+            meta.appendChild(a);
+        }
+        if (rm.host) {
+            const h = document.createElement('span');
+            h.className = 'lhost';
+            h.textContent = '房主 ' + rm.host;
+            if (rm.hostUser && rm.hostUser.color) h.style.color = rm.hostUser.color;
+            meta.appendChild(h);
+        }
+        body.appendChild(meta);
+
+        if (showDetail) {
+            if (rm.description) {
+                const d = document.createElement('div');
+                d.className = 'ldesc';
+                d.textContent = rm.description;
+                d.title = rm.description;
+                body.appendChild(d);
+            }
+            const users = Array.isArray(rm.users) ? rm.users : [];
+            if (users.length) {
+                const ul = document.createElement('div');
+                ul.className = 'lusers';
+                for (const u of users) {
+                    if (!u) continue;
+                    const chip = document.createElement('span');
+                    chip.className = 'luser';
+                    chip.style.color = u.color || '#c4b5fd';
+                    const un = document.createElement('span');
+                    un.className = 'luname';
+                    un.textContent = u.name || u.id || '?';
+                    un.title = (u.name || '') + (u.id ? '\nID: ' + u.id : '');
+                    chip.appendChild(un);
+                    if (u.tripcode) {
+                        const tc = document.createElement('span');
+                        tc.className = 'ltc';
+                        tc.textContent = '#' + u.tripcode;
+                        tc.title = 'Tripcode：' + u.tripcode;
+                        chip.appendChild(tc);
+                    }
+                    const devIcon = deviceIcon(u.device);
+                    if (devIcon) {
+                        const dev = document.createElement('span');
+                        dev.className = 'ldev';
+                        dev.textContent = devIcon;
+                        dev.title = '设备：' + deviceText(u.device);
+                        chip.appendChild(dev);
+                    }
+                    ul.appendChild(chip);
+                }
+                body.appendChild(ul);
+            }
+        }
+
+        const btn = document.createElement('button');
+        btn.type = 'button'; btn.className = 'primary'; btn.textContent = '进入'; btn.style.cssText = 'padding:5px 12px;flex-shrink:0;align-self:center;';
+        btn.onclick = async () => {
+            if (!rm.roomId) { toast('该房间没有 roomId'); return; }
+            btn.disabled = true; btn.textContent = '进入中…';
+            const jr = await post('/api/room', { action: 'join', id: rm.roomId, accountId: S.accountId });
+            if (!jr.ok) { btn.disabled = false; btn.textContent = '进入'; toast('进房失败：' + (jr.error || '')); return; }
+            toast('正在进入房间：' + (rm.name || rm.roomId));
+            $('loungeMask').classList.remove('open');
+            setTimeout(refreshState, 1500);
+            setTimeout(refreshState, 5000);
+        };
+        row.append(body, btn);
+        list.appendChild(row);
+    }
+}
+function openLoungeModal() {
+    const mask = $('loungeMask');
+    const list = $('loungeList');
+    if (!list || !mask) return;
+    const chk = $('loungeShowDetail');
+    if (chk) chk.checked = loungeDetailOn();
+    updateLoungeSortButton();
+    updateLoungeLangButton();
+    toggleLoungeLangMenu(false);
+    list.innerHTML = '<div class="hint">加载中…</div>';
+    mask.classList.add('open');
+    loadLounge();
+}
+async function loadLounge() {
+    const list = $('loungeList');
+    if (!list) return;
+    const id = S.accountId;
+    const r = await apiGet('/api/lounge?account=' + encodeURIComponent(id));
+    if (S.accountId !== id) return;
+    if (!r.ok) { list.innerHTML = '<div class="hint">读取大厅失败：' + esc(r.error || '') + '</div>'; return; }
+    S.loungeRooms = Array.isArray(r.rooms) ? r.rooms : [];
+    // 大厅数据更新后同步刷新语言候选项（菜单开着时）
+    const menu = $('loungeLangMenu');
+    if (menu && !menu.hidden) renderLoungeLangMenu();
+    renderLoungeRooms();
+}
+/** 创建房间（与 DRRR 本体 /create_room 一致：名称 / 简介 / 人数 / 语言 / 音乐房） */
+function openCreateRoomModal() {
+    if (!S.accountId) { toast('还没有选择账号'); return; }
+    if (S.state && (S.state.mode === 'offline' || S.state.mode === 'full')) {
+        toast(S.state.mode === 'full' ? '全静默账号不可操作房间' : '账号已下线，请先上线');
+        return;
+    }
+    const accLang = (S.state && S.state.account && S.state.account.language) || 'zh-CN';
+    const body = document.createElement('div');
+    body.innerHTML =
+        '<div class="field"><label>房间名（必填，最多 50 字符）</label><input type="text" id="cr-name" maxlength="50" placeholder="例如：闲聊房间"></div>' +
+        '<div class="field" style="margin-top:8px"><label>房间简介（最多 140 字符）</label><textarea id="cr-desc" rows="3" maxlength="140" placeholder="可留空"></textarea></div>' +
+        '<div class="field row2" style="margin-top:8px">' +
+            '<div><label>人数上限（2–50）</label><input type="number" id="cr-limit" min="2" max="50" step="1" value="10"></div>' +
+            '<div><label>语言</label><select id="cr-lang">' + optionsHtml(LANG_OPTIONS, accLang) + '</select></div>' +
+        '</div>' +
+        '<div class="checks" style="margin-top:10px">' +
+            '<label><input type="checkbox" id="cr-music" checked> 🎵 音乐房（允许房间内播放音乐）</label>' +
+        '</div>' +
+        '<div class="hint" style="margin-top:8px">创建成功后会立即进入新房间（若当前在其它房间会先离开）；与 DRRR 网页端「创建房间」功能一致，可能触发官方的建房频率限制。</div>' +
+        '<div class="row-inline" style="margin-top:12px; justify-content:flex-end"><button type="button" id="cr-cancel">取消</button><button type="button" class="primary" id="cr-submit">🏠 创建并进入</button></div>';
+    openFormModal('🏠 创建房间', body);
+    const submit = body.querySelector('#cr-submit');
+    const cancel = body.querySelector('#cr-cancel');
+    if (cancel) cancel.onclick = closeModal;
+    if (submit) submit.onclick = async () => {
+        const name = String(body.querySelector('#cr-name').value || '').trim();
+        const description = String(body.querySelector('#cr-desc').value || '').trim();
+        const limit = Number(body.querySelector('#cr-limit').value);
+        const language = String(body.querySelector('#cr-lang').value || 'zh-CN');
+        const music = !!body.querySelector('#cr-music').checked;
+        if (!name) { toast('请填写房间名'); return; }
+        if (name.length > 50) { toast('房间名不能超过 50 个字符'); return; }
+        if (description.length > 140) { toast('房间简介不能超过 140 个字符'); return; }
+        if (!Number.isInteger(limit) || limit < 2 || limit > 50) { toast('人数上限需为 2–50 的整数'); return; }
+        submit.disabled = true; submit.textContent = '创建中…（可能需要几秒）';
+        const r = await post('/api/room', { action: 'create', accountId: S.accountId, name, description, limit, language, music });
+        submit.disabled = false; submit.textContent = '🏠 创建并进入';
+        if (!r || !r.ok) { toast('创建房间失败：' + ((r && r.error) || '')); return; }
+        closeModal();
+        const lm = $('loungeMask'); if (lm) lm.classList.remove('open');
+        toast('已创建房间：' + ((r.room && r.room.name) || name));
+        setTimeout(refreshState, 800);
+        setTimeout(refreshState, 3000);
+        setTimeout(refreshState, 6000);
+    };
+}
+
+// ============================================================
+// 右侧按钮 / 顶栏 / 初始化
+// ============================================================
+async function aiAction(action, okMsg) {
+    if (!S.accountId) return;
+    const r = await post('/api/ai', { action, accountId: S.accountId });
+    if (!r.ok) { toast('操作失败：' + (r.error || '')); return null; }
+    if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+    refreshState();
+    return r;
+}
+async function showView(kind, title) {
+    if (!S.accountId) return;
+    openTextModal(title, '加载中…');
+    const r = await post('/api/view', { kind, accountId: S.accountId });
+    const b = $('mBody');
+    if (!b) return;
+    b.textContent = r.ok ? (r.text || '暂无。') : ('加载失败：' + (r.error || ''));
+}
+async function saveHostSettings(kind, rawValue) {
+    const st = S.state;
+    if (!st || !st.room || !st.room.selfIsHost) { toast('当前账号不是房主'); return; }
+    if (S.hostSaving) return;
+    const room = st.room;
+    const payload = { action: 'update', accountId: S.accountId };
+    let value, okMsg;
+    if (kind === 'name') {
+        const name = String(rawValue == null ? '' : rawValue).trim();
+        if (!name) { toast('房间名不能为空'); return; }
+        if (name.length > 20) { toast('房间名不能超过 20 个字符'); return; }
+        if (name === (room.name || '')) { toast('房间名没有变化'); return; }
+        payload.name = name; value = name; okMsg = '房间名已更新为：' + name;
+    } else if (kind === 'limit') {
+        const limit = Number(rawValue);
+        if (!Number.isInteger(limit) || limit < 2 || limit > 50) { toast('人数上限需为 2–50 的整数'); return; }
+        if (limit === Number(room.limit)) { toast('人数上限没有变化'); return; }
+        payload.limit = limit; value = limit; okMsg = '人数上限已更新为：' + limit;
+    } else if (kind === 'description') {
+        const description = String(rawValue == null ? '' : rawValue).trim();
+        if (description.length > 1000) { toast('房间简介不能超过 1000 个字符'); return; }
+        if (description === String(room.description || '')) { toast('房间简介没有变化'); return; }
+        payload.description = description; value = description;
+        okMsg = description ? '房间简介已更新' : '房间简介已清空';
+    } else if (kind === 'dj') {
+        payload.djMode = !!rawValue; value = !!rawValue;
+        okMsg = 'DJ 模式已' + (value ? '开启（仅房主可以分享音乐）' : '关闭');
+    } else if (kind === 'knock') {
+        payload.knockLimit = !!rawValue; value = !!rawValue;
+        okMsg = '限制敲门已' + (value ? '开启' : '关闭');
+    } else if (kind === 'history-marker') {
+        payload.historyMarker = true;
+        okMsg = '已对新成员隐藏此前的早期消息';
+    } else return;
+    S.hostSaving = true;
+    toast('正在保存房间设置…（如触发官方限速会自动等待重试）');
+    try {
+        const r = await post('/api/room', payload);
+        if (!r.ok) { toast('修改失败：' + (r.error || '')); return; }
+        if (S.state && S.state.room && S.accountId === payload.accountId) {
+            if (kind === 'name') S.state.room.name = value;
+            else if (kind === 'limit') S.state.room.limit = value;
+            else if (kind === 'description') S.state.room.description = value;
+            else if (kind === 'dj') S.state.room.djMode = value;
+            else if (kind === 'knock') S.state.room.knockLimited = value;
+            if (!S.hostEditing) {
+                renderTopRoom(S.state);
+                renderRoomInfo(S.state);
+                renderHostOptions(S.state);
+            }
+        }
+        const detail = r.replies && r.replies.length ? '（' + r.replies.join(' / ') + '）' : '';
+        toast(okMsg + detail);
+        setTimeout(refreshState, 1500);
+        setTimeout(refreshState, 5000);
+    } finally {
+        S.hostSaving = false;
+        if (S.state) renderHostOptions(S.state);
+    }
+}
+
+async function init() {
+    // 先注册客户端 data/fonts 中的导入字体（旧 IndexedDB 字体会自动迁移），再应用已保存的字体设置
+    await loadImportedFonts();
+    bindAppearance();
+    bindNpBar();
+    bindMediaBar();
+    // 顶栏状态栏按屏幕宽度切换精简文案（手机端：左侧细长条按钮 + 右侧「显示 N 条 · 状态」）
+    updateComposerPlaceholder();
+    updateLoadOlderBtn();
+    {
+        let narrow = isNarrowChatBar();
+        window.addEventListener('resize', () => {
+            const now = isNarrowChatBar();
+            if (now !== narrow) {
+                narrow = now;
+                // 尺寸变化后若原本停在最新位置，继续保持贴底
+                if (S.stickBottom) { const box = $('talks'); if (box) box.scrollTop = box.scrollHeight; }
+                updateComposerPlaceholder();
+                updateLoadOlderBtn();
+                syncMobileRailUi();
+            }
+        });
+    }
+
+    // 全局点击：关闭右键菜单 / data-close
+    document.addEventListener('click', ev => {
+        const t = ev.target;
+        if (!(t && t.closest && t.closest('#ctxMenu'))) closeCtxMenu();
+        const c = t && t.closest ? t.closest('[data-close]') : null;
+        if (c) {
+            const el = $(c.getAttribute('data-close'));
+            if (el) el.classList.remove('open');
+        }
+    });
+    window.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') {
+            hideMentionPopup();
+            closeCtxMenu(); closeModal();
+            toggleLoungeLangMenu(false);
+            $('loungeMask').classList.remove('open');
+            $('appearanceMask').classList.remove('open');
+            $('drawer').classList.remove('open');
+            $('musicDrawer').classList.remove('open');
+            if (S.railOverlay || S.railPinned) { S.railOverlay = false; S.railPinned = false; syncMobileRailUi(); }
+            if (document.querySelector('main.side-open')) setSideOpen(false, true);
+        }
+    });
+    window.addEventListener('blur', closeCtxMenu);
+    bindUiDialog();
+    if ($('modalMask')) $('modalMask').addEventListener('click', ev => { if (ev.target === $('modalMask')) closeModal(); });
+    if ($('loungeMask')) $('loungeMask').addEventListener('click', ev => { if (ev.target === $('loungeMask')) $('loungeMask').classList.remove('open'); });
+    if ($('appearanceMask')) $('appearanceMask').addEventListener('click', ev => { if (ev.target === $('appearanceMask')) $('appearanceMask').classList.remove('open'); });
+
+    // 左侧竖条
+    if ($('btnAddAcct')) $('btnAddAcct').onclick = openAddAccountModal;
+
+    // 手机端：左上角账号名切换固定账号栏；遮罩关闭覆盖式拉开页；左缘右滑打开/左滑关闭
+    if ($('profileName')) {
+        $('profileName').addEventListener('click', () => { if (isNarrowChatBar()) toggleMobileRailPinned(); });
+        $('profileName').addEventListener('keydown', ev => {
+            if (!isNarrowChatBar()) return;
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleMobileRailPinned(); }
+        });
+    }
+    if ($('railBackdrop')) $('railBackdrop').addEventListener('click', () => { closeMobileRailOverlay(); });
+    {
+        let railSwipe = null;
+        document.addEventListener('touchstart', ev => {
+            if (!isNarrowChatBar() || !ev.touches || ev.touches.length !== 1) { railSwipe = null; return; }
+            const t = ev.touches[0];
+            if (!t) return;
+            if (S.railOverlay && t.clientX <= 84) railSwipe = { mode: 'close', x: t.clientX, y: t.clientY };
+            else if (!S.railFirstEntry && !S.railPinned && !S.railOverlay && t.clientX <= 30) railSwipe = { mode: 'open', x: t.clientX, y: t.clientY };
+            else railSwipe = null;
+        }, { passive: true });
+        document.addEventListener('touchmove', ev => {
+            if (!railSwipe || !ev.touches || !ev.touches.length) return;
+            const t = ev.touches[0];
+            const dx = t.clientX - railSwipe.x, dy = t.clientY - railSwipe.y;
+            if (Math.abs(dy) > 46 && Math.abs(dy) >= Math.abs(dx)) { railSwipe = null; return; }
+            if (railSwipe.mode === 'open' && dx >= 40) {
+                railSwipe = null;
+                const m = document.querySelector('main');
+                if (m && m.classList.contains('side-open')) setSideOpen(false, true);
+                S.railPinned = false;
+                S.railOverlay = true;
+                syncMobileRailUi();
+            } else if (railSwipe.mode === 'close' && dx <= -34) {
+                railSwipe = null;
+                closeMobileRailOverlay();
+            }
+        }, { passive: true });
+        document.addEventListener('touchend', () => { railSwipe = null; }, { passive: true });
+        document.addEventListener('touchcancel', () => { railSwipe = null; }, { passive: true });
+    }
+
+    // 右侧房间栏：手机端从右缘向左滑展开，展开后在抽屉内向右滑收起
+    {
+        let sideSwipe = null;
+        document.addEventListener('touchstart', ev => {
+            if (!isNarrowChatBar() || !ev.touches || ev.touches.length !== 1) { sideSwipe = null; return; }
+            const t = ev.touches[0];
+            if (!t) { sideSwipe = null; return; }
+            const main = document.querySelector('main');
+            const open = !!(main && main.classList.contains('side-open'));
+            if (!open && t.clientX >= window.innerWidth - 36) {
+                sideSwipe = { mode: 'open', x: t.clientX, y: t.clientY };
+            } else if (open) {
+                const side = $('side');
+                const rect = side && side.getBoundingClientRect();
+                if (rect && t.clientX >= rect.left - 24) sideSwipe = { mode: 'close', x: t.clientX, y: t.clientY };
+                else sideSwipe = null;
+            } else {
+                sideSwipe = null;
+            }
+        }, { passive: true });
+        document.addEventListener('touchmove', ev => {
+            if (!sideSwipe || !ev.touches || !ev.touches.length) return;
+            const t = ev.touches[0];
+            const dx = t.clientX - sideSwipe.x, dy = t.clientY - sideSwipe.y;
+            if (Math.abs(dy) > 46 && Math.abs(dy) >= Math.abs(dx)) { sideSwipe = null; return; }
+            if (sideSwipe.mode === 'open' && dx <= -36 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                sideSwipe = null;
+                setSideOpen(true, true);
+            } else if (sideSwipe.mode === 'close' && dx >= 36 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                sideSwipe = null;
+                setSideOpen(false, true);
+            }
+        }, { passive: true });
+        document.addEventListener('touchend', () => { sideSwipe = null; }, { passive: true });
+        document.addEventListener('touchcancel', () => { sideSwipe = null; }, { passive: true });
+    }
+
+    // 顶栏
+    if ($('btnConfig')) $('btnConfig').onclick = openConfig;
+    if ($('btnDrawerClose')) $('btnDrawerClose').onclick = () => $('drawer').classList.remove('open');
+    if ($('btnMusicClose')) $('btnMusicClose').onclick = () => $('musicDrawer').classList.remove('open');
+    if ($('btnMusic')) $('btnMusic').onclick = openMusicDrawer;
+    if ($('m-sync-listen')) $('m-sync-listen').onchange = async () => {
+        const chk = $('m-sync-listen');
+        const on = !!chk.checked;
+        const r = await post('/api/client/config', { syncListen: on });
+        if (!r.ok) {
+            chk.checked = !on;
+            toast('同步听设置失败：' + (r.error || ''));
+            return;
+        }
+        if (S.state) S.state.client = { ...(S.state.client || {}), syncListen: on };
+        updateNpBar();
+        toast(on ? '已开启全局同步听' : '已关闭全局同步听（所有房间）');
+        refreshState();
+    };
+    document.querySelectorAll('.music-tab').forEach(b => {
+        b.onclick = () => switchMusicTab(b.getAttribute('data-music-tab'));
+    });
+    if ($('btnLounge')) $('btnLounge').onclick = openLoungeModal;
+    if ($('btnLoungeCreate')) $('btnLoungeCreate').onclick = openCreateRoomModal;
+    if ($('btnExport')) $('btnExport').onclick = exportLog;
+
+    // 聊天
+    if ($('dmChipClear')) $('dmChipClear').onclick = clearDmTarget;
+    if ($('btnLoadOlder')) $('btnLoadOlder').onclick = onLoadOlderClick;
+    if ($('btnChatNew')) $('btnChatNew').onclick = () => scrollTalksToLatest();
+    if ($('talks')) {
+        let talkScrollRaf = 0;
+        $('talks').addEventListener('scroll', () => {
+            if (talkScrollRaf) return;
+            talkScrollRaf = requestAnimationFrame(() => {
+                talkScrollRaf = 0;
+                const box = $('talks');
+                if (!box) return;
+                S.stickBottom = talksAtBottom(box);
+                if (S.stickBottom && S.unreadNew) setUnreadNew(0);
+                updateLoadOlderBtn();
+            });
+        }, { passive: true });
+    }
+    if ($('btnSend')) $('btnSend').onclick = sendChat;
+    if ($('msgInput')) bindMentionPopup();
+    preloadSfx();
+
+    // 右侧 bot 控制
+    if ($('btnAI')) $('btnAI').onclick = () => {
+        const on = !!(S.state && S.state.ai && S.state.ai.enabled);
+        aiAction(on ? 'disable' : 'enable', on ? 'AI 引擎已关闭（聊天仍会记录，定时播报照常）' : 'AI 引擎已开启');
+    };
+    if ($('btnAutoSend')) $('btnAutoSend').onclick = () => aiAction('autoSend', r => '自动回复已' + (r && S.state && S.state.ai && S.state.ai.autoSend === false ? '关闭' : '切换'));
+    if ($('btnMeMode')) $('btnMeMode').onclick = () => aiAction('meMode', '轻言轻语已切换');
+    if ($('btnSummary')) $('btnSummary').onclick = () => {
+        if (S.state && S.state.mode === 'offline') { toast('账号已下线'); return; }
+        aiAction('summary', '已触发日总结 / AI 日记生成');
+    };
+    if ($('btnClear')) $('btnClear').onclick = async () => {
+        if (!(await uiConfirm('确定清空当前 bot 账号的 AI 上下文记忆？\n\n只清空 AI 记忆（_mem），不会删除聊天记录。', { title: '清空 AI 记忆', okText: '清空', danger: true }))) return;
+        aiAction('clear', '已清空 AI 上下文记忆（聊天记录保留）');
+    };
+    if ($('btnLeave')) $('btnLeave').onclick = async () => {
+        if (!S.accountId) return;
+        const r = await post('/api/room', { action: 'leave', accountId: S.accountId });
+        if (!r.ok) { toast('离开失败：' + (r.error || '')); return; }
+        toast('正在离开房间…');
+        setTimeout(refreshState, 1200);
+    };
+    if ($('btnProfiles')) $('btnProfiles').onclick = () => showView('profiles', '🧠 人物侧写');
+    if ($('btnDaily')) $('btnDaily').onclick = () => showView('daily', '📅 日总结');
+    if ($('btnDiaries')) $('btnDiaries').onclick = () => showView('diaries', '📔 AI 日记');
+
+    // 房主：双击房间名 / 人数 / 简介行内修改（房间侧栏 + 顶栏）
+    const hostEditDblclick = (ev) => {
+        const target = ev.target && ev.target.closest ? ev.target.closest('[data-host-edit]') : null;
+        if (!target) return;
+        if (!S.state || !S.state.room || !S.state.room.selfIsHost) return;
+        ev.preventDefault();
+        beginHostEdit(target.getAttribute('data-host-edit'), target);
+    };
+    if ($('hostOptDj')) $('hostOptDj').onchange = (ev) => saveHostSettings('dj', !!ev.target.checked);
+    if ($('hostOptKnock')) $('hostOptKnock').onchange = (ev) => saveHostSettings('knock', !!ev.target.checked);
+    if ($('hostOptHideEarly')) $('hostOptHideEarly').onclick = async () => {
+        const st = S.state;
+        if (!st || !st.room || !st.room.selfIsHost) { toast('当前账号不是房主'); return; }
+        if (!(await uiConfirm('确定对新成员隐藏早期消息？\n\n从现在起加入的成员将看不到此前发布的消息，此操作不可撤销。', { title: '隐藏早期消息', okText: '确定隐藏', danger: true }))) return;
+        saveHostSettings('history-marker', true);
+    };
+    if ($('roomInfo')) $('roomInfo').addEventListener('dblclick', hostEditDblclick);
+    if ($('roomName')) $('roomName').addEventListener('dblclick', hostEditDblclick);
+
+    // 音乐抽屉
+    if ($('btnMusicSearch')) $('btnMusicSearch').onclick = musicSearch;
+    if ($('m-keyword')) $('m-keyword').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); musicSearch(); } });
+    if ($('m-autoplay')) $('m-autoplay').onchange = async () => {
+        const r = await post('/api/music/config', { accountId: S.accountId, autoPlay: $('m-autoplay').checked });
+        if (!r.ok) { toast('保存失败：' + (r.error || '')); refreshState(); }
+    };
+    if ($('loungeShowDetail')) $('loungeShowDetail').onchange = () => {
+        try { localStorage.setItem(LOUNGE_DETAIL_KEY, $('loungeShowDetail').checked ? '1' : '0'); } catch { /* 忽略 */ }
+        renderLoungeRooms();
+    };
+    if ($('btnLoungeSort')) $('btnLoungeSort').onclick = () => {
+        const next = nextLoungeSortMode(loungeSortMode());
+        try { localStorage.setItem(LOUNGE_SORT_KEY, next); } catch { /* 忽略 */ }
+        updateLoungeSortButton();
+        renderLoungeRooms();
+        toast(next === 'region' ? '已按地区排序' : (next === 'shortest' ? '按开房时长排序：最短 → 最长' : '按开房时长排序：最长 → 最短'));
+    };
+    if ($('btnLoungeLang')) $('btnLoungeLang').onclick = (ev) => {
+        ev.stopPropagation();
+        toggleLoungeLangMenu();
+    };
+    document.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('.lounge-lang-filter')) return;
+        toggleLoungeLangMenu(false);
+    });
+    updateLoungeSortButton();
+    updateLoungeLangButton();
+    if ($('btnFm')) $('btnFm').onclick = async () => {
+        if (!S.accountId) return;
+        const on = !S.fmEnabled;
+        const r = await post('/api/music/fm', { accountId: S.accountId, on });
+        if (!r.ok) { toast('FM 操作失败：' + (r.error || '')); return; }
+        toast(on ? 'FM 漫游已开启' : 'FM 漫游已结束');
+        S.fmEnabled = on;
+        setTimeout(refreshState, 800);
+    };
+
+    initTrays();
+    initSideDrawer();
+    await loadAccounts();
+    if (!S.accounts.length) {
+        toast('还没有账号，请点击左下角「+」添加');
+        resetViewState();
+        return;
+    }
+    let wanted = null;
+    try { wanted = localStorage.getItem(CURRENT_ACCOUNT_KEY); } catch { /* 忽略 */ }
+    // 初次进入且本地没有已选账号 → 手机端左侧账号栏保持固定显示；选择账号后收起
+    S.railFirstEntry = !wanted;
+    S.accountId = wanted && S.accounts.some(a => a.id === wanted) ? wanted : S.accounts[0].id;
+    renderAccounts();
+    syncMobileRailUi();
+    connectStream(S.accountId);
+}
+
+// 脚本在 </body> 前加载，DOM 已就绪
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();

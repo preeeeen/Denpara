@@ -1,0 +1,1944 @@
+/* ============================================================
+   Denpara 客户端面板 —— 「动物岛」皮肤（theme id: island）
+   设计语言参考 animal-island-ui（MIT License，Copyright (c) 2026 guokaigdg）
+   许可证全文见 /public/fonts/animal-island-ui-LICENSE.txt
+   本地打包字体 Nunito（SIL Open Font License 1.1，见 /public/fonts/Nunito-LICENSE.txt）
+   ============================================================ */
+
+/* ---------- 本地 Nunito 字体（拉丁字符；中文回退到用户字体设置） ---------- */
+@font-face {
+    font-family: "Island Nunito";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url("/public/fonts/nunito-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Island Nunito";
+    font-style: normal;
+    font-weight: 500;
+    font-display: swap;
+    src: url("/public/fonts/nunito-latin-500-normal.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Island Nunito";
+    font-style: normal;
+    font-weight: 600;
+    font-display: swap;
+    src: url("/public/fonts/nunito-latin-600-normal.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Island Nunito";
+    font-style: normal;
+    font-weight: 700;
+    font-display: swap;
+    src: url("/public/fonts/nunito-latin-700-normal.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Island Nunito";
+    font-style: normal;
+    font-weight: 800;
+    font-display: swap;
+    src: url("/public/fonts/nunito-latin-800-normal.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Island Nunito";
+    font-style: normal;
+    font-weight: 900;
+    font-display: swap;
+    src: url("/public/fonts/nunito-latin-900-normal.woff2") format("woff2");
+}
+
+/* ---------- 设计变量（对照 animal-island-ui 设计规范） ---------- */
+:root[data-theme="island"] {
+    color-scheme: light;
+
+    --bg: #f8f8f0;
+    --bg-glow-1: transparent;
+    --bg-glow-2: transparent;
+    --panel: rgb(247, 243, 223);
+    --panel-2: #f3edd8;
+    --panel-solid: rgb(247, 243, 223);
+    --input-bg: #fffdf7;
+    --hover: rgba(121, 79, 39, .07);
+    --line: #e2d7c0;
+    --line-strong: #c4b89e;
+    --txt: #725d42;
+    --dim: #8a7b66;
+    --muted: #9f927d;
+    --soft: #725d42;
+    --acc: #19c8b9;
+    --acc2: #0f9388;
+    --acc3: #f7cd67;
+    --acc-rgb: 25, 200, 185;
+    --ok: #559b1b;
+    --ok-rgb: 111, 186, 44;
+    --warn: #c79400;
+    --bad: #e05a5a;
+    --bad-rgb: 224, 90, 90;
+    --nick: #0f9388;
+    --bubble: #fffdf7;
+    --bubble-border: #e6dbc5;
+    --bubble-self: #e6f9f6;
+    --bubble-self-border: #9fe3db;
+    --sys-bg: rgba(121, 79, 39, .07);
+    --chip-bg: #f5f0e0;
+    --chip-border: #e2d7c0;
+    --np-bg: #e6f9f6;
+    --shadow: 0 12px 32px rgba(61, 52, 40, .18);
+    --scroll: #d4c4a8;
+
+    /* 动物岛专用令牌 */
+    --island-cream: #f8f8f0;
+    --island-content: rgb(247, 243, 223);
+    --island-card: #fffdf7;
+    --island-title: #794f27;
+    --island-teal: #19c8b9;
+    --island-teal-hover: #3dd4c6;
+    --island-teal-active: #11a89b;
+    --island-teal-deep: #0f9388;
+    --island-teal-soft: #e6f9f6;
+    --island-teal-border: #9fe3db;
+    --island-yellow: #f7cd67;
+    --island-pink: #f8a6b2;
+    --island-border: #e2d7c0;
+    --island-border-strong: #c4b89e;
+    --island-shadow-btn: #bdaea0;
+    --island-shadow-input: #d4c9b4;
+    --island-ease: cubic-bezier(.4, 0, .2, 1);
+}
+
+/* ---------- 基础：奶油波点壁纸 + 本地 Nunito + 用户字体回退 ---------- */
+:root[data-theme="island"] body {
+    background-color: var(--island-cream);
+    background-image:
+        radial-gradient(circle, rgba(196, 184, 158, .2) 1.5px, transparent 1.6px),
+        radial-gradient(circle, rgba(196, 184, 158, .12) 1px, transparent 1.1px);
+    background-size: 28px 28px, 14px 14px;
+    background-position: 0 0, 7px 7px;
+    background-attachment: fixed;
+    color: var(--txt);
+    font-family: "Island Nunito", var(--ui-font);
+    font-weight: 500;
+    letter-spacing: .005em;
+    -webkit-font-smoothing: antialiased;
+}
+
+:root[data-theme="island"] ::selection {
+    background: rgba(247, 205, 103, .6);
+    color: #4b3313;
+}
+
+:root[data-theme="island"] a {
+    color: var(--island-teal-deep);
+    font-weight: 600;
+    text-underline-offset: 3px;
+}
+:root[data-theme="island"] a:hover { color: var(--island-title); }
+
+:root[data-theme="island"] code {
+    background: #f5f0e0;
+    color: var(--island-title);
+    border: 1px solid var(--island-border);
+    border-radius: 8px;
+    padding: 1px 6px;
+    font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+}
+
+:root[data-theme="island"] ::-webkit-scrollbar { width: 10px; height: 10px; }
+:root[data-theme="island"] ::-webkit-scrollbar-track { background: transparent; }
+:root[data-theme="island"] ::-webkit-scrollbar-thumb {
+    background: var(--island-shadow-input);
+    border: 3px solid transparent;
+    background-clip: padding-box;
+    border-radius: 999px;
+}
+:root[data-theme="island"] ::-webkit-scrollbar-thumb:hover {
+    background: #b9a88c;
+    border: 3px solid transparent;
+    background-clip: padding-box;
+}
+:root[data-theme="island"] #acctList::-webkit-scrollbar { width: 5px; }
+
+/* ---------- 通用按钮：胶囊、暖棕描边、软投影；主按钮用 3D 厚阴影 ---------- */
+:root[data-theme="island"] button,
+:root[data-theme="island"] .btn {
+    font-family: inherit;
+    font-weight: 600;
+    letter-spacing: .02em;
+    color: var(--island-title);
+    background: var(--island-cream);
+    border: 2px solid #d9cdb4;
+    border-radius: 50px;
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .06);
+    transition:
+        transform .2s var(--island-ease),
+        box-shadow .2s var(--island-ease),
+        background-color .2s var(--island-ease),
+        border-color .2s var(--island-ease),
+        color .2s var(--island-ease),
+        opacity .2s var(--island-ease);
+}
+:root[data-theme="island"] button:hover:not(:disabled),
+:root[data-theme="island"] .btn:hover {
+    color: var(--island-teal-deep);
+    border-color: var(--island-teal);
+    background: #fbfffe;
+    box-shadow: 0 3px 10px rgba(61, 52, 40, .12);
+    transform: translateY(-1px);
+}
+:root[data-theme="island"] button:active:not(:disabled),
+:root[data-theme="island"] .btn:active {
+    color: var(--island-teal-active);
+    border-color: var(--island-teal-active);
+    transform: translateY(0);
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .06);
+}
+:root[data-theme="island"] button:focus-visible,
+:root[data-theme="island"] .btn:focus-visible {
+    outline: 2px solid var(--island-teal);
+    outline-offset: 2px;
+}
+:root[data-theme="island"] button:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+    box-shadow: none;
+    transform: none;
+}
+
+:root[data-theme="island"] button.on {
+    background: #eaf7df;
+    color: #3f7f12;
+    border-color: #8fc95a;
+    box-shadow: 0 2px 0 rgba(111, 186, 44, .32);
+}
+:root[data-theme="island"] button.on:hover:not(:disabled) {
+    background: #e0f4cd;
+    color: #3f7f12;
+    border-color: #6fba2c;
+    box-shadow: 0 3px 0 rgba(111, 186, 44, .34);
+}
+:root[data-theme="island"] button.off {
+    background: #fdecec;
+    color: #b33f3f;
+    border-color: #f0a8a8;
+    box-shadow: 0 2px 0 rgba(224, 90, 90, .24);
+}
+:root[data-theme="island"] button.off:hover:not(:disabled) {
+    background: #fbe0e0;
+    color: #b33f3f;
+    border-color: #e05a5a;
+    box-shadow: 0 3px 0 rgba(224, 90, 90, .26);
+}
+
+/* 主按钮：严格按规范 —— 奶油底 + 暖棕字 + 5px 立体阴影 */
+:root[data-theme="island"] button.primary {
+    color: var(--island-title);
+    background: var(--island-cream);
+    border: 2px solid var(--island-cream);
+    font-weight: 700;
+    filter: none;
+    box-shadow: 0 5px 0 0 var(--island-shadow-btn);
+    transform: none;
+}
+:root[data-theme="island"] button.primary:hover:not(:disabled) {
+    color: var(--island-title);
+    background: var(--island-cream);
+    border-color: var(--island-cream);
+    box-shadow: 0 6px 0 0 var(--island-shadow-btn);
+    transform: translateY(-1px);
+    filter: none;
+}
+:root[data-theme="island"] button.primary:active:not(:disabled) {
+    color: var(--island-title);
+    background: var(--island-cream);
+    border-color: var(--island-cream);
+    box-shadow: 0 1px 0 0 var(--island-shadow-btn);
+    transform: translateY(2px);
+}
+:root[data-theme="island"] button.primary:focus-visible {
+    outline: 2px solid var(--island-teal);
+    outline-offset: 2px;
+}
+
+/* ============ 布局：左侧账号竖条（桌面 60px 窄栏 / 头像 42px） ============ */
+:root[data-theme="island"] #acctRail {
+    background: rgba(247, 243, 223, .94);
+    border-right: 2px solid var(--island-border);
+    box-shadow: 2px 0 0 rgba(189, 174, 160, .26);
+    backdrop-filter: none;
+    padding: 8px 0;
+}
+:root[data-theme="island"] #acctList { gap: 8px; }
+:root[data-theme="island"] button.acct {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    color: inherit;
+    box-shadow: none;
+    transform: none;
+    letter-spacing: 0;
+    transition: none;
+}
+:root[data-theme="island"] button.acct:hover {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="island"] button.acct:active { transform: none; box-shadow: none; }
+
+:root[data-theme="island"] .acct .av-ring {
+    border-radius: 15px;
+    padding: 2px;
+    background: linear-gradient(135deg, var(--island-teal), var(--island-yellow));
+    transition: transform .2s var(--island-ease), box-shadow .2s var(--island-ease), background .25s var(--island-ease), border-radius .15s var(--island-ease);
+}
+:root[data-theme="island"] .acct.type-chat .av-ring { border-radius: 50%; }
+:root[data-theme="island"] .acct:hover .av-ring { transform: translateY(-2px); }
+:root[data-theme="island"] .acct .avatar {
+    border: 2px solid var(--island-cream);
+    border-radius: 13px;
+    box-shadow: 0 2px 0 rgba(189, 174, 160, .5);
+    font-weight: 800;
+}
+:root[data-theme="island"] .acct.type-chat .avatar { border-radius: 50%; }
+:root[data-theme="island"] .acct.mode-online .av-ring {
+    background: conic-gradient(from 210deg, #6fba2c, #86d67a, #19c8b9, #3dd4c6, #6fba2c);
+    box-shadow: 0 2px 0 rgba(111, 186, 44, .35);
+}
+:root[data-theme="island"] .acct.mode-half .av-ring {
+    background: conic-gradient(from 210deg, #2f80e8, #63b3f7, #2c6fd6, #4a9af0, #2f80e8);
+    box-shadow: 0 2px 0 rgba(47, 128, 232, .38), 0 0 0 1px rgba(47, 128, 232, .35);
+}
+:root[data-theme="island"] .acct.mode-full .av-ring {
+    background: conic-gradient(from 210deg, #b8ab97, #d4c9b4, #9f927d, #c4b89e, #b8ab97);
+    box-shadow: 0 2px 0 rgba(159, 146, 125, .32);
+}
+:root[data-theme="island"] .acct.mode-offline .av-ring {
+    background: conic-gradient(from 210deg, #e05a5a, #ef8a8a, #c94444, #e87878, #e05a5a);
+    box-shadow: 0 2px 0 rgba(224, 90, 90, .32);
+}
+/* 选中态不再追加最外侧描边环（保留各运行状态自身的光晕） */
+:root[data-theme="island"] .acct .type-badge {
+    left: -3px;
+    top: -3px;
+    padding: 2px 5px;
+    border-radius: 999px;
+    background: var(--island-card);
+    border: 1.5px solid var(--island-border);
+    box-shadow: 0 1px 0 rgba(189, 174, 160, .5);
+    font-weight: 700;
+}
+:root[data-theme="island"] .acct .unread {
+    right: -4px;
+    bottom: -4px;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--bad);
+    color: #fffdf7;
+    border: 2px solid #fbf7e8;
+    box-shadow: 0 2px 0 #c94444;
+    font-weight: 800;
+}
+:root[data-theme="island"] .rail-bottom {
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 2px dashed var(--island-border);
+}
+:root[data-theme="island"] .rail-bottom button {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 13px;
+    border: 2px solid #d9cdb4;
+    background: var(--island-card);
+    color: var(--island-title);
+    font-size: 20px;
+    box-shadow: 0 2px 0 var(--island-shadow-input);
+}
+:root[data-theme="island"] .rail-bottom button:hover:not(:disabled) {
+    color: var(--island-teal-deep);
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+    box-shadow: 0 3px 0 var(--island-shadow-input);
+    transform: translateY(-1px);
+}
+:root[data-theme="island"] .rail-bottom button:active:not(:disabled) {
+    box-shadow: 0 1px 0 var(--island-shadow-input);
+    transform: translateY(1px);
+}
+
+/* ============ 顶栏 ============ */
+:root[data-theme="island"] #content > header {
+    background: var(--island-content);
+    backdrop-filter: none;
+    border-bottom: 2px solid var(--island-border);
+    box-shadow: 0 2px 0 rgba(189, 174, 160, .2);
+    gap: 10px;
+    padding: 10px 16px;
+}
+:root[data-theme="island"] #dot {
+    width: 11px;
+    height: 11px;
+    background: var(--island-border-strong);
+    border: 2px solid var(--island-card);
+    box-shadow: 0 0 0 1px var(--island-border-strong);
+    transition: background-color .25s var(--island-ease), box-shadow .25s var(--island-ease);
+}
+:root[data-theme="island"] #dot.st-online { background: #6fba2c; box-shadow: 0 0 0 1px #6fba2c, 0 0 0 4px rgba(111, 186, 44, .2); }
+:root[data-theme="island"] #dot.st-half { background: #2f80e8; box-shadow: 0 0 0 1px #1f5fbf, 0 0 0 4px rgba(47, 128, 232, .24); }
+:root[data-theme="island"] #dot.st-full { background: #b8ab97; box-shadow: 0 0 0 1px #9f927d, 0 0 0 4px rgba(159, 146, 125, .2); }
+:root[data-theme="island"] #dot.st-offline { background: var(--bad); box-shadow: 0 0 0 1px #c94444, 0 0 0 4px rgba(224, 90, 90, .2); }
+:root[data-theme="island"] #dot.st-warn { background: #f5c31c; box-shadow: 0 0 0 1px #d9a800, 0 0 0 4px rgba(245, 195, 28, .24); }
+:root[data-theme="island"] #dot.st-bad { background: var(--bad); box-shadow: 0 0 0 1px #c94444, 0 0 0 4px rgba(224, 90, 90, .2); }
+:root[data-theme="island"] #profileName { color: var(--island-title); font-weight: 800; }
+:root[data-theme="island"] #profileName .ptc { color: var(--muted); font-weight: 500; }
+:root[data-theme="island"] #roomName { color: var(--dim); }
+:root[data-theme="island"] #roomName b,
+:root[data-theme="island"] #roomName .top-rname { color: var(--island-title); font-weight: 700; }
+:root[data-theme="island"] #roomName .top-host-edit:hover {
+    background: var(--island-teal-soft);
+    box-shadow: 0 0 0 1.5px var(--island-teal-border);
+}
+:root[data-theme="island"] #roomName .top-host-edit .host-inline-input {
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-teal);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-weight: 500;
+}
+:root[data-theme="island"] #content > header button { padding: 6px 14px; }
+:root[data-theme="island"] #content > header button.primary { padding: 6px 16px; }
+
+/* ============ 聊天区 ============ */
+:root[data-theme="island"] #chatBar {
+    background: rgba(248, 248, 240, .8);
+    border-bottom: 2px dashed var(--island-border);
+    color: var(--dim);
+    padding: 7px 16px;
+}
+:root[data-theme="island"] #chatBar button { padding: 3px 12px; font-size: 11.5px; box-shadow: 0 1px 0 rgba(189, 174, 160, .45); }
+:root[data-theme="island"] #acctModeHint { color: var(--dim); }
+:root[data-theme="island"] #talksWrap { background: transparent; }
+:root[data-theme="island"] #btnChatNew.chat-new {
+    background: rgba(15, 147, 136, .62);
+    border-color: rgba(247, 205, 103, .95);
+    color: #fffdf7;
+    text-shadow: 0 1px 2px rgba(61, 52, 40, .65);
+    box-shadow: 0 3px 0 rgba(189, 174, 160, .55), 0 8px 18px rgba(61, 52, 40, .22);
+}
+:root[data-theme="island"] #btnChatNew.chat-new:hover {
+    background: rgba(15, 147, 136, .78);
+    border-color: rgba(247, 205, 103, 1);
+}
+:root[data-theme="island"] #talksWrap.bg-color .talk:hover { background: rgba(255, 255, 255, .16); }
+:root[data-theme="island"] #talks { padding: 12px 0 16px; gap: 3px; }
+:root[data-theme="island"] .talk {
+    padding: 4px 16px 4px 14px;
+    transition: background-color .15s var(--island-ease);
+}
+:root[data-theme="island"] .talk:hover { background: rgba(255, 253, 247, .55); }
+:root[data-theme="island"] .talk .msg-av {
+    border: 2px solid var(--island-cream);
+    border-radius: 14px;
+    box-shadow: 0 2px 0 rgba(189, 174, 160, .5);
+    font-weight: 800;
+    text-shadow: none;
+}
+:root[data-theme="island"] .talk.self .msg-av {
+    box-shadow: 0 0 0 2px var(--island-teal), 0 2px 0 rgba(189, 174, 160, .45);
+}
+:root[data-theme="island"] .talk .who { color: var(--dim); gap: 6px; margin-bottom: 2px; }
+:root[data-theme="island"] .talk .who .nm { font-weight: 800; }
+:root[data-theme="island"] .talk .who .dev {
+    color: var(--dim);
+    background: var(--chip-bg);
+    border: 1.5px solid var(--chip-border);
+    border-radius: 999px;
+    padding: 0 7px;
+    font-weight: 600;
+    line-height: 1.55;
+}
+:root[data-theme="island"] .talk .who .dev.dev-icon {
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: 12.5px;
+    opacity: .9;
+}
+:root[data-theme="island"] .talk .who .dmto,
+:root[data-theme="island"] .talk.dm .who .dmto {
+    color: #a83a5b;
+    background: #fde4e8;
+    border: 1.5px solid var(--island-pink);
+    border-radius: 999px;
+    padding: 0 7px;
+    font-weight: 600;
+    line-height: 1.55;
+}
+:root[data-theme="island"] .talk .who .qt { color: var(--muted); font-style: italic; }
+:root[data-theme="island"] .talk .tstamp { color: var(--muted); font-weight: 500; }
+
+/* 气泡：奶油卡片 + 暖棕描边；自己的消息为薄荷绿；私聊为反色暖棕气泡 */
+:root[data-theme="island"] .talk .bubble {
+    justify-self: start;
+    width: fit-content;
+    max-width: 100%;
+    margin-top: 1px;
+    padding: 6px 12px;
+    background: var(--bubble);
+    border: 1.5px solid var(--bubble-border);
+    border-radius: 6px 18px 18px 18px;
+    color: var(--txt);
+    line-height: 1.6;
+    box-shadow: 0 2px 0 rgba(196, 184, 158, .32);
+}
+:root[data-theme="island"] .talk.quiet .bubble {
+    color: var(--dim);
+    background: #fbf8ee;
+    border-style: dashed;
+    font-style: italic;
+}
+:root[data-theme="island"] .talk.me .bubble {
+    color: var(--dim);
+    background: #faf6ea;
+    border-style: dashed;
+    font-style: italic;
+}
+:root[data-theme="island"] .talk .bubble { font-size: calc(var(--ui-font-size) + 2px); }
+:root[data-theme="island"] .talk.quiet .bubble,
+:root[data-theme="island"] .talk.me .bubble { font-size: calc(var(--ui-font-size) + .5px); }
+:root[data-theme="island"] .talk.self .bubble {
+    background: var(--bubble-self);
+    border-color: var(--bubble-self-border);
+    box-shadow: 0 2px 0 rgba(25, 200, 185, .18);
+}
+:root[data-theme="island"] .talk.dm .bubble,
+:root[data-theme="island"] .talk.dm.quiet .bubble,
+:root[data-theme="island"] .talk.dm.me .bubble {
+    justify-self: start;
+    width: fit-content;
+    max-width: 100%;
+    margin-top: 1px;
+    padding: 6px 12px;
+    background: var(--island-title);
+    color: #fffdf7;
+    border: 2px solid #5f3d1d;
+    border-radius: 6px 18px 18px 18px;
+    box-shadow: 0 3px 0 #5f3d1d;
+    font-style: italic;
+}
+:root[data-theme="island"] .talk.dm .bubble .chat-link { color: var(--island-yellow); }
+:root[data-theme="island"] .talk.dm .bubble .chat-link:hover { color: #fffdf7; }
+:root[data-theme="island"] .talk.dm .bubble .chat-url-chip {
+    color: #fffdf7;
+    background: rgba(255, 253, 247, .14);
+    border-color: rgba(255, 253, 247, .45);
+}
+:root[data-theme="island"] .talk.dm .bubble .chat-url-chip:hover { color: #fffdf7; border-color: #fffdf7; }
+:root[data-theme="island"] .talk.dm .bubble .chat-img { border-color: rgba(255, 253, 247, .35); background: transparent; }
+
+/* 系统消息 / 换房分隔 / 链接与图片 */
+:root[data-theme="island"] .talk.system .sysline {
+    color: var(--dim);
+    background: var(--sys-bg);
+    border: 1px dashed #d9cdb4;
+    border-radius: 999px;
+    padding: 3px 14px;
+    font-weight: 500;
+}
+:root[data-theme="island"] .talk.room-sep .room-sep-line {
+    color: #0f7d74;
+    background: var(--island-teal-soft);
+    border: 1.5px solid var(--island-teal-border);
+    border-radius: 999px;
+    padding: 5px 18px;
+    font-weight: 800;
+    letter-spacing: .02em;
+    box-shadow: 0 2px 0 rgba(189, 174, 160, .4);
+}
+:root[data-theme="island"] .talk.room-sep .room-sep-line::before,
+:root[data-theme="island"] .talk.room-sep .room-sep-line::after {
+    height: 3px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, transparent, var(--island-teal));
+}
+:root[data-theme="island"] .talk.room-sep .room-sep-line::after {
+    background: linear-gradient(90deg, var(--island-teal), transparent);
+}
+:root[data-theme="island"] .talk.self-join .self-join-line {
+    color: #0f7d74;
+    background: var(--island-teal-soft);
+    border: 1.5px dashed var(--island-teal-border);
+    border-radius: 999px;
+    padding: 4px 16px;
+    font-weight: 800;
+    box-shadow: 0 2px 0 rgba(189, 174, 160, .35);
+}
+:root[data-theme="island"] .talk.history-loading .history-loading-line { color: var(--dim); font-weight: 600; }
+:root[data-theme="island"] .talk.history-loading .history-loading-line::before { border-color: var(--island-border); border-top-color: var(--island-teal); }
+:root[data-theme="island"] .talk .x .chat-link {
+    color: var(--island-teal-deep);
+    text-decoration-color: rgba(15, 147, 136, .45);
+    font-weight: 600;
+}
+:root[data-theme="island"] .talk .x .chat-link:hover { color: var(--island-title); }
+:root[data-theme="island"] .talk .x .chat-url-chip {
+    color: var(--txt);
+    background: #f5f0e0;
+    border: 1.5px solid var(--island-border);
+    border-radius: 999px;
+    padding: 1px 10px;
+    font-weight: 500;
+}
+:root[data-theme="island"] .talk .x .chat-url-chip:hover {
+    color: var(--island-teal-deep);
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+}
+:root[data-theme="island"] .talk .x .chat-img {
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    background: var(--island-card);
+    box-shadow: 0 3px 0 rgba(196, 184, 158, .35);
+}
+
+/* ---------- 同步听 / 思考与日志 ---------- */
+:root[data-theme="island"] #npBar {
+    background: var(--island-teal-soft);
+    border-top: 2px solid #cdeee9;
+    color: var(--txt);
+    padding: 8px 14px;
+    gap: 8px;
+}
+:root[data-theme="island"] #npBar .nplabel { color: #0f7d74; font-weight: 700; }
+:root[data-theme="island"] #npTitle { color: var(--island-title); font-weight: 600; }
+:root[data-theme="island"] #npTime { color: var(--dim); }
+:root[data-theme="island"] #npBar button { padding: 3px 12px; font-size: 11.5px; box-shadow: 0 2px 0 rgba(189, 174, 160, .45); }
+:root[data-theme="island"] #npVol { accent-color: var(--island-teal); }
+:root[data-theme="island"] #npOpen { color: var(--island-teal-deep); font-weight: 600; }
+
+:root[data-theme="island"] #trays {
+    background: #f2ecd8;
+    border-top: 2px dashed var(--island-border);
+}
+:root[data-theme="island"] #traysToggle {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--dim);
+    letter-spacing: 0;
+    transform: none;
+    height: 28px;
+    font-weight: 600;
+}
+:root[data-theme="island"] #traysToggle:hover {
+    background: rgba(25, 200, 185, .08);
+    color: var(--island-teal-deep);
+    border: none;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="island"] #traysToggle .tr-title { color: var(--island-title); font-weight: 700; }
+:root[data-theme="island"] #traysToggle .tr-summary { color: var(--muted); }
+:root[data-theme="island"] #thought { color: var(--island-teal-deep); }
+:root[data-theme="island"] #ailog { color: #4f8f1f; }
+
+/* ---------- 输入区 ---------- */
+:root[data-theme="island"] .composer {
+    background: var(--island-content);
+    border-top: 2px solid var(--island-border);
+    box-shadow: 0 -2px 0 rgba(189, 174, 160, .16);
+    padding: 10px 14px;
+    gap: 8px;
+}
+
+/* 轻言轻语按钮常显时给输入框留出左侧空间（覆盖 island textarea padding） */
+:root[data-theme="island"] .composer .composer-input-wrap.me-on textarea,
+:root[data-theme="island"] .composer .composer-input-wrap.has-me-btn textarea { padding-left: 44px; }
+:root[data-theme="island"] .composer #btnMeMode.me-mode-btn {
+    left: 10px; bottom: 8px; border-radius: 10px;
+    color: var(--island-teal-deep);
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    box-shadow: 0 1px 0 rgba(189, 174, 160, .45);
+    opacity: .68;
+}
+:root[data-theme="island"] .composer #btnMeMode.me-mode-btn:hover,
+:root[data-theme="island"] .composer #btnMeMode.me-mode-btn:active {
+    color: #fffdf7;
+    background: var(--island-teal);
+    border-color: var(--island-teal-deep);
+    box-shadow: 0 1px 0 rgba(15, 147, 136, .5);
+    opacity: 1;
+}
+:root[data-theme="island"] .composer #btnMeMode.me-mode-btn.on {
+    color: #fffdf7;
+    background: var(--island-teal);
+    border-color: var(--island-teal-deep);
+    box-shadow: 0 0 0 3px var(--island-teal-soft), 0 1px 0 rgba(15, 147, 136, .55);
+    opacity: 1;
+}
+:root[data-theme="island"] .composer #btnMeMode.me-mode-btn.on:hover,
+:root[data-theme="island"] .composer #btnMeMode.me-mode-btn.on:active {
+    background: var(--island-teal-hover);
+    border-color: var(--island-teal-deep);
+}
+:root[data-theme="island"] .composer textarea {
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-border);
+    border-radius: 24px;
+    padding: 9px 16px;
+    font-weight: 500;
+    line-height: 1.5;
+    box-shadow: none;
+    transition: border-color .2s var(--island-ease), box-shadow .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] .composer textarea:hover:not(:focus) { border-color: var(--island-border-strong); }
+:root[data-theme="island"] .composer textarea:focus {
+    border-color: #ffcc00;
+    box-shadow: 0 3px 0 0 #e0b800, 0 0 0 3px rgba(255, 204, 0, .15);
+    outline: none;
+}
+:root[data-theme="island"] input::placeholder,
+:root[data-theme="island"] textarea::placeholder { color: var(--island-border-strong); font-weight: 400; opacity: 1; }
+:root[data-theme="island"] input[type=checkbox],
+:root[data-theme="island"] input[type=radio] { accent-color: var(--island-teal); }
+:root[data-theme="island"] .composer label { color: var(--dim); font-weight: 600; }
+:root[data-theme="island"] .dm-chip {
+    padding: 5px 6px 5px 12px;
+    border-radius: 999px;
+    background: #fde4e8;
+    border: 1.5px solid var(--island-pink);
+    color: #a83a5b;
+    font-weight: 600;
+}
+:root[data-theme="island"] .dm-chip button {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    box-shadow: none;
+    transform: none;
+    font-size: 14px;
+}
+:root[data-theme="island"] .dm-chip button:hover {
+    background: rgba(168, 58, 91, .12);
+    color: #a83a5b;
+    border: none;
+    box-shadow: none;
+    transform: none;
+}
+
+/* ---------- 右侧房间栏 ---------- */
+:root[data-theme="island"] aside#side {
+    background: var(--island-content);
+    backdrop-filter: none;
+    border-left: 2px solid #d9cdb4;
+    box-shadow: -12px 0 32px rgba(61, 52, 40, .18);
+}
+:root[data-theme="island"] #sideEdge {
+    background: var(--island-card);
+    color: var(--dim);
+    border: 2px solid #d9cdb4;
+    border-right: none;
+    border-radius: 16px 0 0 16px;
+    box-shadow: -3px 0 0 rgba(189, 174, 160, .45);
+    font-weight: 700;
+    letter-spacing: .04em;
+    transition: right .22s ease, color .2s var(--island-ease), border-color .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] #sideEdge:hover {
+    color: var(--island-teal-deep);
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+    box-shadow: -3px 0 0 rgba(189, 174, 160, .45);
+}
+:root[data-theme="island"] .side-sec,
+:root[data-theme="island"] .side-head { padding: 12px 14px; border-bottom: 1.5px dashed var(--island-border); }
+:root[data-theme="island"] .side-title { color: var(--dim); font-weight: 800; letter-spacing: .08em; }
+:root[data-theme="island"] #roomInfo { color: var(--dim); }
+:root[data-theme="island"] #roomInfo b { color: var(--txt); }
+:root[data-theme="island"] #roomInfo .rname { color: var(--island-title); font-weight: 800; }
+:root[data-theme="island"] #roomInfo .rdesc { color: var(--txt); }
+:root[data-theme="island"] #roomInfo .hostline b { color: #a87200; }
+:root[data-theme="island"] #roomInfo .host-tip { color: var(--island-teal-deep); font-weight: 600; }
+:root[data-theme="island"] #roomInfo .host-edit:hover,
+:root[data-theme="island"] #roomInfo .rdesc.host-edit:hover {
+    background: var(--island-teal-soft);
+    box-shadow: 0 0 0 1.5px var(--island-teal-border);
+}
+:root[data-theme="island"] #roomInfo .host-inline-input {
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-teal);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-weight: 600;
+}
+:root[data-theme="island"] #roomInfo .host-inline-textarea {
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-teal);
+    border-radius: 14px;
+    padding: 6px 10px;
+    font-family: inherit;
+    line-height: 1.55;
+}
+:root[data-theme="island"] #roomInfo .rdesc.empty { color: var(--muted); }
+:root[data-theme="island"] .bot-grid { gap: 8px; }
+:root[data-theme="island"] .btn-row { gap: 8px; }
+:root[data-theme="island"] #botControls .btn-row { margin-top: 8px; }
+:root[data-theme="island"] #users { padding: 8px 10px 14px; }
+:root[data-theme="island"] .userrow {
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 12px;
+    min-height: 32px;
+    transition: background-color .15s var(--island-ease);
+}
+:root[data-theme="island"] .userrow:hover { background: rgba(25, 200, 185, .1); }
+:root[data-theme="island"] .userrow .uname { color: var(--txt); font-weight: 700; }
+:root[data-theme="island"] .userrow .udev { color: var(--muted); }
+:root[data-theme="island"] .userrow .dev.tc {
+    color: var(--dim);
+    background: var(--chip-bg);
+    border: 1.5px solid var(--chip-border);
+    border-radius: 999px;
+    padding: 0 6px;
+    font-weight: 600;
+}
+:root[data-theme="island"] .userrow .tag { color: #a87200; font-weight: 600; }
+:root[data-theme="island"] .userrow .ops button {
+    padding: 2px 9px;
+    font-size: 10.5px;
+    border-radius: 999px;
+    border-width: 2px;
+    box-shadow: 0 1px 0 rgba(189, 174, 160, .5);
+}
+:root[data-theme="island"] .userrow .ops .danger { color: #b33f3f; border-color: #f0a8a8; background: #fdecec; }
+:root[data-theme="island"] .userrow .ops .danger:hover:not(:disabled) {
+    color: #fffdf7;
+    background: var(--bad);
+    border-color: var(--bad);
+    box-shadow: 0 2px 0 #c94444;
+}
+:root[data-theme="island"] .userrow .ops .op-green { color: #3f7f12; border-color: #8fc95a; background: #eaf7df; font-weight: 700; }
+:root[data-theme="island"] .userrow .ops .op-green:hover:not(:disabled) { background: #e0f4cd; color: #3f7f12; border-color: #6fba2c; }
+
+/* ============ 抽屉 / 模态：丝带标题 ============ */
+:root[data-theme="island"] .drawer {
+    background: var(--island-content);
+    border-left: 2px solid #d9cdb4;
+    border-radius: 20px 0 0 20px;
+    box-shadow: -12px 0 32px rgba(61, 52, 40, .18);
+}
+:root[data-theme="island"] .drawer-head {
+    padding: 16px 18px;
+    border-bottom: 2px dashed var(--island-border);
+    background: rgba(242, 236, 216, .55);
+}
+:root[data-theme="island"] .drawer-head b,
+:root[data-theme="island"] .modal .mhead > span:first-child {
+    position: relative;
+    z-index: 0;
+    isolation: isolate;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 30px;
+    padding: 3px 18px;
+    margin: 0 10px;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 800;
+    line-height: 1.2;
+    letter-spacing: .03em;
+    white-space: nowrap;
+    color: var(--island-title);
+    background: var(--island-yellow);
+    border-radius: 9px;
+    box-shadow: 0 3px 0 #d9a83a;
+    text-shadow: 0 1px 0 rgba(255, 253, 247, .35);
+}
+:root[data-theme="island"] .drawer-head b::before,
+:root[data-theme="island"] .drawer-head b::after,
+:root[data-theme="island"] .modal .mhead > span:first-child::before,
+:root[data-theme="island"] .modal .mhead > span:first-child::after {
+    content: "";
+    position: absolute;
+    top: 5px;
+    width: 11px;
+    height: 20px;
+    background: #e3b23c;
+    z-index: -1;
+    box-shadow: 0 2px 0 #d9a83a;
+}
+:root[data-theme="island"] .drawer-head b::before,
+:root[data-theme="island"] .modal .mhead > span:first-child::before {
+    left: -9px;
+    clip-path: polygon(100% 0, 100% 100%, 0 100%, 38% 50%, 0 0);
+    border-radius: 3px 0 0 3px;
+}
+:root[data-theme="island"] .drawer-head b::after,
+:root[data-theme="island"] .modal .mhead > span:first-child::after {
+    right: -9px;
+    clip-path: polygon(0 0, 100% 0, 62% 50%, 100% 100%, 0 100%);
+    border-radius: 0 3px 3px 0;
+}
+:root[data-theme="island"] .drawer-head button,
+:root[data-theme="island"] .modal .mx {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid #d9cdb4;
+    background: var(--island-card);
+    color: var(--txt);
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1;
+    box-shadow: 0 2px 0 var(--island-shadow-input);
+    letter-spacing: 0;
+    transition: transform .2s var(--island-ease), box-shadow .2s var(--island-ease), border-color .2s var(--island-ease), background-color .2s var(--island-ease), color .2s var(--island-ease);
+}
+:root[data-theme="island"] .drawer-head button:hover:not(:disabled),
+:root[data-theme="island"] .modal .mx:hover {
+    color: var(--island-teal-deep);
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+    box-shadow: 0 3px 0 var(--island-shadow-input);
+    transform: translateY(-1px);
+}
+:root[data-theme="island"] .drawer-head button:active:not(:disabled),
+:root[data-theme="island"] .modal .mx:active {
+    transform: translateY(1px);
+    box-shadow: 0 1px 0 var(--island-shadow-input);
+}
+:root[data-theme="island"] .drawer-body { padding: 16px 18px 28px; gap: 12px; }
+
+/* ---------- 表单输入：奶油底、胶囊圆角、黄色聚焦 ---------- */
+:root[data-theme="island"] .field { gap: 5px; }
+:root[data-theme="island"] .field > label,
+:root[data-theme="island"] .field-row-label { color: var(--dim); font-weight: 600; font-size: 11.5px; }
+:root[data-theme="island"] .field input[type=text],
+:root[data-theme="island"] .field input[type=password],
+:root[data-theme="island"] .field input[type=number],
+:root[data-theme="island"] .field select,
+:root[data-theme="island"] .row-inline input[type=text] {
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-border);
+    border-radius: 50px;
+    padding: 8px 16px;
+    font-size: 12.5px;
+    font-weight: 500;
+    width: 100%;
+    outline: none;
+    box-shadow: none;
+    transition: border-color .2s var(--island-ease), box-shadow .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] .field textarea {
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-border);
+    border-radius: 18px;
+    padding: 9px 14px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    width: 100%;
+    min-height: 64px;
+    line-height: 1.55;
+    outline: none;
+    box-shadow: none;
+    transition: border-color .2s var(--island-ease), box-shadow .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] .field input[type=text]:hover,
+:root[data-theme="island"] .field input[type=password]:hover,
+:root[data-theme="island"] .field input[type=number]:hover,
+:root[data-theme="island"] .field select:hover,
+:root[data-theme="island"] .field textarea:hover,
+:root[data-theme="island"] .row-inline input[type=text]:hover {
+    border-color: var(--island-border-strong);
+    box-shadow: 0 2px 0 0 var(--island-shadow-input);
+}
+:root[data-theme="island"] .field input:focus,
+:root[data-theme="island"] .field textarea:focus,
+:root[data-theme="island"] .field select:focus,
+:root[data-theme="island"] .row-inline input[type=text]:focus {
+    border-color: #ffcc00;
+    box-shadow: 0 3px 0 0 #e0b800, 0 0 0 3px rgba(255, 204, 0, .15);
+    outline: none;
+}
+:root[data-theme="island"] .field.row2,
+:root[data-theme="island"] .row-inline { gap: 8px; }
+/* 行内输入框不要用 width:100% 挤占右侧按钮（音乐搜索「搜索」、背景十六进制等） */
+:root[data-theme="island"] .row-inline > input[type=text] {
+    width: auto;
+    flex: 1 1 0;
+    min-width: 0;
+}
+:root[data-theme="island"] .row-inline > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+/* 音乐抽屉搜索行：.field.row2 里直接放输入框 + 主按钮 */
+:root[data-theme="island"] .field.row2 > input[type=text] {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+}
+:root[data-theme="island"] .field.row2 > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+:root[data-theme="island"] .checks { gap: 8px; }
+:root[data-theme="island"] .checks label {
+    gap: 6px;
+    padding: 5px 12px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 999px;
+    color: var(--txt);
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .05);
+    transition: border-color .2s var(--island-ease), background-color .2s var(--island-ease), color .2s var(--island-ease);
+}
+:root[data-theme="island"] .checks label:hover {
+    border-color: var(--island-teal);
+    background: #f0fbf9;
+    color: var(--island-teal-deep);
+}
+:root[data-theme="island"] .checks label:has(input:checked) {
+    border-color: #8fe0d7;
+    background: var(--island-teal-soft);
+}
+:root[data-theme="island"] .hint { color: var(--dim); line-height: 1.6; }
+:root[data-theme="island"] .cfg-actions,
+:root[data-theme="island"] .cfg-mod-actions { gap: 8px; }
+
+/* ---------- 配置抽屉 ---------- */
+:root[data-theme="island"] .cfg-sec {
+    gap: 10px;
+    padding: 14px 14px 16px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 20px;
+    box-shadow: none;
+}
+:root[data-theme="island"] .cfg-sec > .cfg-title { color: var(--island-title); font-weight: 800; gap: 7px; }
+:root[data-theme="island"] .cfg-sec > .cfg-title .num {
+    width: 20px;
+    height: 20px;
+    background: var(--island-teal-soft);
+    border: 1.5px solid var(--island-teal-border);
+    color: #0f7d74;
+    font-weight: 800;
+    font-size: 10.5px;
+}
+:root[data-theme="island"] .cfg-sec.chat-sec > .cfg-title { color: #4f8f1f; }
+
+/* 小节标题：粉色小丝带 */
+:root[data-theme="island"] .sec-title {
+    position: relative;
+    z-index: 0;
+    isolation: isolate;
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    min-height: 26px;
+    margin: 4px 0 2px 6px;
+    padding: 4px 14px;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1.2;
+    letter-spacing: .03em;
+    color: #6a3440;
+    background: var(--island-pink);
+    border-radius: 8px;
+    box-shadow: 0 3px 0 #e08f9c;
+    text-shadow: 0 1px 0 rgba(255, 253, 247, .3);
+}
+:root[data-theme="island"] .sec-title::before,
+:root[data-theme="island"] .sec-title::after {
+    content: "";
+    position: absolute;
+    top: 5px;
+    width: 9px;
+    height: 16px;
+    background: #e894a0;
+    z-index: -1;
+    box-shadow: 0 2px 0 #e08f9c;
+}
+:root[data-theme="island"] .sec-title::before {
+    left: -7px;
+    clip-path: polygon(100% 0, 100% 100%, 0 100%, 38% 50%, 0 0);
+    border-radius: 2px 0 0 2px;
+}
+:root[data-theme="island"] .sec-title::after {
+    right: -7px;
+    clip-path: polygon(0 0, 100% 0, 62% 50%, 100% 100%, 0 100%);
+    border-radius: 0 2px 2px 0;
+}
+
+:root[data-theme="island"] .cfg-accordion { gap: 10px; }
+:root[data-theme="island"] .cfg-mod {
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 20px;
+    box-shadow: none;
+    transition: border-color .2s var(--island-ease), box-shadow .2s var(--island-ease);
+}
+:root[data-theme="island"] .cfg-mod.open {
+    border-color: #d4c4a8;
+    box-shadow: 0 2px 0 rgba(212, 201, 180, .55);
+}
+:root[data-theme="island"] button.cfg-mod-head {
+    padding: 12px 14px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    color: var(--island-title);
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0;
+    box-shadow: none;
+    transform: none;
+    transition: background-color .2s var(--island-ease), color .2s var(--island-ease);
+}
+:root[data-theme="island"] button.cfg-mod-head:hover:not(:disabled) {
+    background: rgba(25, 200, 185, .08);
+    border: none;
+    color: #0f7d74;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="island"] .cfg-mod-head .cfg-num {
+    width: 22px;
+    height: 22px;
+    background: var(--island-teal-soft);
+    border: 1.5px solid var(--island-teal-border);
+    color: #0f7d74;
+    font-weight: 800;
+    font-size: 11px;
+}
+:root[data-theme="island"] .cfg-mod-head .cfg-caret { color: var(--island-teal-deep); }
+:root[data-theme="island"] .cfg-mod-body { padding: 4px 14px 16px; gap: 10px; }
+
+:root[data-theme="island"] .feat-bar {
+    background: #fbf8ee;
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    box-shadow: none;
+}
+:root[data-theme="island"] .feat-main { padding: 10px 12px; }
+:root[data-theme="island"] .feat-name { color: var(--txt); font-weight: 700; }
+:root[data-theme="island"] .feat-name:hover { color: var(--island-teal-deep); }
+:root[data-theme="island"] button.feat-light {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 2.5px solid var(--island-border-strong);
+    border-radius: 50%;
+    background: #d4c9b4;
+    box-shadow: inset 0 2px 4px rgba(114, 93, 66, .15);
+    transform: none;
+    transition: background-color .2s var(--island-ease), border-color .2s var(--island-ease), box-shadow .2s var(--island-ease);
+}
+:root[data-theme="island"] button.feat-light:hover:not(:disabled) {
+    border-color: var(--island-border-strong);
+    background: #d4c9b4;
+    box-shadow: inset 0 2px 4px rgba(114, 93, 66, .15);
+    transform: none;
+}
+:root[data-theme="island"] button.feat-light.on,
+:root[data-theme="island"] button.feat-light.on:hover:not(:disabled) {
+    background: #86d67a;
+    border-color: #6fba2c;
+    box-shadow: inset 0 2px 4px rgba(90, 158, 30, .2), 0 0 0 3px rgba(111, 186, 44, .18);
+    transform: none;
+}
+:root[data-theme="island"] .feat-edit { border-top: 1.5px dashed #d9cdb4; padding: 8px 12px 14px; gap: 10px; }
+
+/* 昵称胶囊输入 */
+:root[data-theme="island"] .capsule-box {
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 18px;
+    padding: 6px 8px;
+    min-height: 40px;
+    gap: 6px;
+    box-shadow: none;
+    transition: border-color .2s var(--island-ease), box-shadow .2s var(--island-ease);
+}
+:root[data-theme="island"] .capsule-box:hover { border-color: var(--island-border-strong); }
+:root[data-theme="island"] .capsule-box:focus-within {
+    border-color: #ffcc00;
+    box-shadow: 0 0 0 3px rgba(255, 204, 0, .15);
+}
+:root[data-theme="island"] .capsule {
+    padding: 2px 4px 2px 10px;
+    background: var(--island-teal-soft);
+    border: 1.5px solid var(--island-teal-border);
+    border-radius: 999px;
+    color: var(--txt);
+    font-weight: 600;
+}
+:root[data-theme="island"] .capsule button {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--island-teal-deep);
+    box-shadow: none;
+    transform: none;
+    font-size: 13px;
+}
+:root[data-theme="island"] .capsule button:hover {
+    background: rgba(15, 147, 136, .12);
+    color: #b33f3f;
+    border: none;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="island"] .capsule-input { background: transparent; color: var(--txt); font-weight: 500; }
+
+/* ============ 模态 ============ */
+:root[data-theme="island"] .modal-mask { background: rgba(61, 52, 40, .35); }
+:root[data-theme="island"] .modal {
+    background: var(--island-content);
+    border: 2px solid #d9cdb4;
+    border-radius: 24px;
+    box-shadow: 0 18px 48px rgba(61, 52, 40, .22), 0 4px 0 rgba(189, 174, 160, .35);
+}
+:root[data-theme="island"] .modal .mhead {
+    padding: 16px 18px;
+    background: rgba(242, 236, 216, .55);
+    border-bottom: 2px dashed var(--island-border);
+    color: var(--island-title);
+    font-weight: 800;
+}
+:root[data-theme="island"] .modal .mbody {
+    padding: 16px 18px 20px;
+    color: var(--txt);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.65;
+}
+:root[data-theme="island"] .modal .mbody pre,
+:root[data-theme="island"] .modal .mbody code { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; }
+:root[data-theme="island"] .modal .mbody pre {
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    padding: 12px 14px;
+    color: var(--txt);
+    overflow-x: auto;
+}
+:root[data-theme="island"] #appearanceBody { gap: 10px; }
+
+/* 内部对话框（island） */
+:root[data-theme="island"] .ui-dialog-mask { background: rgba(61, 52, 40, .35); }
+:root[data-theme="island"] .ui-dialog {
+    background: var(--island-content);
+    border: 2px solid #d9cdb4;
+    border-radius: 24px;
+    box-shadow: 0 18px 48px rgba(61, 52, 40, .22), 0 4px 0 rgba(189, 174, 160, .35);
+    padding: 18px 20px 16px;
+    gap: 12px;
+}
+:root[data-theme="island"] .ui-dialog-title { color: var(--island-title); font-weight: 800; letter-spacing: .02em; }
+:root[data-theme="island"] .ui-dialog-msg { color: var(--txt); font-weight: 500; }
+:root[data-theme="island"] .ui-dialog-input {
+    background: var(--island-card); color: var(--island-title);
+    border: 2px solid var(--island-border); border-radius: 14px;
+    box-shadow: inset 0 2px 0 rgba(189, 174, 160, .25);
+    padding: 9px 12px;
+}
+:root[data-theme="island"] .ui-dialog-input:focus { border-color: var(--island-teal); box-shadow: 0 0 0 3px var(--island-teal-soft); }
+:root[data-theme="island"] .ui-dialog-actions button.ui-dialog-ok.danger {
+    background: var(--bad); border: 2px solid #c94444; color: #fffdf7;
+    box-shadow: 0 3px 0 #c94444;
+}
+:root[data-theme="island"] .ui-dialog-actions button.ui-dialog-ok.danger:hover:not(:disabled) {
+    background: var(--bad); filter: none; color: #fffdf7;
+}
+
+/* ---------- 头像配色选择器 ---------- */
+:root[data-theme="island"] .av-picker { gap: 12px; }
+:root[data-theme="island"] .av-picker-top { gap: 14px; }
+:root[data-theme="island"] .av-picker-preview {
+    border-radius: 20px;
+    box-shadow: 0 0 0 3px var(--island-cream), 0 4px 0 var(--island-shadow-input);
+    font-weight: 800;
+}
+:root[data-theme="island"] .av-picker-name { color: var(--island-title); font-weight: 800; }
+:root[data-theme="island"] .av-picker-sub { color: var(--dim); }
+:root[data-theme="island"] .av-picker-hint { color: var(--muted); }
+:root[data-theme="island"] .av-picker-toolbar {
+    top: -16px;
+    padding: 10px 0;
+    background: var(--island-content);
+    border-bottom: 1.5px dashed var(--island-border);
+}
+:root[data-theme="island"] .av-picker-stat { color: var(--dim); }
+
+:root[data-theme="island"] .hue-selector-trigger {
+    padding: 8px 16px;
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid #d9cdb4;
+    border-radius: 999px;
+    box-shadow: 0 2px 0 var(--island-shadow-input);
+    transition: transform .2s var(--island-ease), box-shadow .2s var(--island-ease), border-color .2s var(--island-ease), background-color .2s var(--island-ease), color .2s var(--island-ease);
+}
+:root[data-theme="island"] .hue-selector-trigger:hover {
+    background: #fbfffe;
+    border-color: var(--island-teal);
+    color: var(--island-teal-deep);
+    box-shadow: 0 3px 0 var(--island-shadow-input);
+    transform: translateY(-1px);
+}
+:root[data-theme="island"] .hue-selector.open .hue-selector-trigger {
+    border-color: var(--island-teal);
+    box-shadow: 0 0 0 3px rgba(25, 200, 185, .18), 0 2px 0 var(--island-shadow-input);
+}
+:root[data-theme="island"] .hue-selector-trigger .name { color: inherit; font-weight: 700; }
+:root[data-theme="island"] .hue-selector-trigger .count {
+    background: #f2ecd8;
+    color: var(--dim);
+    font-weight: 600;
+    border-radius: 999px;
+    padding: 2px 8px;
+}
+:root[data-theme="island"] .hue-selector-trigger .arrow { color: var(--island-teal-deep); }
+:root[data-theme="island"] .hue-selector-menu {
+    background: var(--island-card);
+    border: 2px solid #d9cdb4;
+    border-radius: 18px;
+    padding: 8px;
+    box-shadow: 0 12px 32px rgba(61, 52, 40, .18), 0 4px 0 var(--island-shadow-input);
+}
+:root[data-theme="island"] .hue-menu-item {
+    gap: 10px;
+    padding: 8px 12px;
+    border: 2px solid transparent;
+    border-radius: 12px;
+    background: transparent;
+    color: var(--txt);
+    font-weight: 600;
+    letter-spacing: 0;
+    box-shadow: none;
+    transform: none;
+    transition: background-color .15s var(--island-ease), border-color .15s var(--island-ease), color .15s var(--island-ease);
+}
+:root[data-theme="island"] .hue-menu-item:hover {
+    background: var(--island-teal-soft);
+    border-color: #bdeee8;
+    color: #0f7d74;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="island"] .hue-menu-item.selected {
+    background: var(--island-teal-soft);
+    border-color: var(--island-teal-border);
+    color: #0f7d74;
+}
+:root[data-theme="island"] .hue-menu-item .swatch { border: 1px solid rgba(121, 79, 39, .18); border-radius: 4px; }
+:root[data-theme="island"] .hue-menu-item .count { color: var(--dim); }
+
+:root[data-theme="island"] .palette-grid { gap: 12px; padding: 4px 4px 6px; }
+:root[data-theme="island"] button.palette-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    padding: 0;
+    border: 2px solid var(--island-border);
+    border-radius: 18px;
+    overflow: hidden;
+    background: var(--island-card);
+    color: var(--txt);
+    text-align: left;
+    letter-spacing: 0;
+    box-shadow: 0 2px 0 rgba(212, 201, 180, .7);
+    transform: none;
+    transition: transform .2s var(--island-ease), border-color .2s var(--island-ease), box-shadow .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] button.palette-card:hover:not(:disabled) {
+    border-color: var(--island-teal);
+    background: var(--island-card);
+    color: var(--txt);
+    transform: translateY(-2px);
+    box-shadow: 0 4px 0 rgba(212, 201, 180, .85), 0 8px 18px rgba(61, 52, 40, .1);
+}
+:root[data-theme="island"] button.palette-card.selected,
+:root[data-theme="island"] button.palette-card.selected:hover:not(:disabled) {
+    border-color: var(--island-teal);
+    box-shadow: 0 0 0 3px rgba(25, 200, 185, .22), 0 2px 0 rgba(212, 201, 180, .7);
+}
+:root[data-theme="island"] .palette-card .palette-preview { font-weight: 800; }
+:root[data-theme="island"] .palette-meta {
+    background: #f5f0e0;
+    padding: 7px 10px;
+    border-top: 1.5px solid #eee4cf;
+}
+:root[data-theme="island"] .palette-meta .name { color: var(--txt); font-weight: 600; }
+:root[data-theme="island"] .palette-meta .mode-dot.dark { background: #5f4a30; box-shadow: 0 0 0 1px #c4b89e; }
+:root[data-theme="island"] .palette-meta .mode-dot.light { background: var(--island-yellow); box-shadow: 0 0 0 1px #d9a83a; }
+:root[data-theme="island"] .av-picker-actions { gap: 10px; margin-top: 2px; }
+
+/* ---------- 大厅 ---------- */
+:root[data-theme="island"] #loungeMask .mbody { white-space: normal; font-family: inherit; }
+:root[data-theme="island"] .lounge-toolbar { gap: 10px; margin-bottom: 10px; }
+:root[data-theme="island"] .lounge-lang-menu { background: var(--island-card); border: 2px solid var(--island-border); border-radius: 16px; }
+:root[data-theme="island"] .lang-cap { border-width: 1.5px; border-radius: 999px; font-weight: 600; }
+:root[data-theme="island"] .lang-cap.on { background: var(--island-teal-soft); border-color: var(--island-teal-border); color: var(--txt); }
+:root[data-theme="island"] #loungeList { gap: 9px; }
+:root[data-theme="island"] .lounge-toggle { color: var(--txt); font-weight: 600; gap: 7px; }
+:root[data-theme="island"] .lounge-toggle:hover { color: var(--island-teal-deep); }
+:root[data-theme="island"] .lrow {
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    font-size: 12.5px;
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .05);
+    transition: transform .2s var(--island-ease), border-color .2s var(--island-ease), box-shadow .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] .lrow:hover {
+    border-color: var(--island-teal);
+    background: #fbfffe;
+    transform: translateY(-1px);
+    box-shadow: 0 3px 10px rgba(61, 52, 40, .1);
+}
+:root[data-theme="island"] .lbody { gap: 4px; }
+:root[data-theme="island"] .llang {
+    color: #0f7d74;
+    background: var(--island-teal-soft);
+    border: 1.5px solid var(--island-teal-border);
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-weight: 700;
+    letter-spacing: .02em;
+    line-height: 1.5;
+}
+:root[data-theme="island"] .lname { color: var(--island-title); font-weight: 800; }
+:root[data-theme="island"] .lcount { color: var(--dim); font-weight: 600; }
+:root[data-theme="island"] .lmeta,
+:root[data-theme="island"] .lage,
+:root[data-theme="island"] .lhost { color: var(--dim); }
+:root[data-theme="island"] .ldesc { color: var(--txt); }
+:root[data-theme="island"] .luser .luname { color: var(--txt); font-weight: 700; }
+:root[data-theme="island"] .luser .ltc,
+:root[data-theme="island"] .luser .ldev { color: var(--muted); }
+
+/* ---------- 音乐抽屉 ---------- */
+:root[data-theme="island"] .npbox {
+    background: var(--island-teal-soft);
+    border: 2px solid #cdeee9;
+    border-left: 6px solid var(--island-teal);
+    border-radius: 16px;
+    padding: 10px 12px;
+    color: var(--txt);
+    font-weight: 500;
+    line-height: 1.55;
+}
+:root[data-theme="island"] .fm-btn.on {
+    background: #eaf7df;
+    color: #3f7f12;
+    border-color: #8fc95a;
+    box-shadow: 0 2px 0 rgba(111, 186, 44, .3);
+}
+:root[data-theme="island"] .fm-btn.on:hover:not(:disabled) {
+    background: #e0f4cd;
+    color: #3f7f12;
+    border-color: #6fba2c;
+    box-shadow: 0 3px 0 rgba(111, 186, 44, .32);
+}
+:root[data-theme="island"] .fm-btn.off {
+    background: var(--island-teal-soft);
+    color: #0f7d74;
+    border-color: var(--island-teal-border);
+    box-shadow: 0 2px 0 rgba(25, 200, 185, .22);
+}
+:root[data-theme="island"] .fm-btn.off:hover:not(:disabled) {
+    background: #d9f5f1;
+    color: #0f7d74;
+    border-color: var(--island-teal);
+    box-shadow: 0 3px 0 rgba(25, 200, 185, .24);
+}
+:root[data-theme="island"] .fm-hint { color: var(--dim); margin-top: 2px; }
+:root[data-theme="island"] .songrow {
+    gap: 8px;
+    padding: 9px 12px;
+    margin-bottom: 8px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    font-size: 12.5px;
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .05);
+    transition: transform .2s var(--island-ease), border-color .2s var(--island-ease), background-color .2s var(--island-ease), box-shadow .2s var(--island-ease);
+}
+:root[data-theme="island"] .songrow:hover {
+    border-color: var(--island-teal);
+    background: #f6fdfc;
+    transform: translateY(-1px);
+    box-shadow: 0 3px 10px rgba(61, 52, 40, .1);
+}
+:root[data-theme="island"] .songrow .sname { color: var(--island-title); font-weight: 700; }
+:root[data-theme="island"] .songrow .smeta { color: var(--dim); }
+:root[data-theme="island"] .songrow .badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1.5px solid transparent;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .02em;
+}
+:root[data-theme="island"] .songrow .badge.ne { background: #fde4e4; color: #b33f3f; border-color: #f3b5b5; }
+:root[data-theme="island"] .songrow .badge.qq { background: var(--island-teal-soft); color: #0f7d74; border-color: var(--island-teal-border); }
+:root[data-theme="island"] .songrow .badge.vip { background: #fff5d6; color: #9a6b00; border-color: #f0d58a; }
+
+/* ---------- 主题选择器 ---------- */
+:root[data-theme="island"] .theme-grid { gap: 10px; grid-template-columns: repeat(auto-fill, minmax(60px, 1fr)); }
+:root[data-theme="island"] button.theme-card {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 18px;
+    color: var(--txt);
+    letter-spacing: 0;
+    box-shadow: 0 2px 0 rgba(212, 201, 180, .75);
+    transform: none;
+    transition: transform .2s var(--island-ease), border-color .2s var(--island-ease), box-shadow .2s var(--island-ease), background-color .2s var(--island-ease);
+}
+:root[data-theme="island"] button.theme-card:hover:not(:disabled) {
+    border-color: var(--island-teal);
+    background: #fbfffe;
+    color: var(--txt);
+    transform: translateY(-2px);
+    box-shadow: 0 4px 0 rgba(212, 201, 180, .85), 0 6px 16px rgba(61, 52, 40, .1);
+}
+:root[data-theme="island"] button.theme-card.active,
+:root[data-theme="island"] button.theme-card.active:hover:not(:disabled) {
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+    transform: none;
+    box-shadow: 0 0 0 3px rgba(25, 200, 185, .22), 0 2px 0 rgba(212, 201, 180, .75);
+}
+:root[data-theme="island"] .theme-card .theme-swatch {
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 10px;
+    border: 1.5px solid rgba(121, 79, 39, .16);
+    box-shadow: inset 0 -3px 0 rgba(121, 79, 39, .08);
+}
+:root[data-theme="island"] .theme-card[data-theme-id="island"] .theme-swatch {
+    background-color: #f8f8f0 !important;
+    background-image:
+        radial-gradient(circle, rgba(121, 79, 39, .28) 1.5px, transparent 1.6px),
+        radial-gradient(circle, rgba(121, 79, 39, .16) 1px, transparent 1.1px),
+        linear-gradient(135deg, rgba(25, 200, 185, .82), rgba(247, 205, 103, .82) 55%, rgba(248, 166, 178, .82)) !important;
+    background-size: 10px 10px, 5px 5px, 100% 100% !important;
+    background-position: 0 0, 2.5px 2.5px, 0 0 !important;
+    border-color: #d9cdb4;
+}
+
+/* ---------- 字体设置 ---------- */
+:root[data-theme="island"] .font-list { gap: 6px; }
+:root[data-theme="island"] .font-item {
+    gap: 8px;
+    padding: 7px 10px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 14px;
+    color: var(--txt);
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .04);
+}
+:root[data-theme="island"] .font-item .fname { color: var(--txt); font-weight: 600; }
+:root[data-theme="island"] .font-item button { padding: 3px 12px; font-size: 11px; box-shadow: 0 1px 0 rgba(189, 174, 160, .45); }
+:root[data-theme="island"] .font-preview {
+    margin-top: 6px;
+    padding: 14px 16px;
+    background: var(--island-card);
+    border: 2px dashed var(--island-border-strong);
+    border-radius: 16px;
+    color: var(--txt);
+    font-weight: 600;
+}
+:root[data-theme="island"] input[type=file] { color: var(--dim); font-size: 12px; font-weight: 500; }
+:root[data-theme="island"] input[type=file]::file-selector-button {
+    background: var(--island-card);
+    color: var(--island-title);
+    border: 2px solid #d9cdb4;
+    border-radius: 999px;
+    padding: 5px 14px;
+    margin-right: 10px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 2px 0 var(--island-shadow-input);
+    transition: transform .2s var(--island-ease), box-shadow .2s var(--island-ease), border-color .2s var(--island-ease), background-color .2s var(--island-ease), color .2s var(--island-ease);
+}
+:root[data-theme="island"] input[type=file]::file-selector-button:hover {
+    color: var(--island-teal-deep);
+    border-color: var(--island-teal);
+    background: #f0fbf9;
+    transform: translateY(-1px);
+    box-shadow: 0 3px 0 var(--island-shadow-input);
+}
+
+/* ---------- 修改背景弹窗 ---------- */
+:root[data-theme="island"] .bg-modes { gap: 8px; }
+:root[data-theme="island"] .bg-mode {
+    gap: 9px;
+    padding: 10px 12px;
+    background: var(--island-card);
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    color: var(--txt);
+    font-size: 12px;
+    transition: border-color .2s var(--island-ease), background-color .2s var(--island-ease), box-shadow .2s var(--island-ease);
+}
+:root[data-theme="island"] .bg-mode:hover { border-color: #d4c4a8; }
+:root[data-theme="island"] .bg-mode:has(input:checked) {
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+    box-shadow: 0 2px 0 rgba(25, 200, 185, .18);
+}
+:root[data-theme="island"] .bg-mode b { color: var(--island-title); font-weight: 700; font-size: 12.5px; }
+:root[data-theme="island"] .bg-mode small { color: var(--dim); font-size: 11px; line-height: 1.45; }
+:root[data-theme="island"] .bg-color-row input[type=color] {
+    width: 48px;
+    height: 36px;
+    padding: 3px;
+    background: var(--island-card);
+    border: 2px solid #d9cdb4;
+    border-radius: 12px;
+    box-shadow: 0 2px 0 var(--island-shadow-input);
+    cursor: pointer;
+}
+:root[data-theme="island"] .bg-color-row input[type=color]:hover { border-color: var(--island-teal); }
+:root[data-theme="island"] .bg-preview {
+    height: 140px;
+    margin-top: 10px;
+    background-color: var(--island-card);
+    border: 2px solid #d9cdb4;
+    border-radius: 16px;
+    box-shadow: inset 0 0 0 3px rgba(255, 253, 247, .55);
+}
+:root[data-theme="island"] .bg-preview-label {
+    left: 8px;
+    top: 8px;
+    padding: 2px 9px;
+    color: rgba(121, 79, 39, .72);
+    background: rgba(255, 253, 247, .78);
+    border: 1px solid var(--island-border);
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    text-shadow: none;
+}
+:root[data-theme="island"] .bg-preview-fx { font-weight: 800; }
+
+/* ---------- 导出房间列表 ---------- */
+:root[data-theme="island"] .export-rooms { gap: 8px; }
+:root[data-theme="island"] .export-all { color: var(--dim); font-size: 12px; }
+:root[data-theme="island"] .export-all input { accent-color: var(--island-teal); }
+:root[data-theme="island"] .export-room {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 9px 13px;
+    text-align: left;
+    background: var(--island-card);
+    color: var(--txt);
+    border: 2px solid var(--island-border);
+    border-radius: 16px;
+    letter-spacing: 0;
+    cursor: pointer;
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .05);
+    transform: none;
+    transition: transform .2s var(--island-ease), border-color .2s var(--island-ease), background-color .2s var(--island-ease), box-shadow .2s var(--island-ease);
+}
+:root[data-theme="island"] .export-room:hover {
+    color: var(--txt);
+    border-color: var(--island-teal);
+    background: #f0fbf9;
+    transform: translateY(-1px);
+    box-shadow: 0 3px 10px rgba(61, 52, 40, .1);
+}
+:root[data-theme="island"] .export-room:active {
+    transform: translateY(0);
+    box-shadow: 0 2px 4px rgba(61, 52, 40, .05);
+}
+:root[data-theme="island"] .export-room:has(input.export-room-chk:checked) {
+    border-color: var(--island-teal);
+    background: var(--island-teal-soft);
+}
+:root[data-theme="island"] .export-format-hint { color: var(--dim); }
+:root[data-theme="island"] .export-actions button { border-radius: 12px; }
+:root[data-theme="island"] .export-room .er-name { color: var(--island-title); font-weight: 800; font-size: 12.5px; }
+:root[data-theme="island"] .export-room .er-meta { color: var(--dim); font-size: 11px; }
+:root[data-theme="island"] .badge-act {
+    margin-left: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    color: #3f7f12;
+    background: #eaf7df;
+    border: 1.5px solid #8fc95a;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+/* ---------- 菜单 / toast ---------- */
+:root[data-theme="island"] .ctx-menu {
+    min-width: 160px;
+    padding: 6px;
+    background: var(--island-card);
+    border: 2px solid #d9cdb4;
+    border-radius: 16px;
+    box-shadow: 0 12px 32px rgba(61, 52, 40, .18), 0 4px 0 var(--island-shadow-input);
+}
+:root[data-theme="island"] .ctx-menu button {
+    padding: 7px 12px;
+    background: transparent;
+    color: var(--txt);
+    border: 2px solid transparent;
+    border-radius: 12px;
+    box-shadow: none;
+    transform: none;
+    text-align: left;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    transition: background-color .15s var(--island-ease), color .15s var(--island-ease);
+}
+:root[data-theme="island"] .ctx-menu button:hover:not(:disabled) {
+    background: var(--island-teal-soft);
+    color: #0f7d74;
+    border-color: transparent;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="island"] .ctx-menu button.danger { color: #b33f3f; }
+:root[data-theme="island"] .ctx-menu button.danger:hover:not(:disabled) { background: #fdecec; color: #b33f3f; }
+:root[data-theme="island"] .ctx-menu button.current { color: #3f7f12; font-weight: 700; }
+:root[data-theme="island"] .ctx-menu button.current:hover:not(:disabled) { background: #eaf7df; color: #3f7f12; }
+:root[data-theme="island"] .ctx-menu .ctx-sep { height: 0; border-top: 1.5px dashed var(--island-border); background: transparent; margin: 4px 6px; }
+:root[data-theme="island"] .ctx-menu .ctx-head { padding: 5px 12px 3px; color: var(--muted); font-size: 10.5px; font-weight: 600; }
+
+:root[data-theme="island"] .toast {
+    bottom: 28px;
+    padding: 10px 22px;
+    background: var(--island-title);
+    color: #fffdf7;
+    border: 2px solid #5f3d1d;
+    border-radius: 18px;
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: .01em;
+    max-width: 86vw;
+    box-shadow: 0 5px 0 #5f3d1d, 0 14px 32px rgba(61, 52, 40, .22);
+}
+
+/* ---------- 窄屏适配 ---------- */
+@media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
+    :root[data-theme="island"] #content > header { gap: 3px 5px; padding: 5px 8px; flex-wrap: nowrap; }
+    :root[data-theme="island"] #content > header button { padding: 4px 6px; font-size: 11.5px; }
+    :root[data-theme="island"] #content > header button.primary { padding: 4px 6px; }
+    :root[data-theme="island"] #content > header > .top-actions { gap: 3px; flex: 0 0 auto; width: auto; justify-content: flex-end; margin-left: 0; flex-wrap: nowrap; }
+    :root[data-theme="island"] #content > header > .top-actions button,
+    :root[data-theme="island"] #content > header > .top-actions button.primary { width: 30px; height: 30px; min-width: 30px; min-height: 30px; padding: 4px; }
+    :root[data-theme="island"] #npBar { padding: 3px 10px; min-height: 32px; flex-wrap: nowrap; gap: 6px; }
+    :root[data-theme="island"] #npBar button { padding: 2px 7px; height: 22px; }
+    :root[data-theme="island"] .composer { padding: 8px 10px; gap: 6px; }
+    :root[data-theme="island"] .drawer { border-radius: 18px 0 0 18px; }
+    :root[data-theme="island"] .modal { border-radius: 20px; }
+    :root[data-theme="island"] .talk { padding: 4px 10px; }
+    :root[data-theme="island"] .talk .bubble { padding: 5px 10px; border-radius: 6px 15px 15px 15px; }
+    :root[data-theme="island"] .drawer-head b,
+    :root[data-theme="island"] .modal .mhead > span:first-child { font-size: 13px; padding: 3px 14px; margin: 0 8px; }
+    :root[data-theme="island"] #talks { padding: 8px 0 12px; }
+    :root[data-theme="island"] .drawer-head { padding: 14px 14px; }
+    :root[data-theme="island"] .drawer-body { padding: 14px 14px 24px; }
+    :root[data-theme="island"] .modal .mhead { padding: 14px 14px; }
+    :root[data-theme="island"] .modal .mbody { padding: 14px 14px 18px; }
+}
+
+/* ---------- 减少动态效果 ---------- */
+@media (prefers-reduced-motion: reduce) {
+    :root[data-theme="island"] *,
+    :root[data-theme="island"] *::before,
+    :root[data-theme="island"] *::after {
+        transition-duration: .01ms !important;
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        scroll-behavior: auto !important;
+    }
+}
+
+/* ============ 房主原版功能 / 导出弹窗（0.0.3 追加） ============ */
+:root[data-theme="island"] .host-opt-chk {
+    background: var(--island-card);
+    border: 1.5px solid var(--island-border);
+    border-radius: 999px;
+    color: var(--txt);
+    font-weight: 600;
+}
+:root[data-theme="island"] .host-opt-chk:has(input:checked) {
+    background: var(--island-teal-soft);
+    border-color: var(--island-teal-border);
+    color: var(--txt);
+}
+:root[data-theme="island"] .export-room input.export-room-chk { accent-color: var(--island-teal); width: 14px; height: 14px; margin: 0; flex-shrink: 0; }
+:root[data-theme="island"] .acct.active .avatar-text { font-weight: 800; }
+:root[data-theme="island"] .talk.room-sep { padding: 9px 16px; }
+:root[data-theme="island"] .talk.room-sep:hover { background: transparent; }
+:root[data-theme="island"] .talk.date-sep { padding: 10px 16px 6px; }
+:root[data-theme="island"] .talk.date-sep:hover { background: transparent; }
+:root[data-theme="island"] .talk.date-sep .date-sep-line { color: var(--dim); opacity: .9; font-weight: 600; }
+:root[data-theme="island"] .talk.date-sep .date-sep-line::before { background: linear-gradient(90deg, transparent, var(--island-border-strong)); }
+:root[data-theme="island"] .talk.date-sep .date-sep-line::after { background: linear-gradient(90deg, var(--island-border-strong), transparent); }
+
+/* ============================================================
+   手机端适配（island）：左侧窄账号栏（可收起/固定拉开/右滑覆盖）
+   + 移动端字号 / 触控尺寸
+   与 style.css 末尾的手机端规则配套；这里只覆盖 island 皮肤中
+   特异性更高或会与移动端布局冲突的规则。
+   ============================================================ */
+@media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
+    :root[data-theme="island"] #app.rail-mobile #acctRail {
+        padding: calc(6px + env(safe-area-inset-top)) 0 calc(6px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+        border-right: 2px solid var(--island-border);
+        box-shadow: 2px 0 0 rgba(189, 174, 160, .26);
+    }
+    :root[data-theme="island"] #app.rail-mobile #acctList { gap: 6px; }
+    :root[data-theme="island"] #app.rail-mobile #acctRail .acct .av-ring { border-radius: 12px; padding: 2px; }
+    :root[data-theme="island"] #app.rail-mobile #acctRail .acct .avatar { border-radius: 10px; border-width: 2px; }
+    :root[data-theme="island"] #app.rail-mobile .rail-bottom {
+        gap: 6px; padding: 6px 0 0;
+        border-top: 2px dashed var(--island-border);
+    }
+    :root[data-theme="island"] #app.rail-mobile .rail-bottom button {
+        width: 44px; height: 44px; border-radius: 13px; font-size: 19px;
+        box-shadow: 0 2px 0 var(--island-shadow-input);
+    }
+    :root[data-theme="island"] #sideEdge .se-text { display: none; }
+    :root[data-theme="island"] #sideEdge .se-arrow { font-size: 12px; }
+    :root[data-theme="island"] #app.rail-mobile.rail-overlay-open #acctRail {
+        width: calc(58px + env(safe-area-inset-left));
+        box-shadow: 8px 0 24px rgba(73, 58, 38, .30);
+    }
+    :root[data-theme="island"] aside#side { box-shadow: none; }
+    :root[data-theme="island"] #sideEdge,
+    :root[data-theme="island"] #sideEdge:hover {
+        width: 24px; min-height: 52px; padding: 6px 2px; gap: 0;
+        border-radius: 10px 0 0 10px; box-shadow: none;
+        font-size: 12px; letter-spacing: 0;
+    }
+    :root[data-theme="island"] .userrow .ops button {
+        min-height: 24px; padding: 1px 6px; font-size: 11.5px;
+        border-radius: 999px; border-width: 1.5px; box-shadow: none;
+    }
+    :root[data-theme="island"] #content > header { gap: 3px 5px; padding: 5px 8px; }
+    :root[data-theme="island"] .talk .bubble {
+        font-size: clamp(17px, calc(var(--ui-font-size) + 2px + var(--ui-font-boost)), 21px);
+        line-height: 1.62;
+    }
+    :root[data-theme="island"] .talk.quiet .bubble,
+    :root[data-theme="island"] .talk.me .bubble {
+        font-size: clamp(15px, calc(var(--ui-font-size) + .5px + var(--ui-font-boost)), 19px);
+        line-height: 1.55;
+    }
+    :root[data-theme="island"] #content > header > .top-actions button,
+    :root[data-theme="island"] #content > header > .top-actions button.primary {
+        width: 30px; height: 30px; min-width: 30px; min-height: 30px; padding: 4px; font-size: 12px;
+    }
+    :root[data-theme="island"] #npBar { padding: 5px 10px; min-height: 42px; gap: 6px; }
+    :root[data-theme="island"] #npBar button {
+        min-height: 34px; height: auto; padding: 4px 9px; font-size: 13px;
+    }
+    :root[data-theme="island"] .composer {
+        padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); gap: 6px;
+    }
+    :root[data-theme="island"] .composer textarea {
+        min-height: 44px; padding: 10px 14px;
+        font-size: clamp(16px, calc(var(--ui-font-size) + .5px + var(--ui-font-boost)), 20px);
+    }
+    :root[data-theme="island"] .composer button { min-height: 44px; font-size: 14px; }
+    :root[data-theme="island"] .composer .composer-input-wrap.me-on textarea,
+    :root[data-theme="island"] .composer .composer-input-wrap.has-me-btn textarea { padding-left: 44px; }
+    :root[data-theme="island"] .composer #btnMeMode.me-mode-btn {
+        min-height: 0; width: 30px; height: 28px; padding: 0; font-size: 11px;
+    }
+    :root[data-theme="island"] .dm-chip { padding: 6px 7px 6px 12px; font-size: 13px; }
+    :root[data-theme="island"] .dm-chip button { width: 30px; height: 30px; font-size: 15px; }
+
+    :root[data-theme="island"] .drawer-head { padding: 12px 14px; }
+    :root[data-theme="island"] .drawer { box-shadow: none; }
+    :root[data-theme="island"] .drawer-head b { font-size: 15px; }
+    :root[data-theme="island"] .drawer-body { padding: 14px 14px 24px; }
+    :root[data-theme="island"] .field > label,
+    :root[data-theme="island"] .field-row-label { font-size: 13px; }
+    :root[data-theme="island"] .field input[type=text],
+    :root[data-theme="island"] .field input[type=password],
+    :root[data-theme="island"] .field input[type=number],
+    :root[data-theme="island"] .field select,
+    :root[data-theme="island"] .row-inline input[type=text] {
+        font-size: 16px; min-height: 44px; padding: 10px 14px;
+    }
+    :root[data-theme="island"] .field textarea { font-size: 15px; padding: 10px 14px; min-height: 64px; }
+    :root[data-theme="island"] .checks label { min-height: 44px; font-size: 13.5px; padding: 8px 12px; }
+    :root[data-theme="island"] .hint { font-size: 12.5px; }
+
+    :root[data-theme="island"] .modal .mhead { padding: 12px 14px; }
+    :root[data-theme="island"] .modal .mbody { padding: 14px; font-size: 14px; }
+    :root[data-theme="island"] .ui-dialog { padding: 16px 16px 14px; }
+    :root[data-theme="island"] .ui-dialog-input { font-size: 16px; min-height: 44px; padding: 10px 12px; }
+    :root[data-theme="island"] .ui-dialog-actions button { min-height: 44px; font-size: 15px; }
+}
+
+/* 触屏横屏（矮屏）：island 顶栏同样保持单行 */
+@media (max-height: 520px) and (pointer: coarse) {
+    :root[data-theme="island"] #content > header { flex-wrap: nowrap; padding: 4px 8px; gap: 3px 5px; }
+    :root[data-theme="island"] #content > header > .top-actions { flex: 0 0 auto; width: auto; margin-left: 0; gap: 3px; }
+    :root[data-theme="island"] #content > header > .top-actions .tb-txt { display: none; }
+    :root[data-theme="island"] #content > header > .top-actions button,
+    :root[data-theme="island"] #content > header > .top-actions button.primary {
+        width: 30px; height: 30px; min-width: 30px; min-height: 30px; padding: 4px;
+    }
+}

@@ -1,0 +1,1001 @@
+﻿// ======================================================
+// src/drrr.js —— DRRR API 客户端（无浏览器）
+//   登录 / 大厅 / 进房 / 房间状态 / 发言 / 管理接口封装。
+// ======================================================
+'use strict';
+
+// 优先 IPv4，避免 IPv6 链路卡死导致登录/轮询/WebSocket 超时。
+const dns = require('dns');
+try { dns.setDefaultResultOrder('ipv4first'); } catch { }
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const { solvePoWAsync, runPowJob, buildAnswer } = require('./pow');
+const { normalizeAttachmentUrl } = require('./talk');
+
+const BASE = 'https://drrr.com';
+const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const SESSION_COOKIE = 'drrr-session-1';
+
+// 登录时由服务器按 User-Agent 判定设备图标，登录后修改无效。
+const DEVICE_UAS = {
+    desktop: DEFAULT_UA,
+    mobile: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+    tablet: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+    tv: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36',
+    console: 'Mozilla/5.0 (PlayStation; PlayStation 5/2.26) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0 Safari/605.1.15',
+    glass: 'Mozilla/5.0 (Linux; Android 11; Glass 1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36',
+    watch: 'Mozilla/5.0 (Apple Watch; CPU WatchOS 10_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/10.0 Mobile/15E148 Safari/604.1',
+    bot: 'DRRRBot/1.0 (+https://drrr.com)'
+};
+const DEVICE_LABELS = {
+    desktop: '电脑（iMac 图标）',
+    mobile: '手机（iPhone 图标）',
+    tablet: '平板（iPad 图标）',
+    tv: '电视（TV 图标）',
+    console: '游戏机（手柄图标）',
+    glass: '眼镜（Glass 图标）',
+    watch: '手表（Watch 图标）',
+    bot: 'Bot（扳手图标）'
+};
+function normalizeDevice(value) {
+    const key = String(value == null ? '' : value).trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(DEVICE_UAS, key) ? key : 'desktop';
+}
+
+/** 判断是否是临时网络错误（适合重试），而不是 HTTP 业务错误 */
+function isTransientNetworkError(e) {
+    if (!e) return false;
+    const msg = String(e.message || e);
+    const code = e.code || (e.cause && e.cause.code) || '';
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') return true;
+    if (/fetch failed|network|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|UND_ERR/i.test(msg)) return true;
+    return ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
+}
+
+class DrrrError extends Error {
+    constructor(message, code, detail) {
+        super(message);
+        this.code = code || 'DRRR_ERROR';
+        this.detail = detail;
+    }
+}
+
+class CookieJar {
+    constructor() { this.map = new Map(); }
+    absorb(res) {
+        const raw = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+        for (const line of raw) {
+            const [pair] = line.split(';');
+            const idx = pair.indexOf('=');
+            if (idx > 0) {
+                const name = pair.slice(0, idx).trim();
+                const val = pair.slice(idx + 1).trim();
+                if (val && val !== '""') this.map.set(name, val);
+            }
+        }
+    }
+    header() {
+        return Array.from(this.map.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+    }
+    hasSession() { return this.map.has(SESSION_COOKIE); }
+    clear() { this.map.clear(); }
+}
+
+class DrrrClient {
+    /**
+     * @param {object} opts
+     * @param {string} opts.name        DRRR 用户名（账号名）
+     * @param {string} [opts.tripcode]  DRRR 口令（tripcode）
+     * @param {string} [opts.icon]      头像标识（默认 kanra）
+     * @param {string} [opts.language]  界面语言（默认 zh-CN）
+     * @param {string} [opts.device]    登录设备（desktop/mobile/tablet/tv/console/glass/watch/bot）
+     * @param {(line:string)=>void} [opts.log] 日志函数
+     */
+    constructor(opts) {
+        this.name = opts.name;
+        this.tripcode = opts.tripcode || '';
+        this.icon = opts.icon || 'kanra';
+        this.language = opts.language || 'zh-CN';
+        this.device = normalizeDevice(opts.device);
+        this.userAgent = DEVICE_UAS[this.device];
+        this.log = opts.log || (() => { });
+        this.jar = new CookieJar();
+        this.profile = null;   // 登录后的 profile {id,name,tripcode,icon,...}
+        this.room = null;      // 最近一次轮询的房间状态
+        this.sessionValid = false;
+        this.sessionPath = opts.sessionPath || '';
+        this._lastSavedCookie = '';
+        this._lastSaveAt = 0;
+        this._selfEchoes = [];   // 最近收到的“自己发出的 talk”回显（用于送达确认）
+    }
+
+    _sessionIdentity() {
+        return {
+            name: String(this.name || '').trim(),
+            tripcodeHash: crypto.createHash('sha256').update(String(this.tripcode || '')).digest('hex').slice(0, 20),
+            icon: this.icon || 'kanra',
+            device: this.device,
+            language: this.language || 'zh-CN'
+        };
+    }
+
+    /** 保存会话（cookie + profile）到账号数据目录，重启后可直接复用，省去重新解登录 PoW */
+    saveSession(force = false) {
+        if (!this.sessionPath || !this.jar.hasSession() || !this.profile) return false;
+        const now = Date.now();
+        const cookie = this.jar.header();
+        if (!force && cookie === this._lastSavedCookie && now - this._lastSaveAt < 60000) return false;
+        try {
+            const dir = path.dirname(this.sessionPath);
+            fs.mkdirSync(dir, { recursive: true });
+            const data = {
+                version: 1,
+                ...this._sessionIdentity(),
+                cookie: Array.from(this.jar.map.entries()),
+                profile: this.profile,
+                savedAt: now
+            };
+            const tmp = this.sessionPath + '.tmp';
+            fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+            fs.renameSync(tmp, this.sessionPath);
+            this._lastSavedCookie = cookie;
+            this._lastSaveAt = now;
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /** 恢复会话；账号名/tripcode/头像/设备不一致时拒绝，避免用错账号的 cookie */
+    restoreSession() {
+        if (!this.sessionPath) return false;
+        let data;
+        try { data = JSON.parse(fs.readFileSync(this.sessionPath, 'utf8')); } catch { return false; }
+        if (!data || !Array.isArray(data.cookie) || !data.cookie.length || !data.profile) return false;
+        const want = this._sessionIdentity();
+        if (String(data.name || '').trim() !== want.name) return false;
+        if (String(data.tripcodeHash || '') !== want.tripcodeHash) return false;
+        if (String(data.icon || 'kanra') !== want.icon) return false;
+        if (String(data.device || 'desktop') !== want.device) return false;
+        const jar = new CookieJar();
+        for (const pair of data.cookie) {
+            if (Array.isArray(pair) && pair[0]) jar.map.set(String(pair[0]), String(pair[1] || ''));
+        }
+        if (!jar.hasSession()) return false;
+        this.jar = jar;
+        this.profile = data.profile;
+        this.sessionValid = true;
+        this._lastSavedCookie = jar.header();
+        this._lastSaveAt = Date.now();
+        this.log(`♻️ 已恢复上次登录会话（${data.profile.name || this.name}），免重新登录`);
+        return true;
+    }
+
+    /** 切换登录设备（只影响之后发起的登录请求；必须重新登录才会生效） */
+    setDevice(device) {
+        this.device = normalizeDevice(device);
+        this.userAgent = DEVICE_UAS[this.device];
+        return this.device;
+    }
+
+    // ---------- 基础请求 ----------
+    async _fetch(url, { method = 'GET', body = null, redirect = 'follow', extraHeaders = {}, accept = 'json', timeoutMs = 30000 } = {}) {
+        const ACCEPT_JSON = 'application/json, text/javascript, */*; q=0.01';
+        const ACCEPT_HTML = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
+        const headers = Object.assign({
+            'User-Agent': this.userAgent || DEFAULT_UA,
+            'Accept': accept === 'html' ? ACCEPT_HTML : ACCEPT_JSON,
+            'Accept-Language': 'zh-CN,zh;q=0.9'
+        }, extraHeaders);
+        const cookie = this.jar.header();
+        if (cookie) headers['Cookie'] = cookie;
+        if (body) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+        const signal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+        return fetch(url, { method, headers, body: body || undefined, redirect, signal });
+    }
+
+    async _text(res) { try { return await res.text(); } catch { return ''; } }
+
+    // ---------- 登录 ----------
+    _parseHomeChallenge(html) {
+        const pick = (re) => {
+            const m = html.match(re);
+            return m ? m[1] : null;
+        };
+        const nonce = pick(/name="nonce"\s+value="([^"]+)"/);
+        const timestamp = pick(/name="timestamp"\s+value="([^"]+)"/);
+        const difficulty = pick(/name="difficulty"\s+value="([^"]+)"/);
+        const token = pick(/name="token"\s+data-value="([^"]+)"/) || '';
+        if (!nonce || !timestamp || !difficulty) {
+            // 保存登录页，便于排查拦截页或页面结构变更。
+            try {
+                const fs = require('fs');
+                const path = require('path');
+                const dir = path.join(__dirname, '..', 'data');
+                fs.mkdirSync(dir, { recursive: true });
+                fs.writeFileSync(path.join(dir, 'debug-home.html'), html);
+            } catch { }
+            throw new DrrrError('登录页解析失败：找不到 challenge 参数（可能被 Cloudflare 拦截或页面结构变更，见 data/debug-home.html）', 'CHALLENGE_PARSE');
+        }
+        return { nonce, timestamp, difficulty, token };
+    }
+
+    async login(opts = {}) {
+        // 官方用户名上限为 10 个字符
+        const name = String(this.name || '').trim();
+        if (!name) throw new DrrrError('账号名不能为空（config.json 的 account.name 或面板"配置"里填写）', 'NAME_EMPTY');
+        if (name.length > 10) throw new DrrrError(`账号名过长（官方上限 10 字符，当前 ${name.length}）`, 'NAME_TOO_LONG');
+        this.name = name;
+
+        // 网络抖动 / Cloudflare 偶发拦截 / challenge 被拒 → 整体重试一轮
+        let lastErr = null;
+        for (let round = 0; round < 2; round++) {
+            try {
+                return await this._loginRound(round, opts);
+            } catch (e) {
+                if (e.code === 'NAME_EMPTY' || e.code === 'NAME_TOO_LONG') throw e;
+                if (e.code === 'POW_PREEMPTED') {
+                    // 被手动进房抢占线程：不算失败，重新拉登录挑战再排队
+                    this.sessionValid = false;
+                    this.jar.clear();
+                    this.log('🔁 登录 PoW 被更高优先级任务打断，重新排队...');
+                    round--;
+                    await new Promise(r => setTimeout(r, 200));
+                    continue;
+                }
+                lastErr = e;
+                this.sessionValid = false;
+                this.jar.clear();
+                if (round === 0) {
+                    this.log(`⚠️ 登录失败：${e.message} —— 8 秒后重新登录...`);
+                    await new Promise(r => setTimeout(r, 8000));
+                }
+            }
+        }
+        throw lastErr;
+    }
+
+    async _loginRound(roundNo, opts = {}) {
+        this.log(roundNo > 0 ? '🔑 重新开始登录流程...' : '🔑 开始登录流程...');
+        this.jar.clear();
+
+        // 1. 拉登录页，拿 challenge 与预置会话（网络错误 / Cloudflare 拦截时自动重试）
+        let res = null, html = '';
+        for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+                res = await this._fetch(BASE + '/', { accept: 'html', timeoutMs: 60000 });
+                html = await this._text(res);
+                this.jar.absorb(res);
+                if (res.status >= 500 || res.status === 403 || res.status === 429) {
+                    throw new DrrrError(`登录页 HTTP ${res.status}`, 'HOME_HTTP');
+                }
+                if (html.includes('name="nonce"')) break;
+                this.log(`⚠️ 登录页异常（第 ${attempt + 1} 次尝试），稍后重试...`);
+            } catch (e) {
+                this.log(`⚠️ 登录页连接失败（第 ${attempt + 1} 次）：${e.message}，稍后重试...`);
+            }
+            await new Promise(r => setTimeout(r, Math.min(15000, 3000 * (attempt + 1))));
+        }
+        if (!html || !html.includes('name="nonce"')) {
+            this._parseHomeChallenge(html || '');   // 失败时保存 debug-home.html 并抛出错误
+            throw new DrrrError('登录页解析失败', 'CHALLENGE_PARSE');
+        }
+        const ch = this._parseHomeChallenge(html);
+
+        // 2. 解 PoW（多线程）
+        this.log(`🧩 解登录 PoW（difficulty=${ch.difficulty}）...`);
+        let loginPowLoggedAt = 0;
+        const result = await solvePoWAsync(ch.nonce, ch.timestamp, ch.difficulty, undefined, {
+            onProgress: ({ hashes, ms }) => {
+                const now = Date.now();
+                if (now - loginPowLoggedAt < 10000) return;
+                loginPowLoggedAt = now;
+                this.log(`⏳ 登录 PoW 求解中：已用 ${Math.round(ms / 1000)}s，${hashes} 次哈希（${Math.round(hashes / Math.max(1, ms / 1000) / 1000)}k/s）`);
+            },
+            priority: typeof opts.priority === 'function' ? opts.priority : (opts.priority || 2)   // 排队期间可被提升（手动进房把登录提到 3）；与自动进房同级时按先来后到
+        });
+        this.log(`✅ PoW 完成：counter=${result.counter}（${result.hashes} 次哈希，${result.ms}ms）`);
+        const challenged = buildAnswer(ch.nonce, ch.timestamp, ch.difficulty, result);
+
+        // 3. 提交登录表单（官方表单字段原样）
+        const form = new URLSearchParams({
+            name: this.name,
+            tripcode: this.tripcode,
+            token: ch.token,
+            nonce: ch.nonce,
+            timestamp: ch.timestamp,
+            difficulty: String(ch.difficulty),
+            challenged: challenged,
+            credit_token: '',
+            credit_client: '',
+            icon: this.icon,
+            language: this.language,
+            login: 'ENTER'
+        });
+        res = await this._fetch(BASE + '/', { method: 'POST', body: form.toString(), redirect: 'manual', timeoutMs: 60000 });
+        this.jar.absorb(res);
+        const loc = res.headers.get('location') || '';
+
+        if (res.status >= 300 && res.status < 400) {
+            this.log(`↪️ 登录提交 → HTTP ${res.status} ${loc || '(无跳转)'}`);
+        } else {
+            const body = await this._text(res);
+            // 非 3xx：可能 challenge 被拒（返回登录页）或限流页
+            if (body.includes('name="nonce"')) {
+                throw new DrrrError('登录被拒：返回了登录页（challenge 可能已过期或校验失败）', 'LOGIN_REJECTED');
+            }
+            this.log(`↪️ 登录提交 → HTTP ${res.status}（无跳转）`);
+        }
+
+        if (!this.jar.hasSession()) {
+            throw new DrrrError('登录失败：未取得会话 Cookie（drrr-session-1）', 'NO_SESSION');
+        }
+
+        // 4. 拉取个人资料验证登录态
+        let lounge;
+        try {
+            lounge = await this.loungeJSON(true, { timeoutMs: 60000 });
+        } catch (e) {
+            throw new DrrrError(`登录后验证失败：${e.message}`, 'LOGIN_VERIFY');
+        }
+        if (!lounge || !lounge.profile) {
+            throw new DrrrError('登录后未能获取 profile', 'NO_PROFILE');
+        }
+        this.profile = lounge.profile;
+        this.sessionValid = true;
+        this.saveSession(true);
+        this.log(`✅ 登录成功：${this.profile.name}（id=${this.profile.id}）`);
+        return this.profile;
+    }
+
+    /** 会话失效时自动重登 */
+    async ensureSession() {
+        if (this.sessionValid && this.jar.hasSession()) return;
+        this.log('♻️ 会话失效，自动重新登录...');
+        this.sessionValid = false;
+        await this.login();
+    }
+
+    // ---------- 大厅 ----------
+    async loungeJSON(flush = false, { timeoutMs = 30000 } = {}) {
+        const res = await this._fetch(`${BASE}/lounge?api=json`, {
+            extraHeaders: flush ? { 'Cache-Control': 'no-store' } : {},
+            timeoutMs
+        });
+        this.jar.absorb(res);
+        const text = await this._text(res);
+        if (res.status !== 200) throw new DrrrError(`lounge HTTP ${res.status}`, 'LOUNGE_HTTP');
+        let data;
+        try { data = JSON.parse(text); } catch {
+            throw new DrrrError('lounge 返回非 JSON（可能需要重新登录）', 'LOUNGE_HTML', text.slice(0, 120));
+        }
+        if (data && data.profile) {
+            this.profile = data.profile;
+            this.sessionValid = true;
+            this.saveSession();
+        }
+        return data;
+    }
+
+    /**
+     * 进房挑战来自 lounge?api=json 顶层 challenge 字段。
+     */
+    async getLoungeChallenge() {
+        const lounge = await this.loungeJSON(true, { timeoutMs: 60000 });
+        const ch = lounge && lounge.challenge;
+        if (!ch || !ch.nonce) throw new DrrrError('大厅数据中没有 challenge 字段（接口可能变更）', 'JOIN_CHALLENGE');
+        return {
+            nonce: String(ch.nonce), timestamp: String(ch.timestamp), difficulty: Number(ch.difficulty),
+            expires: ch.expires === undefined ? null : ch.expires
+        };
+    }
+
+    /** 进入房间（官方 post_room_join：POST /room，表单 id + challenged） */
+    async joinRoom(roomId, opts = {}) {
+        await this.ensureSession();
+        const priority = opts && opts.priority ? opts.priority : 2;
+
+        // challenge 有有效期：先在 PoW 队列拿到名额，再拉取最新 challenge 并求解。
+        const { ch, result } = await runPowJob(async () => {
+            const ch = await this.getLoungeChallenge();
+            this.log(`🧩 解进房 PoW（difficulty=${ch.difficulty}${ch.expires !== null ? `，expires=${ch.expires}` : ''}）...`);
+            let joinPowLoggedAt = 0;
+            const result = await solvePoWAsync(ch.nonce, ch.timestamp, ch.difficulty, undefined, {
+                onProgress: ({ hashes, ms }) => {
+                    const now = Date.now();
+                    if (now - joinPowLoggedAt < 10000) return;
+                    joinPowLoggedAt = now;
+                    this.log(`⏳ 进房 PoW 求解中：已用 ${Math.round(ms / 1000)}s，${hashes} 次哈希（${Math.round(hashes / Math.max(1, ms / 1000) / 1000)}k/s）`);
+                },
+                direct: true
+            });
+            this.log(`✅ PoW 完成：counter=${result.counter}（${result.hashes} 次哈希，${result.ms}ms）`);
+            return { ch, result };
+        }, priority);
+        const challenged = buildAnswer(ch.nonce, ch.timestamp, ch.difficulty, result);
+        const form = new URLSearchParams({ id: String(roomId), challenged });
+        const res = await this._fetch(`${BASE}/room`, { method: 'POST', body: form.toString(), timeoutMs: 60000 });
+        this.jar.absorb(res);
+        const text = await this._text(res);
+        if (res.status >= 400) throw new DrrrError(`进房失败 HTTP ${res.status}: ${text.slice(0, 150)}`, 'JOIN_HTTP');
+
+        // 服务器拒绝进房时可能返回 {"error":"...","url":"..."}（HTTP 仍为 200），
+        //   最常见的是「已存在相同名称」：上一次会话的实时连接还挂在房间里。
+        //   以前这里忽略 body，只报“未获取到房间状态”，看不出真正原因。
+        let body = null;
+        try { body = JSON.parse(text); } catch { /* 非 JSON 属正常进房 */ }
+        if (body && body.error) {
+            const errText = String(body.error);
+            if (!opts.retried && /相同名称|同名|already/i.test(errText)) {
+                this.log(`⚠️ 房间内已有同名用户（旧会话残留）：${errText}，先清退再重进...`);
+                await this.leaveRoom().catch(() => { });
+                await new Promise(r => setTimeout(r, 2000));
+                return this.joinRoom(roomId, { retried: true, priority: opts.priority });
+            }
+            throw new DrrrError(`进房被拒绝：${errText}`, 'JOIN_REJECTED');
+        }
+
+        // 进房后立即拉一次房间状态确认；DRRR/网络抖动时这一步可能超时，
+        // 但 POST /room 已经成功（服务器端确实进房了），不能因此报「进房失败」误导用户。
+        let st = null;
+        try {
+            st = await this.roomJSON(true, { timeoutMs: 60000 });
+        } catch (e) {
+            this.log(`⚠️ 进房后读取房间状态失败：${e.message}（进房请求已提交，等轮询确认）`);
+        }
+        if (!st) return this.room || null;
+        if (!st.room) throw new DrrrError('进房后未获取到房间状态（可能未加入成功，challenged 校验可能失败）', 'JOIN_VERIFY');
+        this._selfEchoes = [];
+        this.log(`✅ 已进入房间：${st.room.name}`);
+        return st.room;
+    }
+
+    /**
+     * 创建房间（与 DRRR 本体 /create_room 表单一致）
+     * POST https://drrr.com/create_room
+     * 表单：name / description / limit / language / theme / music / submit；成功后自动处于新房间（读取 room JSON 确认）
+     */
+    async createRoom(opts = {}) {
+        await this.ensureSession();
+        const name = String(opts.name || '').trim().slice(0, 50);
+        if (!name) throw new DrrrError('房间名不能为空', 'CREATE_NAME');
+        const lim = Math.max(2, Math.min(50, Number(opts.limit) || 10));
+        const form = new URLSearchParams({
+            name,
+            description: String(opts.description || '').trim().slice(0, 140),
+            limit: String(lim),
+            language: String(opts.language || this.language || 'zh-CN'),
+            theme: 'dark',
+            music: opts.music ? 'true' : 'false',
+            submit: '创建房间'
+        });
+        const res = await this._fetch(`${BASE}/create_room`, {
+            method: 'POST', body: form.toString(), redirect: 'manual', timeoutMs: 60000
+        });
+        this.jar.absorb(res);
+        const text = await this._text(res);
+        if (res.status >= 500) throw new DrrrError(`创建房间失败 HTTP ${res.status}: ${text.slice(0, 120)}`, 'CREATE_HTTP');
+        let room = null;
+        for (let i = 0; i < 3 && !room; i++) {
+            if (i > 0) await new Promise(r => setTimeout(r, 3000));
+            try {
+                const st = await this.roomJSON(true, { keepRoomOnHtml: true });
+                room = (st && st.room) || null;
+            } catch { /* 建房后短时限速/抖动，重试读取房间 */ }
+        }
+        if (!room) {
+            const brief = text.replace(/\s+/g, ' ').trim().slice(0, 140);
+            throw new DrrrError(`创建房间未生效（可能被限速或参数不合法）${brief ? '：' + brief : ''}`, 'CREATE_FAILED');
+        }
+        this.log(`🏠 已创建房间：${room.name || name}`);
+        return { ok: true, room };
+    }
+
+    /** 离开房间（官方表单 data={'leave':'leave'}） */
+    async leaveRoom() {
+        const res = await this._postRoom({ leave: 'leave' });
+        this.room = null;
+        this._selfEchoes = [];
+        this.log('🚪 已离开房间');
+        return res;
+    }
+
+    // ---------- 房间状态 ----------
+    async roomJSON(flush = false, { keepRoomOnHtml = false, timeoutMs = 30000 } = {}) {
+        const res = await this._fetch(`${BASE}/room?api=json`, {
+            extraHeaders: flush ? { 'Cache-Control': 'no-store' } : {},
+            timeoutMs
+        });
+        this.jar.absorb(res);
+        const text = await this._text(res);
+        if (res.status !== 200) throw new DrrrError(`room HTTP ${res.status}`, 'ROOM_HTTP');
+        let data;
+        try { data = JSON.parse(text); } catch {
+            // 返回 HTML 说明会话或房间状态异常（例如被踢回大厅）；
+            // 主循环轮询时保留房间状态，避免单次异常被误判为被踢。
+            if (!keepRoomOnHtml) this.room = null;
+            throw new DrrrError('room 返回非 JSON（会话或房间状态异常）', 'ROOM_HTML', text.slice(0, 120));
+        }
+        if (data && data.profile) {
+            this.profile = data.profile;
+            this.sessionValid = true;
+            this.saveSession();
+        }
+        this.room = (data && data.room) || null;
+        return data;
+    }
+
+    // ---------- 发言 / 管理 ----------
+    /**
+     * 发言请求不是幂等的：网络错误时服务器可能已经把消息发出去了，只是响应丢了。
+     * 直接重试会造成「同一句连发两遍」。这里先回查房间消息确认，再决定是否重试。
+     */
+    async _sentAlready(params) {
+        if (!Object.prototype.hasOwnProperty.call(params, 'message')) return false;
+        const want = String(params.message || '').replace(/^\/me\s+/, '').trim();
+        if (!want) return false;
+
+        // 给服务器一点时间把 talk 写进房间状态
+        await new Promise(r => setTimeout(r, 500));
+
+        let st;
+        try {
+            st = await this.roomJSON(true, { keepRoomOnHtml: true, timeoutMs: 8000 });
+        } catch { return null; }   // null = 无法确认
+        const talks = (st && st.room && st.room.talks) || [];
+        const myId = this.profile && this.profile.id;
+        const myName = this.profile && this.profile.name;
+        const now = Date.now();
+
+        return talks.some(t => {
+            if (!t || !t.from) return false;
+            if (myId && t.from.id && t.from.id !== myId) return false;
+            if (!myId && t.from.name && t.from.name !== myName) return false;
+            if (String(t.message || '').trim() !== want) return false;
+            const raw = Number(t.time) || 0;
+            const ms = raw > 1e12 ? raw : raw * 1000;   // DRRR talk.time 是秒级浮点
+            return !ms || (now - ms) >= -5000 && (now - ms) < 60000;
+        });
+    }
+
+    async _postRoom(params, { retries = 2 } = {}) {
+        await this.ensureSession();
+        const form = new URLSearchParams();
+        for (const [k, v] of Object.entries(params)) form.append(k, String(v));
+
+        let res;
+        for (let attempt = 0; ; attempt++) {
+            try {
+                res = await this._fetch(`${BASE}/room/?ajax=1&api=json`, {
+                    method: 'POST', body: form.toString(), timeoutMs: 15000
+                });
+                break;
+            } catch (e) {
+                if (attempt < retries && isTransientNetworkError(e)) {
+                    // 发言类请求：先确认上一条是否已经上墙，避免重复发送
+                    if (Object.prototype.hasOwnProperty.call(params, 'message')) {
+                        const sent = await this._sentAlready(params);
+                        if (sent === true) {
+                            this.log('✅ 网络异常但上一条已发送成功，跳过重试（防止复读）');
+                            return { alreadySent: true };
+                        }
+                        if (sent === null) {
+                            this.log('⚠️ 无法确认上一条是否发送成功，为避免复读跳过重试');
+                            throw e;
+                        }
+                    }
+                    const wait = Math.min(8, 1 + attempt * 2);
+                    this.log(`⚠️ 请求网络错误，${wait}s 后重试（${attempt + 1}/${retries}）：${e.message}`);
+                    await new Promise(r => setTimeout(r, wait * 1000));
+                    continue;
+                }
+                throw e;
+            }
+        }
+        this.jar.absorb(res);
+        const text = await this._text(res);
+
+        // 限速：官方会返回"等待秒数"（纯数字文本）或 429/503
+        if (res.status === 429 || res.status === 503 || /^\s*\d+\s*$/.test(text)) {
+            const waitSec = /^\s*\d+\s*$/.test(text) ? parseInt(text, 10) : 3;
+            if (retries > 0) {
+                this.log(`⏳ 被限速，等待 ${waitSec}s 后重试...`);
+                await new Promise(r => setTimeout(r, (waitSec + 0.5) * 1000));
+                return this._postRoom(params, { retries: retries - 1 });
+            }
+            throw new DrrrError(`限速重试耗尽（等待 ${waitSec}s）`, 'RATE_LIMITED');
+        }
+        if (res.status >= 400) throw new DrrrError(`POST room HTTP ${res.status}: ${text.slice(0, 150)}`, 'ROOM_POST_HTTP');
+        try { return JSON.parse(text); } catch { return { raw: text }; }
+    }
+
+    /**
+     * 点歌（与官方音乐扩展 sendToDrrr 一致：POST /room/?ajax=1，表单 music/url/name）
+     * 只能传歌曲页面/官方外链，DRRR 服务器自行解析播放地址；CDN 直链会被丢弃
+     */
+    async playMusic(url, name) {
+        await this.ensureSession();
+        const form = new URLSearchParams({
+            music: 'music',
+            url: String(url),
+            name: String(name || '')
+        });
+        const post = () => this._fetch(`${BASE}/room/?ajax=1`, {
+            method: 'POST', body: form.toString(), timeoutMs: 30000
+        });
+        // 官方限流：HTTP 200 + 正文「等一会，你发送的太快了」（或纯数字等待秒数）
+        const isRateLimited = (status, text) =>
+            status === 429 || status === 503
+            || /^\s*\d+\s*$/.test(text)
+            || /太快|等一会|稍等|等待|too\s+(fast|many)|slow\s*down/i.test(text);
+
+        let res, text = '';
+        for (let attempt = 0; attempt < 3; attempt++) {
+            res = await post();
+            this.jar.absorb(res);
+            text = await this._text(res);
+            if (!isRateLimited(res.status, text)) break;
+            const num = (text.match(/\d+/) || [])[0];
+            const waitSec = Math.min(30, Math.max(3, num ? parseInt(num, 10) : 10));
+            this.log(`⏳ 点歌太频繁，等待 ${waitSec}s 后重试（${attempt + 1}/3）...`);
+            await new Promise(r => setTimeout(r, (waitSec + 0.5) * 1000));
+            if (attempt === 2) return { status: 429, body: text.slice(0, 300) };
+        }
+        return { status: res.status, body: text.slice(0, 300) };
+    }
+
+    /**
+     * 发言（quiet=true 时带 loudness=3 悄悄话样式；to 为用户 id 时为私聊；url 为 DRRR 网页端附件 URL）
+     * mention：被 @ 的成员 id（数组或逗号分隔字符串），对应官方前端的 mention 表单字段。
+     * reliable=true 时走“回显确认 + 幂等自动重发”（面板手动发言用），返回发送结果对象。
+     */
+    async sendMessage(text, { to = null, quiet = false, url = '', mention = '', reliable = false, verifyTimeoutMs = 2000, maxAttempts = 4 } = {}) {
+        if (text == null) return;
+        text = String(text);
+        const max = 140;
+        if (text.length > max) text = text.slice(0, max - 3) + '...';
+        const params = { message: text };
+        if (to) params.to = to;
+        if (quiet) params.loudness = 3;
+        const attachUrl = String(url || '').trim();
+        if (attachUrl) params.url = attachUrl;
+        const mentionIds = Array.isArray(mention) ? mention.filter(Boolean).join(',') : String(mention || '').trim();
+        if (mentionIds) params.mention = mentionIds;
+        if (reliable) return this._sendMessageReliable(params, { verifyTimeoutMs, maxAttempts });
+        return this._postRoom(params);
+    }
+
+    /** 账号运行时每收到一条“自己发出的 talk”回显就调用这里（socket 实时与 HTTP 轮询两条路都会到） */
+    noteSelfEcho(talk) {
+        if (!talk) return;
+        const item = {
+            at: Date.now(),
+            id: String(talk.id || ''),
+            type: String(talk.type || 'message'),
+            message: String(talk.rawMessage != null ? talk.rawMessage : (talk.message || '')),
+            content: String(talk.content || ''),
+            url: String(talk.url || '')
+        };
+        this._selfEchoes.push(item);
+        if (this._selfEchoes.length > 200) this._selfEchoes.splice(0, this._selfEchoes.length - 200);
+    }
+
+    _normSendText(s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); }
+
+    /** 统计当前房间里（已收到的回显 + 最近一次房间快照）与本次待发内容相符的自己的消息条数 */
+    _sentCount(params) {
+        const wantRaw = String(params.message == null ? '' : params.message);
+        const want = this._normSendText(wantRaw);
+        const wantMe = /^\/me\s+/i.test(wantRaw) ? this._normSendText(wantRaw.replace(/^\/me\s+/i, '')) : '';
+        const wantUrl = normalizeAttachmentUrl(params.url || '');
+        const matches = (message, content, url, type) => {
+            if (type === 'me') {
+                if (!wantMe) return false;
+                return this._normSendText(content || '') === wantMe || this._normSendText(message || '') === wantMe;
+            }
+            if (type && type !== 'message') return false;
+            if (want) return this._normSendText(message) === want;
+            return !!wantUrl && normalizeAttachmentUrl(url || '') === wantUrl;
+        };
+        const seen = new Set();
+        let count = 0;
+        const consider = (id, message, content, url, type) => {
+            if (!matches(message, content, url, type)) return;
+            const key = id ? 'id:' + id : ('m:' + this._normSendText(message) + '|' + (url || ''));
+            if (seen.has(key)) return;
+            seen.add(key);
+            count++;
+        };
+        for (const e of this._selfEchoes) consider(e.id, e.message, e.content, e.url, e.type);
+        const myId = (this.profile && this.profile.id) || '';
+        const talks = (this.room && Array.isArray(this.room.talks)) ? this.room.talks : [];
+        if (myId) {
+            for (const t of talks) {
+                if (!t || !t.from || t.from.id !== myId) continue;
+                consider(t.id, t.message, t.content, t.url, t.type || 'message');
+            }
+        }
+        return count;
+    }
+
+    /** 等待“本次发言”的房间回显（数量比发送前多 1 条）；期间最多做一次强制房间快照探测 */
+    async _waitForSent(params, beforeCount, timeoutMs) {
+        const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+        const started = Date.now();
+        let probed = false;
+        for (;;) {
+            if (this._sentCount(params) > beforeCount) return true;
+            const now = Date.now();
+            if (now >= deadline) break;
+            if (!probed && now - started >= 350) {
+                probed = true;
+                try {
+                    await this.roomJSON(true, { keepRoomOnHtml: true, timeoutMs: Math.min(8000, Math.max(1500, deadline - now)) });
+                } catch { /* 探测失败不影响后续重发判断 */ }
+                continue;
+            }
+            await new Promise(r => setTimeout(r, Math.min(90, Math.max(10, deadline - now))));
+        }
+        return this._sentCount(params) > beforeCount;
+    }
+
+    _sendRetryAfterMs(res, text) {
+        let h = null;
+        try { h = res && res.headers && res.headers.get ? res.headers.get('retry-after') : null; } catch { h = null; }
+        if (h != null && String(h).trim() !== '') {
+            const n = Number(h);
+            if (Number.isFinite(n) && n >= 0) return Math.max(500, n * 1000);
+            const at = Date.parse(h);
+            if (Number.isFinite(at)) return Math.max(500, at - Date.now());
+        }
+        if (/^\s*\d+\s*$/.test(String(text || ''))) return Math.max(1000, parseInt(text, 10) * 1000);
+        return null;
+    }
+
+    /**
+     * 可靠发言：带官方同款 X-Request-ID / X-Retry-Count 头（同一请求号重复提交时服务器返回 208 去重）；
+     * 发送后等待房间回显确认真的上了墙，没确认/被限速/网络错误时自动重发。
+     * 返回 { confirmed, accepted?, alreadySent?, attempts, requestId }
+     */
+    async _sendMessageReliable(params, { verifyTimeoutMs = 2000, maxAttempts = 4 } = {}) {
+        await this.ensureSession();
+        const requestId = 'send-' + crypto.randomBytes(8).toString('hex');
+        const before = this._sentCount(params);
+        const form = new URLSearchParams();
+        for (const [k, v] of Object.entries(params)) form.append(k, String(v));
+        const body = form.toString();
+        let lastErr = null;
+        let accepted = false;
+        const total = Math.max(1, Number(maxAttempts) || 4);
+        for (let attempt = 1; attempt <= total; attempt++) {
+            let res = null, text = '', netErr = null;
+            try {
+                res = await this._fetch(`${BASE}/room/?ajax=1&api=json`, {
+                    method: 'POST', body, timeoutMs: 15000,
+                    extraHeaders: { 'X-Request-ID': requestId, 'X-Retry-Count': String(attempt - 1) }
+                });
+                this.jar.absorb(res);
+                text = await this._text(res);
+            } catch (e) { netErr = e; }
+
+            if (netErr) {
+                lastErr = netErr;
+                const brief = String(netErr.message || netErr).slice(0, 80);
+                this.log(`⚠️ 发言网络异常（第 ${attempt}/${total} 次）：${brief}`);
+                // 网络异常时请求可能已送达：先等回显，确认已上墙就不再重发
+                if (await this._waitForSent(params, before, 1200)) {
+                    this.log('✅ 网络异常但已确认发言送达，跳过重发（防复读）');
+                    return { alreadySent: true, confirmed: true, attempts: attempt, requestId };
+                }
+                if (!isTransientNetworkError(netErr) || attempt >= total) break;
+                await new Promise(r => setTimeout(r, Math.min(8000, 600 * attempt)));
+                continue;
+            }
+
+            const status = res.status;
+            const retryAfterRaw = this._sendRetryAfterMs(res, text);
+            const data = (() => { try { return JSON.parse(text); } catch { return null; } })();
+            const dataIsContainer = !!(data && typeof data === 'object');
+            if (data && typeof data === 'object' && typeof data.redirect === 'string' && data.redirect !== 'room') {
+                throw new DrrrError(`发言失败：已不在房间或会话失效（${data.redirect}）`, 'SEND_DROPPED');
+            }
+            if (status === 401 || status === 403) {
+                this.sessionValid = false;
+                throw new DrrrError(`发言被拒（HTTP ${status}），登录状态可能已失效`, 'SEND_UNAUTHORIZED');
+            }
+
+            const waitRateLimited = async (waitMs, why) => {
+                lastErr = new DrrrError(`发言被限速（${why}）`, 'RATE_LIMITED');
+                this.log(`⏳ 发言被限速（${why}）${attempt < total ? `，${Math.ceil(waitMs / 1000)}s 后自动重新发送（第 ${attempt}/${total} 次）...` : '，重试次数已用尽'}`);
+                if (await this._waitForSent(params, before, 300)) {
+                    this.log('✅ 已确认发言送达，无需重发');
+                    return { alreadySent: true, confirmed: true, attempts: attempt, requestId };
+                }
+                if (attempt >= total) return null;
+                await new Promise(r => setTimeout(r, waitMs));
+                return 'retry';
+            };
+
+            if (status === 429 || status === 503 || retryAfterRaw != null) {
+                const waitMs = retryAfterRaw != null ? retryAfterRaw + 300 : Math.min(15000, 2500 * attempt);
+                const rr = await waitRateLimited(waitMs, status === 429 || status === 503 ? `HTTP ${status}` : `等待 ${Math.ceil(waitMs / 1000)}s`);
+                if (rr === 'retry') continue;
+                if (rr) return rr;
+                break;
+            }
+            if (status === 208) {
+                this.log('✅ 服务器已确认该发言此前已处理（重复请求已去重）');
+                return { alreadySent: true, confirmed: true, attempts: attempt, requestId };
+            }
+            if (status >= 500) {
+                lastErr = new DrrrError(`服务器错误 HTTP ${status}`, 'SEND_HTTP');
+                this.log(`⚠️ 发言服务器错误 HTTP ${status}，稍后自动重发（第 ${attempt}/${total} 次）...`);
+                if (await this._waitForSent(params, before, 500)) return { alreadySent: true, confirmed: true, attempts: attempt, requestId };
+                if (attempt >= total) break;
+                await new Promise(r => setTimeout(r, Math.min(8000, 800 * attempt)));
+                continue;
+            }
+            if (status >= 400) {
+                throw new DrrrError(`发言失败 HTTP ${status}: ${String(text).slice(0, 120)}`, 'SEND_HTTP');
+            }
+            // 有些限速/拒绝以 HTTP 200 + 纯文本返回（JSON 对象可能是成功回执，不能把消息正文里的“稍等”等误判为限速）
+            if (!dataIsContainer && (/^\s*\d+\s*$/.test(text) || /slow\s*down|too\s+fast|too\s+many|太快|等一会|稍等/i.test(text))) {
+                const waitMs = retryAfterRaw != null ? retryAfterRaw + 300 : Math.min(15000, 3000 * attempt);
+                const rr = await waitRateLimited(waitMs, '服务器提示发言过快');
+                if (rr === 'retry') continue;
+                if (rr) return rr;
+                break;
+            }
+
+            // 2xx：服务器接受了；等房间回显确认真的上了墙
+            accepted = true;
+            if (await this._waitForSent(params, before, verifyTimeoutMs)) {
+                return { confirmed: true, attempts: attempt, requestId };
+            }
+            lastErr = new DrrrError('服务器已响应但未检测到发言回显', 'SEND_UNCONFIRMED');
+            this.log(`⚠️ 服务器已接受发言但暂未检测到回显，自动重发确认（第 ${attempt}/${total} 次）...`);
+            if (attempt >= total) break;
+            await new Promise(r => setTimeout(r, 400));
+        }
+        if (accepted) {
+            this.log('⚠️ 发言已提交，但未检测到房间回显；为避免误报失败按已提交处理');
+            return { confirmed: false, accepted: true, attempts: total, requestId };
+        }
+        throw lastErr || new DrrrError('发言失败：多次自动重发仍未成功', 'SEND_FAILED');
+    }
+
+    /** /me 动作消息（官方限制长度 112+4） */
+    async sendMe(text) {
+        let t = String(text || '');
+        if (t.length > 112) t = t.slice(0, 109) + '...';
+        return this._postRoom({ message: '/me ' + t });
+    }
+
+    async kick(nameOrId) { return this._mod('kick', nameOrId); }
+    async ban(nameOrId) { return this._mod('ban', nameOrId); }
+    async unban(nameOrId) { return this._mod('unban', nameOrId); }
+    async handover(nameOrId) { return this._mod('new_host', nameOrId); }
+
+    /**
+     * DRRR 的 unban 需要 id + 当时的名字；被封的人通常不在 users 里，所以单独处理。
+     */
+    async unbanUser(id, name) {
+        await this.ensureSession();
+        const params = { unban: id };
+        if (name) params.userName = name;
+        return this._postRoom(params, { retries: 2 });
+    }
+
+    /**
+     * 房主修改房间设置（房名 / 简介 / 人数上限 / 原版房间选项）。
+     * @returns {Promise<{changed: string[], replies: string[]}>}
+     */
+    async updateRoom({ name, description, limit, djMode, knockLimit, historyMarker } = {}) {
+        await this.ensureSession();
+        const st = await this.roomJSON();
+        if (!st.room) throw new DrrrError('不在任何房间里', 'NOT_IN_ROOM');
+        const hostId = st.room.host && st.room.host.id;
+        if (!hostId || hostId !== (this.profile && this.profile.id)) {
+            throw new DrrrError('只有房主才能修改房间设置', 'NOT_HOST');
+        }
+
+        const ops = [];
+        const nameStr = name == null ? '' : String(name).trim();
+        if (nameStr) ops.push({ field: 'room_name', value: nameStr, verify: 'text' });
+        if (description != null) ops.push({ field: 'room_description', value: String(description).trim(), verify: 'text' });
+        if (limit != null) {
+            const n = parseInt(limit, 10);
+            if (!(n >= 2 && n <= 50)) throw new DrrrError('人数上限需在 2~50 之间', 'BAD_LIMIT');
+            ops.push({ field: 'room_limit', value: String(n), verify: 'text' });
+        }
+        if (djMode !== undefined) ops.push({ field: 'dj_mode', value: djMode ? 'true' : 'false', verify: 'option' });
+        if (knockLimit !== undefined) ops.push({ field: 'knock_limit', value: knockLimit ? 'true' : 'false', verify: 'option' });
+        if (historyMarker) ops.push({ field: 'history_marker', value: '1', verify: 'option' });
+        if (!ops.length) throw new DrrrError('没有要修改的内容（name/description/limit/djMode/knockLimit/historyMarker 至少填一个）', 'EMPTY_UPDATE');
+
+        const changed = [], replies = [];
+        for (const op of ops) {
+            const field = op.field, value = op.value;
+            // 官方限流文案："Slow down, you're posting too fast!"（HTTP 200！）→ 等待重试
+            let text = '', ok = false;
+            for (let attempt = 1; attempt <= 4 && !ok; attempt++) {
+                let res;
+                try {
+                    const form = new URLSearchParams({ [field]: value });
+                    res = await this._fetch(`${BASE}/room/?ajax=1&api=json`, { method: 'POST', body: form.toString(), timeoutMs: 30000 });
+                } catch (e) {
+                    // 网络抖动/超时：服务器可能其实已处理；等 5s 重试（重试后以房间 JSON 复核为准）
+                    if (attempt < 4) {
+                        this.log(`⏳ 房间设置请求网络异常（${String(e.message).slice(0, 40)}），等待 5s 重试（${attempt}/4）...`);
+                        await new Promise(r => setTimeout(r, 5000));
+                        continue;
+                    }
+                    throw new DrrrError(`网络异常：${String(e.message).slice(0, 60)}`, 'ROOM_UPDATE_NET');
+                }
+                this.jar.absorb(res);
+                text = (await this._text(res)).trim();
+                if (res.status === 429 || res.status === 503 || /^\s*\d+\s*$/.test(text)
+                    || /slow\s*down|too\s*fast|太快|等一会/i.test(text)) {
+                    if (attempt < 4) {
+                        // 密集重试会刷新限速窗口，需要拉开间隔等待。
+                        const waits = [10000, 20000, 35000];
+                        this.log(`⏳ 房间设置被限速，等待 ${waits[attempt - 1] / 1000}s 重试（${attempt}/4）...`);
+                        await new Promise(r => setTimeout(r, waits[attempt - 1]));
+                        continue;
+                    }
+                    throw new DrrrError(`被限速：${text.slice(0, 60)}`, 'RATE_LIMITED');
+                }
+                if (res.status >= 400) {
+                    throw new DrrrError(`HTTP ${res.status}: ${text.slice(0, 100)}`, 'ROOM_UPDATE_HTTP');
+                }
+                // 200 但正文不是预期文案 → 可能在告知失败原因（如 Room name is too long / 非房主）
+                const accepted = op.verify === 'text'
+                    ? /modified|changed/i.test(text)
+                    : !/not\s+(the\s+)?host|only\s+host|error|fail|invalid|denied|forbidden|not\s+allowed|无权|不能|失败|错误|不是房主|仅房主/i.test(text);
+                if (!accepted) {
+                    throw new DrrrError(`服务器未接受（${field}）：${text.slice(0, 100)}`, 'ROOM_UPDATE_REJECTED');
+                }
+                ok = true;
+            }
+            changed.push(field);
+            replies.push(text.slice(0, 120));
+            if (ops.length > 1) await new Promise(r => setTimeout(r, 5000));   // 连改多项时留足间隔，避免 "Slow down"
+        }
+        return { changed, replies };
+    }
+
+    async _mod(action, nameOrId, { retries = 2 } = {}) {
+        await this.ensureSession();
+        let id = nameOrId;
+        if (!/^[a-f0-9]{32}$/i.test(String(nameOrId))) {
+            const u = await this.findUser(nameOrId, true);
+            if (!u) throw new DrrrError(`找不到用户：${nameOrId}`, 'USER_NOT_FOUND');
+            id = u.id;
+        }
+        const params = { [action]: id };
+        if (action === 'unban') params.userName = nameOrId;
+        try {
+            return await this._postRoom(params, { retries });
+        } catch (e) {
+            if (retries > 0 && /RATE|HTTP 5/.test(e.code || '')) {
+                await new Promise(r => setTimeout(r, 1500));
+                return this._mod(action, nameOrId, { retries: retries - 1 });
+            }
+            throw e;
+        }
+    }
+
+    async findUser(name, flush = false) {
+        if (!name) return null;
+        const st = await this.roomJSON(flush);
+        const users = (st && st.room && st.room.users) || [];
+        return users.find(u => u.name === name) || null;
+    }
+
+    get currentRoom() { return this.room; }
+}
+
+module.exports = { DrrrClient, DrrrError, CookieJar, BASE, DEVICE_UAS, DEVICE_LABELS, normalizeDevice };

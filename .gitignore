@@ -1,0 +1,11 @@
+# 运行数据与本地配置（字体目录除外）
+node_modules/
+config.json
+config.v1.bak.json
+data/*
+!data/fonts/
+!data/fonts/**
+
+# 日志与调试文件
+*.log
+debug-home.html

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Denpara</title>
+<link rel="stylesheet" href="/public/style.css">
+<link rel="stylesheet" href="/public/skin-island.css">
+</head>
+<body>
+<div id="app">
+    <!-- 左侧账号竖条 -->
+    <nav id="acctRail" aria-label="账号">
+        <div id="acctList"></div>
+        <div class="rail-bottom">
+            <button id="btnAddAcct" title="添加账号">+</button>
+            <button id="btnAppearance" title="外观 · 主题 / 字体" aria-label="外观与字体">🎨</button>
+        </div>
+    </nav>
+    <div id="railBackdrop" class="rail-backdrop" aria-hidden="true"></div>
+
+    <div id="content">
+        <header>
+            <span id="dot" title="状态"></span>
+            <span id="profileName">未登录</span>
+            <span id="roomName">未在房间</span>
+            <span class="spacer"></span>
+            <div class="top-actions" role="group" aria-label="顶部操作">
+                <button id="btnMusic" title="音乐" aria-label="音乐"><span class="tb-ico">🎵</span><span class="tb-txt">音乐</span></button>
+                <button id="btnLounge" title="大厅" aria-label="大厅"><span class="tb-ico">🌐</span><span class="tb-txt">大厅</span></button>
+                <button id="btnExport" title="导出聊天记录" aria-label="导出聊天记录"><span class="tb-ico">⤓</span><span class="tb-txt">导出</span></button>
+                <button id="btnConfig" class="primary" title="配置" aria-label="配置"><span class="tb-ico">⚙</span><span class="tb-txt">配置</span></button>
+            </div>
+        </header>
+
+        <main>
+            <section id="chatPane">
+                <div id="chatBar">
+                    <button id="btnLoadOlder" disabled>⬆ 加载更早</button>
+                    <span id="chatMeta"></span>
+                    <span class="spacer"></span>
+                    <span id="acctModeHint"></span>
+                </div>
+                <div id="talksWrap">
+                    <div id="talks" aria-live="polite"></div>
+                    <div id="chatFx" aria-hidden="true"></div>
+                    <button type="button" id="btnChatNew" class="chat-new" hidden aria-label="有新消息，点击回到最新" title="有新消息，点击回到最新">0</button>
+                </div>
+
+                <div id="npBar" aria-label="音乐同步听">
+                    <span class="nplabel"><span class="np-note">♪</span><span class="np-label-text"> 同步听</span></span>
+                    <span id="npTitle">当前没有播放</span>
+                    <span id="npTime"></span>
+                    <button id="npPlay" disabled><span class="np-ico">▶</span><span class="np-txt">同步听</span></button>
+                    <input id="npVol" type="range" min="0" max="1" step="0.01" value="0.3" title="同步听音量（默认 30%，调整后自动记住）">
+                    <span id="npVolVal" class="npvol-val" title="当前同步听音量">30%</span>
+                    <a id="npOpen" href="#" target="_blank" rel="noopener noreferrer" style="display:none"><span class="np-open-full">打开源</span><span class="np-open-short">源</span></a>
+                    <audio id="npAudio" preload="auto"></audio>
+                </div>
+
+                <div id="trays">
+                    <button id="traysToggle" type="button" aria-expanded="false" title="展开 / 收起思考与日志">
+                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span>
+                    </button>
+                    <div id="traysBody">
+                        <div id="thought" class="tray">💭 等待思考...</div>
+                        <div id="ailog" class="tray"><div>&gt; 系统就绪</div></div>
+                    </div>
+                </div>
+
+                <div class="composer">
+                    <span id="dmChip" class="dm-chip" style="display:none" title="正在私聊；点击 × 退出私聊"><span id="dmChipText"></span><button type="button" id="dmChipClear" title="退出私聊">×</button></span>
+                    <div id="composerMedia" class="composer-media" style="display:none">
+                        <span class="cm-icon">🔗</span>
+                        <input type="text" id="mediaUrl" placeholder="粘贴图片或任意链接 URL（随消息作为附件发送）" autocomplete="off" spellcheck="false">
+                        <button type="button" id="mediaClear">清空</button>
+                    </div>
+                    <div id="composerInputWrap" class="composer-input-wrap">
+                        <textarea id="msgInput" rows="1" placeholder="以此账号发言…（Enter 发送，Shift+Enter 换行，↑ 加载上一条）"></textarea>
+                        <button type="button" id="btnMeMode" class="me-mode-btn" style="display:none" title="轻言轻语" aria-label="轻言轻语" aria-pressed="false">轻</button>
+                    </div>
+                    <button type="button" id="btnMedia" class="media-toggle" title="添加图片或链接 URL" aria-label="添加图片或链接 URL">🔗</button>
+                    <button class="primary" id="btnSend">发送</button>
+                </div>
+            </section>
+
+            <aside id="side">
+                <div class="side-sec" id="roomInfo"><div class="side-title">房间</div><div class="hint">未连接</div></div>
+
+                <!-- 仅 bot 账号显示 -->
+                <div class="side-sec" id="botControls" style="display:none;">
+                    <div class="bot-grid">
+                        <button id="btnAI">AI 引擎: -</button>
+                        <button id="btnAutoSend">自动回复: -</button>
+                        <!-- 生成日结按钮默认隐藏（取消 hidden 可恢复） -->
+                        <button id="btnSummary" hidden style="display:none">生成日结</button>
+                    </div>
+                </div>
+
+                <div class="side-sec" id="roomActions">
+                    <div class="btn-row">
+                        <button id="btnLeave">离开房间</button>
+                        <button id="btnClear" style="display:none;">清空上下文</button>
+                    </div>
+                    <div class="btn-row" id="aiViews" style="display:none; margin-top:6px;">
+                        <button id="btnProfiles" hidden style="display:none">人物侧写</button>
+                        <button id="btnDaily" hidden style="display:none">日总结</button>
+                        <button id="btnDiaries">AI 日记</button>
+                    </div>
+                    <!-- 房主功能（DRRR 原版房间设置，仅房主显示）：与房间操作同行并列 -->
+                    <div class="host-opts-row" id="hostOptions" style="display:none">
+                        <button type="button" id="hostOptHideEarly" title="对新成员隐藏早期消息：从现在起加入的成员看不到此前的消息（不可撤销）">🙈 对新成员隐藏早期消息</button>
+                        <label class="host-opt-chk" title="DJ 模式（dj_mode）：仅房主可以分享音乐"><input type="checkbox" id="hostOptDj"> dj模式</label>
+                        <label class="host-opt-chk" title="限制敲门：限制新成员敲门"><input type="checkbox" id="hostOptKnock"> 限制敲门</label>
+                    </div>
+                </div>
+
+                <div class="side-head"><span class="side-title">在线成员</span><span id="memberCount" class="hint"></span></div>
+                <div id="users"></div>
+            </aside>
+
+            <button id="sideEdge" type="button" aria-expanded="false" title="展开房间栏（房间信息 / 成员）">
+                <span class="se-arrow">◂</span><span class="se-text">房间</span>
+            </button>
+        </main>
+    </div>
+</div>
+
+<!-- 配置抽屉 -->
+<div class="drawer" id="drawer" aria-label="配置">
+    <div class="drawer-head"><b id="drawerTitle">⚙ 配置</b><button id="btnDrawerClose">✖</button></div>
+    <div class="drawer-body" id="drawerBody"></div>
+</div>
+
+<!-- 音乐抽屉 -->
+<div class="drawer" id="musicDrawer" aria-label="音乐">
+    <div class="drawer-head"><b>🎵 音乐点播</b><button id="btnMusicClose">✖</button></div>
+    <div class="drawer-body">
+        <div id="npBox" class="hint npbox">正在获取播放状态...</div>
+        <div class="checks">
+            <label title="全局同步听：关闭后，所有账号和房间都不进行自动同步播放，仍可在底部同步听栏手动播放"><input type="checkbox" id="m-sync-listen" checked> 同步听（全局）</label>
+            <label title="聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌"><input type="checkbox" id="m-autoplay"> 聊天自动点歌</label>
+        </div>
+        <div class="hint">同步听：关闭后所有账号和房间都不进行自动同步播放。聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌。</div>
+        <button id="btnFm" class="fm-btn off" style="width:100%; padding:9px;">📻 FM漫游</button>
+        <div class="hint fm-hint">播完一首自动推相似歌曲；房间里发「/FM漫游」开启、「/FM结束」停止（所有人可用）。</div>
+        <div class="music-tabs" role="tablist" aria-label="音乐库">
+            <button type="button" class="music-tab active" data-music-tab="search">搜索</button>
+            <button type="button" class="music-tab" data-music-tab="fav">⭐ 收藏</button>
+            <button type="button" class="music-tab" data-music-tab="history">🕘 历史</button>
+        </div>
+        <div id="musicTabSearch" class="music-tab-panel active">
+            <div class="sec-title">搜索歌曲（网易云 + QQ 音乐）</div>
+            <div class="field row2">
+                <input type="text" id="m-keyword" placeholder="歌名 / 歌手">
+                <button class="primary" id="btnMusicSearch" style="padding:7px 14px;">搜索</button>
+            </div>
+            <div id="musicList" class="hint">输入关键词开始搜索。</div>
+        </div>
+        <div id="musicTabFav" class="music-tab-panel">
+            <div class="hint" id="musicFavHint">收藏夹里还没有歌曲。</div>
+            <div id="musicFavList" class="music-lib"></div>
+        </div>
+        <div id="musicTabHistory" class="music-tab-panel">
+            <div class="hint" id="musicHistoryHint">还没有播放记录。</div>
+            <div id="musicHistoryList" class="music-lib"></div>
+        </div>
+    </div>
+</div>
+
+<!-- 外观/字体 弹层 -->
+<div class="modal-mask" id="appearanceMask">
+    <div class="modal wide">
+        <div class="mhead"><span>🎨 皮肤·字体</span><span class="mx" data-close="appearanceMask">✖</span></div>
+        <div class="mbody" id="appearanceBody">
+            <div class="sec-title">配色主题</div>
+            <div id="themeGrid" class="theme-grid"></div>
+            <div class="hint">点击即可切换并自动记住（保存在当前浏览器）；只影响面板外观，不会改动账号配置。</div>
+
+            <div class="sec-title" style="margin-top:14px;">界面字体</div>
+            <div class="field row2">
+                <div>
+                    <label>字体</label>
+                    <select id="fontSelect"></select>
+                </div>
+                <div>
+                    <label>字号（px）</label>
+                    <input type="number" id="fontSize" min="11" max="20" step="1">
+                </div>
+            </div>
+            <div class="field">
+                <label>自定义字体族（CSS font-family，如 “KaiTi”, serif）</label>
+                <div class="row-inline">
+                    <input type="text" id="fontCustom" placeholder="留空 = 使用上方所选字体">
+                    <button id="btnApplyCustomFont">应用</button>
+                </div>
+            </div>
+            <div class="field">
+                <label>导入本地字体文件（.ttf / .otf / .woff / .woff2，保存到客户端 data/fonts，换客户端可随 data/ 一起迁移）</label>
+                <div class="row-inline">
+                    <input type="file" id="fontFile" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2">
+                    <button id="btnImportFont">导入并应用</button>
+                </div>
+            </div>
+            <div id="fontList" class="font-list"></div>
+            <div class="font-preview" id="fontPreview">Denpara · 字体预览：你好，欢迎来到房间！Aa Bb Cc 123</div>
+            <div class="row-inline" style="margin-top:10px;">
+                <button id="btnResetAppearance">恢复默认外观</button>
+                <span class="spacer"></span>
+                <button class="primary" data-close="appearanceMask">完成</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 通用模态 -->
+<div class="modal-mask" id="modalMask">
+    <div class="modal">
+        <div class="mhead"><span id="mTitle"></span><span class="mx" data-close="modalMask">✖</span></div>
+        <div class="mbody" id="mBody"></div>
+    </div>
+</div>
+
+<!-- 大厅 -->
+<div class="modal-mask" id="loungeMask">
+    <div class="modal">
+        <div class="mhead"><span>🌐 大厅房间列表</span><span class="mx" data-close="loungeMask">✖</span></div>
+        <div class="mbody">
+            <div class="lounge-toolbar">
+                <button type="button" id="btnLoungeCreate" class="primary">🏠 创建房间</button>
+                <button type="button" id="btnLoungeSort" title="切换大厅排序">🕒 时长：最长→最短</button>
+                <div class="lounge-lang-filter" id="loungeLangFilter">
+                    <button type="button" id="btnLoungeLang" title="按语言筛选大厅房间（可多选）" aria-haspopup="true">＋ 语言</button>
+                    <div class="lounge-lang-menu" id="loungeLangMenu" hidden></div>
+                </div>
+                <label class="lounge-toggle"><input type="checkbox" id="loungeShowDetail" checked> 显示房间成员与简介</label>
+            </div>
+            <div id="loungeList">加载中...</div>
+        </div>
+    </div>
+</div>
+
+<!-- 右键菜单 / 弹出菜单 -->
+<div id="ctxMenu" class="ctx-menu" style="display:none;"></div>
+<div id="mentionPopup" class="mention-popup" role="listbox" aria-label="@ 房间成员" style="display:none;"></div>
+<div id="toast" class="toast" style="display:none;"></div>
+
+<!-- 客户端内部对话框（替代浏览器原生 confirm / prompt） -->
+<div class="ui-dialog-mask" id="uiDialogMask" aria-hidden="true">
+    <div class="ui-dialog" id="uiDialog" role="dialog" aria-modal="true" aria-labelledby="uiDialogTitle" aria-describedby="uiDialogMsg">
+        <div class="ui-dialog-title" id="uiDialogTitle"></div>
+        <div class="ui-dialog-msg" id="uiDialogMsg"></div>
+        <input type="text" class="ui-dialog-input" id="uiDialogInput" autocomplete="off" spellcheck="false" style="display:none;">
+        <div class="ui-dialog-actions">
+            <button type="button" class="ui-dialog-cancel" id="uiDialogCancel">取消</button>
+            <button type="button" class="primary ui-dialog-ok" id="uiDialogOk">确定</button>
+        </div>
+    </div>
+</div>
+
+<script src="/public/avatar-palettes.js"></script>
+<script src="/public/personal.js"></script>
+<script src="/public/app.js"></script>
+<!-- 临时聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
+<script src="/public/temp-log-viewer.js"></script>
+</body>
+</html>

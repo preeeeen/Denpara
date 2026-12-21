@@ -1,0 +1,2293 @@
+// ======================================================
+// src/accounts.js —— 多账号运行时与账号管理
+//   每个账号独立持有 client / socket / ai / music / banlist / 聊天记录 / 颜色表。
+// ======================================================
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { DrrrClient } = require('./drrr');
+const { DrrrSocket } = require('./conn');
+const { AIBrain } = require('./ai');
+const { MusicManager } = require('./music');
+const { PresenceDeduper } = require('./presence');
+const { BanList } = require('./banlist');
+const { normalizeTalk, formatLogMessage, rawLogMessage, buildDisplayMessage } = require('./talk');
+const { NameColors, iconBaseColor } = require('./colors');
+const personal = require('./personal');
+const { loadJSON, saveJSON, loadJSONFile, saveJSONFile, ensureDir, accountDir, ROOT_DIR, DATA_DIR } = require('./store');
+const {
+    defaultRootConfig, defaultBotAccount, defaultChatAccount,
+    normalizeAccountConfig, deepMerge,
+    normalizeBackground, normalizeAvatarPalette, isAvatarPaletteId
+} = require('./config');
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const DEBUG_SOCKET = process.env.DRRR_DEBUG_SOCKET === '1';
+
+const LEGACY_DATA_FILES = ['memory.json', 'chatlogs.json', 'extra.json', 'banlist.json', 'album-resume.json'];
+
+// 进入房间载入历史消息时跳过的系统事件类型（与 drrr-bot-share 的历史模式一致）
+const HISTORY_SKIP_TYPES = new Set([
+    'join', 'leave', 'timeout', 'new-host', 'user-profile', 'room-profile', 'knock',
+    'player', 'alive', 'game_default', 'censor'
+]);
+
+function nowTimeStr() {
+    return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+/** 本地日期键 YYYY-MM-DD（导出 TXT / JSON 的跨天分隔共用） */
+function dayKeyOfLog(l) {
+    const ts = Number(l && l.ts) || 0;
+    if (ts > 0) {
+        const d = new Date(ts);
+        if (!Number.isNaN(d.getTime())) {
+            return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        }
+    }
+    const raw = String((l && l.date) || '').trim();
+    const m = raw.match(/^(\d{4})[\/\-年.](\d{1,2})[\/\-月.](\d{1,2})/);
+    return m ? (m[1] + '-' + String(m[2]).padStart(2, '0') + '-' + String(m[3]).padStart(2, '0')) : '';
+}
+function fmtDayKeyCN(key) {
+    const m = String(key || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? (m[1] + '年' + Number(m[2]) + '月' + Number(m[3]) + '日') : '';
+}
+
+function makeId(prefix = 'acc') {
+    return prefix + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+/** 音乐分享跨账号校准：归一化歌名（用于把「歌名」和「歌名 - 歌手」匹配起来） */
+function normMusicName(name) {
+    return String(name || '')
+        .toLowerCase()
+        .replace(/[「」『』“”"']/g, '')
+        .replace(/[（(][^）)]*[）)]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/** 房间 np 记录的签名（用于判断同房账号之间是否为同一首歌） */
+function npSigOf(np) {
+    if (!np || typeof np !== 'object') return '';
+    return [np.id, np.name, np.time, np.playURL, np.url, np.duration].join('|');
+}
+function npTimeOf(np) {
+    return np && typeof np === 'object' ? (Number(np.time) || 0) : 0;
+}
+
+/** 收藏/播放历史去重键 */
+function musicEntryKey(song) {
+    if (!song || typeof song !== 'object') return '';
+    const id = String(song.id || '').trim();
+    const src = String(song.source || '').trim().toLowerCase();
+    if (id) return `${src}:${id}`;
+    return `${src}:${normMusicName(song.name)}:${normMusicName(song.artist)}`;
+}
+
+function copyIfMissing(src, dst) {
+    try {
+        if (fs.existsSync(src) && !fs.existsSync(dst)) {
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.copyFileSync(src, dst);
+        }
+    } catch { }
+}
+
+/** 房间键 → 安全的日志文件名（放在 chatlogs/ 下，加 room- 前缀避免与 index.json 冲突） */
+function roomLogFileName(key) {
+    const raw = String(key || 'room');
+    let safe = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'room';
+    if (safe !== raw) {
+        let h = 0;
+        for (let i = 0; i < raw.length; i++) h = ((h << 5) - h + raw.charCodeAt(i)) | 0;
+        safe += '-' + Math.abs(h).toString(36);
+    }
+    return 'room-' + safe + '.json';
+}
+
+function normalizeMode(mode) {
+    if (mode === 'standby') return 'half';   // 旧版「挂起」迁移为半静默
+    return ['online', 'half', 'full', 'offline'].includes(mode) ? mode : '';
+}
+
+/** 把聊天记录条目整理成面板/SSE 可用的结构（兼容旧日志：模板本地化、附件 URL、音乐信息） */
+function mapLogEntry(l, idx) {
+    const ts = Number(l && l.ts) || 0;
+    const from = l && l.from ? l.from : null;
+    const type = (l && l.type) || 'message';
+    const rawMessage = l && l.message !== undefined && l.message !== null ? l.message : null;
+    const displayMessage = l ? formatLogMessage(l) : '';
+    const entry = {
+        key: (l && l.id) || ('log-' + ts + '-' + idx),
+        id: (l && l.id) || '',
+        ts,
+        time: (l && l.time) || '',
+        date: (l && l.date) || '',
+        content: (l && l.content) || '',
+        self: !!(l && l.self),
+        type,
+        from,
+        message: displayMessage,
+        rawMessage,
+        to: (l && l.to) || '',
+        toName: (l && l.toName) || '',
+        secret: !!(l && l.secret),
+        loudness: l ? l.loudness : undefined,
+        device: (l && l.device) || (from && from.device) || '',
+        url: (l && l.url) || '',
+        music: (l && l.music) || null,
+        playlist: (l && l.playlist) || null
+    };
+    return entry;
+}
+
+// ============================================================================
+// AccountRuntime
+// ============================================================================
+class AccountRuntime {
+    /**
+     * @param {object} opts
+     * @param {AccountManager} opts.manager
+     * @param {object} opts.cfg 账号配置对象（rootConfig.accounts 里的元素引用）
+     * @param {object} opts.rootConfig 根配置引用（含 client 全局项）
+     * @param {string} opts.dataDir 该账号独立数据目录（绝对路径）
+     */
+    constructor(opts) {
+        this.manager = opts.manager;
+        this.cfg = opts.cfg;
+        this.rootConfig = opts.rootConfig;
+        this.id = this.cfg.id;
+        this.type = this.cfg.type === 'chat' ? 'chat' : 'bot';
+        this.label = this.cfg.label || this.cfg.account.name || this.id;
+        this.dataDir = opts.dataDir;
+        ensureDir(this.dataDir);
+        // 恢复上次保存的运行模式（config.json 的 mode 字段；旧配置无此字段时默认 online）
+        this.mode = normalizeMode(this.cfg.mode) || 'online'; // online（在线）| half（半静默）| full（全静默）| offline（下线）
+        this.stopped = false;
+        this._loopStarted = false;
+        this.unread = 0;
+
+        // ---------- 持久化数据（每账号独立目录） ----------
+        this.memory = loadJSON('memory.json', {}, this.dataDir);
+        // 聊天记录按房间分文件：data/accounts/<id>/chatlogs/room-<roomKey>.json + index.json
+        this.chatDir = path.join(this.dataDir, 'chatlogs');
+        ensureDir(this.chatDir);
+        this.chatIndexFile = path.join(this.chatDir, 'index.json');
+        const rawIndex = loadJSONFile(this.chatIndexFile, null);
+        this.chatIndex = rawIndex && typeof rawIndex === 'object' ? rawIndex : { rooms: {} };
+        if (!this.chatIndex.rooms || typeof this.chatIndex.rooms !== 'object') this.chatIndex.rooms = {};
+        this.roomLogs = new Map();          // roomKey -> 日志数组
+        this.activeRoomKey = '';
+        this.activeRoomName = '';
+        this._liveRoomKey = '';             // 本次运行中该账号实际待过的房间键（用于判断是否真的换了房间）
+        this._chatIndexTimer = null;
+        this._loadRoomLogs();
+        const extra = loadJSON('extra.json', {}, this.dataDir);
+        this.dailyLogs = Array.isArray(extra.dailyLogs) ? extra.dailyLogs : [];
+        this.aiDiaries = Array.isArray(extra.aiDiaries) ? extra.aiDiaries : [];
+        this.colorBook = new NameColors(path.join(this.dataDir, 'colors.json'));
+        // 音乐收藏夹 / 播放历史（每账号独立，持久化）
+        const favRaw = loadJSONFile(path.join(this.dataDir, 'music-favorites.json'), []);
+        this.musicFavorites = Array.isArray(favRaw) ? favRaw.filter(x => x && (x.id || x.name)) : [];
+        const hisRaw = loadJSONFile(path.join(this.dataDir, 'music-history.json'), []);
+        this.musicHistory = Array.isArray(hisRaw) ? hisRaw.filter(x => x && (x.id || x.name)) : [];
+        this._lastNpHistoryKey = '';
+
+        // ---------- 轮询/连接状态 ----------
+        this.pollState = {
+            loggedIn: false,
+            inRoom: false,
+            status: this.mode === 'offline' ? 'red' : 'gray',       // green / yellow / red / gray
+            lastPollAt: 0,
+            lastError: '',
+            failCount: 0,
+            pollIntervalMs: Math.max(Number((this.rootConfig.client || {}).pollIntervalMs) || 2000, 5000),
+            panelPort: (this.rootConfig.client || {}).panelPort || 5151,
+            mode: this.mode
+        };
+
+        // ---------- 客户端 ----------
+        const acc = this.cfg.account || {};
+        this.client = new DrrrClient({
+            name: acc.name,
+            tripcode: acc.tripcode,
+            icon: acc.icon,
+            language: acc.language,
+            device: acc.device,
+            log: (line) => this._logLine(line),
+            sessionPath: path.join(this.dataDir, 'session.json')
+        });
+        // 复用上次登录会话（登录 PoW 可省掉）；身份不匹配会自动忽略
+        try { this.client.restoreSession(); } catch { /* 忽略损坏文件 */ }
+
+        // ---------- 黑名单 / 音乐 / AI 大脑 ----------
+        this.banlist = new BanList({
+            file: path.join(this.dataDir, 'banlist.json'),
+            log: (line) => this._logLine(line)
+        });
+
+        this.music = new MusicManager({
+            client: this.client,
+            config: this.cfg,
+            dataDir: this.dataDir,
+            log: (line) => this._logLine(line),
+            emit: (event) => { if (event === 'state') this.pushState(); },
+            albumStatePath: path.join(this.dataDir, 'album-resume.json'),
+            onHistory: (song) => this._recordMusicPlay(song)
+        });
+
+        this.ai = new AIBrain({
+            client: this.client,
+            config: this.cfg,
+            memory: this.memory,
+            chatLogs: [],
+            dailyLogs: this.dailyLogs,
+            aiDiaries: this.aiDiaries,
+            music: this.music,
+            banlist: this.banlist,
+            dataDir: this.dataDir,
+            saveConfig: () => this.manager.saveConfig(),
+            requestStateRefresh: () => this.pushState(),
+            emit: (event, data) => this.emit(event, data)
+        });
+        this.music.log = (line) => this.ai.logLine(line);
+        this.music._sendMe = (text) => this.ai.sendMeAsBot(text);   // FM 通知走 /me 小字并进消息记录
+        this.music._onShared = (song) => {
+            try {
+                const rid = this.colorRoomId();
+                if (this.manager && rid) this.manager.rememberMusicShare(rid, song);
+            } catch { /* 忽略 */ }
+            try { this.pushSelfMusicShare(song); } catch (e) { this._logLine(`记录点歌分享失败：${e.message}`); }
+        };
+        // 聊天记录按房间落盘 + 索引更新
+        this.ai.onChatLogPush = () => this._onChatLogPushed();
+        {
+            const lastKey = this.chatIndex.lastRoomKey;
+            const meta = lastKey && this.chatIndex.rooms[lastKey];
+            if (meta && this.roomLogs.has(lastKey)) {
+                this.activeRoomKey = lastKey;
+                this.activeRoomName = meta.name || lastKey;
+                this.ai.setChatLogTarget(this.roomLogs.get(lastKey), 'chatlogs/' + (meta.file || roomLogFileName(lastKey)));
+            } else {
+                this.ai.setChatLogTarget([], 'chatlogs/room-empty.json');
+            }
+        }
+        this.ai.startSavers();
+
+        // ---------- 实时连接（Socket.IO /conn/） ----------
+        this.socketStartedRoomId = null;
+        this._socketHistoryLoading = false;   // 本次实时连接是否仍在等待服务端 rewind 历史补发
+        this._socketHistoryAdded = 0;         // 本次历史补发累计新增条数（rewind 会分批推送，完成时统一通知面板）
+        this._socketHistoryChunks = 0;
+        this._histGate = null;                // 进房历史加载门控：历史加载完前缓存新消息，保证「切换提示 → 历史 → 自己加入位置 → 最新消息」顺序
+        this._histGateSeq = 0;
+        this.socketBlocked = false;   // 服务器要求更新客户端时不再重连
+        this.forceRejoin = false;     // 被踢/房间消失后，允许提前重进（不等 60s 节流）
+        this.socket = new DrrrSocket({
+            client: this.client,
+            debugPackets: DEBUG_SOCKET,
+            log: (line) => this.ai.logLine(line),
+            sendConfig: false,
+            onTalk: (t) => this.handleSocketTalk(t),
+            onRewind: (talks) => this.handleSocketRewind(talks),
+            onControl: (kind, data) => this.handleSocketControl(kind, data)
+        });
+
+        // ---------- 基线与去重 ----------
+        this.seenTalkIds = new Set();
+        this.seenTalkIdsOrder = [];
+        this.needTalkBaseline = true;
+        this.joinBaselineTime = 0;
+        this.roomHtmlFailures = 0;
+        this.presence = new PresenceDeduper(20000);
+        this.lastUsers = null;
+        this.lastStateSig = '';
+        this.lastNpSig = '';
+
+        // ---------- 主循环状态 ----------
+        this.joinAttemptedOnce = false;
+        this.lastJoinAttempt = 0;
+        this.loginBlockedUntil = 0;
+        this._lastConfigWarnAt = 0;
+        this._lastStandbyPollAt = 0;
+        this._wake = null;
+        this._wakePending = false;
+        this._loopPromise = null;
+        this._joinInFlight = null;          // 正在进行的进房（含 PoW）Promise，避免重复请求并发解 PoW
+        this._joinInFlightRoomId = '';
+        this._loginInFlight = null;         // 正在进行的登录（含 PoW）Promise，避免自动登录与手动进房重复解 PoW
+    }
+
+    // ---------------- 按房间分文件的聊天记录 ----------------
+    _loadRoomLogs() {
+        // 旧版单文件 chatlogs.json → 迁移为「旧记录（未分房间）」房间桶（保留原文件作备份）
+        const legacyFile = path.join(this.dataDir, 'chatlogs.json');
+        if (!this.chatIndex.legacyMigrated && fs.existsSync(legacyFile)) {
+            const legacy = loadJSONFile(legacyFile, null);
+            if (Array.isArray(legacy) && legacy.length && !this.chatIndex.rooms.legacy) {
+                const name = '旧记录（未分房间）';
+                this.chatIndex.rooms.legacy = {
+                    key: 'legacy', id: 'legacy', name, file: 'legacy.json',
+                    count: legacy.length, updatedAt: Date.now()
+                };
+                saveJSONFile(path.join(this.chatDir, 'legacy.json'), legacy);
+                this.roomLogs.set('legacy', legacy);
+            }
+            this.chatIndex.legacyMigrated = true;
+            this._saveChatIndexNow();
+        }
+        for (const [key, meta] of Object.entries(this.chatIndex.rooms)) {
+            if (!meta || typeof meta !== 'object') continue;
+            if (this.roomLogs.has(key)) continue;
+            const file = meta.file || roomLogFileName(key);
+            const arr = loadJSONFile(path.join(this.chatDir, file), []);
+            this.roomLogs.set(key, Array.isArray(arr) ? arr : []);
+            meta.count = this.roomLogs.get(key).length;
+        }
+    }
+
+    _saveChatIndexNow() {
+        if (this.activeRoomKey) {
+            const arr = this.roomLogs.get(this.activeRoomKey);
+            const meta = this.chatIndex.rooms[this.activeRoomKey];
+            if (meta && arr) meta.count = arr.length;
+            this.chatIndex.lastRoomKey = this.activeRoomKey;
+        }
+        saveJSONFile(this.chatIndexFile, this.chatIndex);
+    }
+
+    _scheduleSaveChatIndex() {
+        if (this._chatIndexTimer) return;
+        this._chatIndexTimer = setTimeout(() => {
+            this._chatIndexTimer = null;
+            this._saveChatIndexNow();
+        }, 1500);
+        if (this._chatIndexTimer.unref) this._chatIndexTimer.unref();
+    }
+
+    _onChatLogPushed() {
+        const key = this.activeRoomKey;
+        if (!key) return;
+        const meta = this.chatIndex.rooms[key];
+        if (!meta) return;
+        const arr = this.roomLogs.get(key) || this.ai.chatLogs || [];
+        meta.count = arr.length;
+        meta.updatedAt = Date.now();
+        if (this.activeRoomName) meta.name = this.activeRoomName;
+        this.chatIndex.lastRoomKey = key;
+        this._scheduleSaveChatIndex();
+    }
+
+    _roomBucketKey(room) {
+        if (!room) return '';
+        const rid = this.colorRoomId(room);
+        return rid ? String(rid) : '';
+    }
+
+    _ensureRoomBucket(room) {
+        const key = this._roomBucketKey(room);
+        if (!key) return null;
+        let meta = this.chatIndex.rooms[key];
+        if (!meta) {
+            meta = {
+                key, id: key, name: (room && room.name) || key,
+                file: roomLogFileName(key), count: 0, updatedAt: Date.now()
+            };
+            this.chatIndex.rooms[key] = meta;
+        } else if (room && room.name && meta.name !== room.name) {
+            meta.name = room.name;
+            meta.updatedAt = Date.now();
+        }
+        let arr = this.roomLogs.get(key);
+        if (!arr) {
+            arr = loadJSONFile(path.join(this.chatDir, meta.file || roomLogFileName(key)), []);
+            if (!Array.isArray(arr)) arr = [];
+            this.roomLogs.set(key, arr);
+        }
+        meta.count = arr.length;
+        return { key, arr, meta };
+    }
+
+    /**
+     * 切换当前活跃房间桶（聊天记录/历史/AI 上下文跟着房间走）。
+     * 进房/重进房间时只开启历史门控（保证「历史 → 自己加入了房间 → 最新消息」顺序）；
+     * 只有同一账号本次运行中确实从旧房间换到新房间（announce + switched）时，
+     * 才写入醒目的「已切换至房间【房间名】」分隔并通知面板显示换房占位。
+     * 首次进房、断线重进同一房间、账号之间切换都不写该分隔。
+     */
+    _activateRoomBucket(room, { announce = false, switched = null } = {}) {
+        const bucket = this._ensureRoomBucket(room);
+        if (!bucket) return null;
+        const { key, arr, meta } = bucket;
+        const name = (room && room.name) || meta.name || key;
+        meta.name = name;
+        this.activeRoomName = name;
+        const changed = this.activeRoomKey !== key;
+        this.activeRoomKey = key;
+        this.chatIndex.lastRoomKey = key;
+        if (changed || this.ai.chatLogs !== arr) {
+            if (this.ai) this.ai.setChatLogTarget(arr, 'chatlogs/' + (meta.file || roomLogFileName(key)));
+        }
+        let switchId = '';
+        let didSwitch = false;
+        if (announce) {
+            didSwitch = switched === null ? (!!this._liveRoomKey && this._liveRoomKey !== key) : !!switched;
+            if (didSwitch) switchId = this._pushRoomSwitchLog(name);
+            // 先开启历史门控：期间的新消息缓存，历史完成后再补写「自己加入了房间」并放出最新消息
+            this._beginRoomHistoryGate(room);
+            this._liveRoomKey = key;
+        }
+        this._saveChatIndexNow();
+        if (changed || switchId) this.emit('room', { id: meta.id || key, key, name, switchId, switched: didSwitch });
+        return bucket;
+    }
+
+    _pushRoomSwitchLog(name) {
+        if (!this.ai || !name) return '';
+        const text = `已切换至房间【${name}】`;
+        const arr = this.ai.chatLogs || [];
+        const last = arr[arr.length - 1];
+        if (last && last.type === 'room-switch' && last.message === text) return String(last.id || '');
+        const id = 'room-switch-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+        this.ai.pushChatLog('系统', text, false, {
+            id,
+            type: 'room-switch',
+            from: { name: '系统' },
+            ts: Date.now()
+        });
+        return id;
+    }
+
+    /** 进房历史门控：立刻载入 room.talks 基线，缓存历史完成前的新消息，超时兜底完成 */
+    _beginRoomHistoryGate(room) {
+        if (!room) return null;
+        if (this._histGate && this._histGate.timer) { clearTimeout(this._histGate.timer); this._histGate.timer = null; }
+        const key = this._roomBucketKey(room) || '';
+        const gate = {
+            seq: ++this._histGateSeq,
+            key,
+            done: false,
+            pendingLive: [],
+            pendingIds: new Set(),
+            selfJoinLogged: false,
+            timer: null
+        };
+        this._histGate = gate;
+        this.joinBaselineTime = this._newestTalkTime(room);
+        this.lastUsers = null;
+        this.presence.clear();
+        const talks = (room && room.talks) || [];
+        const loaded = this._loadRoomHistory(talks, room, { silent: true, baseline: true });
+        for (const t of talks) if (t && t.id) this.rememberTalkId(t.id);
+        this.needTalkBaseline = false;
+        if (loaded) this.ai.logLine(`📥 已进入房间，直接载入房间内已有消息 ${loaded} 条`);
+        else if (talks.length) this.ai.logLine(`👀 已建立消息基线（跳过 ${talks.length} 条已有事件，监听启动）`);
+        gate.timer = setTimeout(() => this._finalizeRoomHistory(gate, 'timeout'), 4000);
+        if (gate.timer && typeof gate.timer.unref === 'function') gate.timer.unref();
+        return gate;
+    }
+
+    /** 补写「自己加入了房间」位置标记（在房间历史之后、最新消息之前）；返回可随 history-done 下发的标记对象 */
+    _appendSelfJoinLog() {
+        const gate = this._histGate;
+        if (gate) {
+            if (gate.selfJoinLogged) return null;
+            gate.selfJoinLogged = true;
+        }
+        if (!this.ai) return null;
+        const profile = this.client.profile || {};
+        const name = String(profile.name || (this.cfg && this.cfg.account && this.cfg.account.name) || '我');
+        const ts = Date.now();
+        const id = 'self-join-' + ts + '-' + Math.random().toString(36).slice(2, 6);
+        const from = {
+            id: profile.id || '',
+            name,
+            icon: profile.icon || '',
+            color: profile.color || ''
+        };
+        const message = `👉 ${name} 加入了房间`;
+        this.ai.pushChatLog(name, message, true, {
+            id,
+            type: 'self-join',
+            from,
+            ts
+        });
+        return { id, type: 'self-join', from, message, self: true, time: ts };
+    }
+
+    /** 结束当前进房历史门控：写入自身加入位置、通知面板历史就绪，再按时间顺序放出缓存的新消息 */
+    _finalizeRoomHistory(gate, reason) {
+        if (!gate || gate.done) return;
+        gate.done = true;
+        if (gate.timer) { clearTimeout(gate.timer); gate.timer = null; }
+        if (gate !== this._histGate) return;
+        if (this.mode !== 'online' && this.mode !== 'half') { gate.pendingLive = []; return; }
+        const selfJoin = this._appendSelfJoinLog();
+        this.emit('history-done', { key: gate.key, room: gate.key, reason: reason || '', selfJoin });
+        const queued = gate.pendingLive.slice().sort((a, b) => ((Number(a.time) || 0) - (Number(b.time) || 0)));
+        gate.pendingLive = [];
+        for (const t of queued) {
+            if (this.mode !== 'online' && this.mode !== 'half') break;
+            this.processTalk(t, this.client.room);
+        }
+    }
+
+    /** 历史门控是否仍在进行（历史加载完前新消息只缓存、不记录/不推送） */
+    _historyGateActive() {
+        return !!(this._histGate && !this._histGate.done);
+    }
+
+    /** 把新消息放进当前历史门控缓存（按 id 去重） */
+    _bufferLiveTalk(t) {
+        const gate = this._histGate;
+        if (!gate || gate.done || !t) return false;
+        if (t.id) {
+            if (gate.pendingIds.has(t.id) || this.seenTalkIds.has(t.id)) return true;
+            gate.pendingIds.add(t.id);
+        }
+        gate.pendingLive.push(t);
+        return true;
+    }
+
+    _bumpUnread() {
+        // 正在被任何面板订阅查看的账号不累计未读（其它未查看账号累计角标）
+        if (this.manager && this.manager.panel && typeof this.manager.panel.isWatched === 'function'
+            && this.manager.panel.isWatched(this.id)) {
+            if (this.unread) {
+                this.unread = 0;
+                this.manager.accountsChanged();
+            }
+            return;
+        }
+        this.unread = Math.min(999, (this.unread || 0) + 1);
+        if (this.manager) this.manager.accountsChanged();
+    }
+
+    listHistoryRooms() {
+        const out = [];
+        for (const [key, meta] of Object.entries(this.chatIndex.rooms)) {
+            if (!meta) continue;
+            const arr = this.roomLogs.get(key) || [];
+            if (!arr.length) continue;
+            out.push({
+                key,
+                id: meta.id || key,
+                name: meta.name || meta.id || key,
+                count: arr.length,
+                updatedAt: meta.updatedAt || 0
+            });
+        }
+        out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        return out;
+    }
+
+    // ---------------- 日志 ----------------
+    _logLine(line) {
+        if (this.ai) { this.ai.logLine(line); return; }
+        const t = nowTimeStr();
+        console.log(`[${t}] [${this.label}] ${line}`);
+    }
+
+    // ---------------- 事件 / 状态推送 ----------------
+    emit(event, data) {
+        if (event === 'talk' && data) this._annotateTalk(data);
+        if (this.manager) this.manager.broadcast(this.id, event, data);
+    }
+
+    pushState() {
+        if (this.manager) this.manager.pushState(this.id);
+    }
+
+    /** 当前真正所在房间的颜色键；不在房间返回 ''（避免把颜色写进 this.id 这种伪房间桶） */
+    colorRoomId(room) {
+        const r = room !== undefined ? room : this.client.room;
+        if (!r) return '';
+        const users = r.users || [];
+        const anyUserRoom = users.map(u => u && (u.room_id || u.roomId)).find(Boolean);
+        return String(r.roomId || r.id || (r.host && r.host.room_id) || anyUserRoom || r.name || '');
+    }
+
+    roomKey(room) {
+        return this.colorRoomId(room) || this.id || 'room';
+    }
+
+    _annotateTalk(talk) {
+        if (!talk || !talk.from) return;
+        const from = talk.from;
+        if (!from.id && !from.name) return;
+        const roomId = this.colorRoomId();
+        if (!roomId) return;
+        const color = this.colorBook.assign(roomId, from);
+        from.color = color;
+        talk.color = color;
+    }
+
+    /** 自己通过面板点歌成功：网页端轮询回来的 self 音乐消息会被跳过，这里主动记录并推送到面板 */
+    pushSelfMusicShare(song) {
+        if (!song) return;
+        const profile = this.client.profile || {};
+        const roomId = this.colorRoomId();
+        let color = '';
+        if (roomId && (profile.id || profile.name)) {
+            try { color = this.colorBook.assign(roomId, profile); } catch { /* 忽略 */ }
+        }
+        const device = String((this.client && this.client.device) || '').trim();
+        const from = {
+            id: profile.id || '',
+            name: profile.name || (this.cfg.account && this.cfg.account.name) || '',
+            icon: profile.icon || (this.cfg.account && this.cfg.account.icon) || '',
+            tripcode: profile.tripcode || '',
+            device,
+            color
+        };
+        const artist = String(song.artist || '').trim();
+        const music = {
+            id: song.id != null ? song.id : '',
+            name: String(song.name || ''),
+            artist,
+            artists: artist ? [artist] : [],
+            source: song.source || 'netease',
+            shareURL: song.shareURL || '',
+            duration: Number(song.duration) || 0
+        };
+        const display = buildDisplayMessage({ type: 'music', from, music })
+            || `@${from.name || '我'} 分享了「${music.name}${artist ? ' - ' + artist : ''}」`;
+        const now = Date.now();
+        const talkId = 'self-music-' + now + '-' + Math.random().toString(36).slice(2, 6);
+        this.ai.pushChatLog(from.name || '我', display, true, {
+            id: talkId,
+            type: 'music',
+            from,
+            music,
+            ts: now,
+            device
+        });
+        this.emit('talk', {
+            id: talkId,
+            type: 'music',
+            message: display,
+            rawMessage: '{1} shared {2}',
+            from,
+            music,
+            device,
+            self: true,
+            time: now
+        });
+    }
+
+    /** 记录一次播放（来自本账号点歌成功，或房间 np 变化） */
+    _recordMusicPlay(song) {
+        if (!song || typeof song !== 'object') return;
+        const entry = {
+            id: String(song.id == null ? '' : song.id).trim(),
+            name: String(song.name || '').trim(),
+            artist: String(song.artist || '').trim(),
+            source: String(song.source || '').trim(),
+            duration: Number(song.duration) || 0,
+            fee: Number(song.fee) || 0,
+            shareURL: String(song.shareURL || '').trim(),
+            url: String(song.url || song.playURL || '').trim(),
+            at: Date.now()
+        };
+        if (!entry.id && !entry.name) return;
+        const key = musicEntryKey(entry);
+        const last = this.musicHistory[0];
+        if (last && musicEntryKey(last) === key && entry.at - (Number(last.at) || 0) < 120000) {
+            last.at = entry.at;
+            if (entry.url) last.url = entry.url;
+            if (entry.shareURL) last.shareURL = entry.shareURL;
+            saveJSONFile(path.join(this.dataDir, 'music-history.json'), this.musicHistory);
+            return;
+        }
+        this.musicHistory.unshift(entry);
+        if (this.musicHistory.length > 200) this.musicHistory.length = 200;
+        saveJSONFile(path.join(this.dataDir, 'music-history.json'), this.musicHistory);
+        this.pushState();
+    }
+
+    /** 房间 np 变化时记录（别人点的歌也能进历史） */
+    _recordNpHistory(np) {
+        if (!np || typeof np !== 'object') return;
+        const name = String(np.name || np.song || np.title || '').trim();
+        if (!name && !np.id) return;
+        const raw = np.artists ?? np.artist ?? np.ar ?? '';
+        const artist = Array.isArray(raw)
+            ? raw.map(a => (typeof a === 'string' ? a : (a && (a.name || a.nickname)) || '')).filter(Boolean).join(' / ')
+            : String((raw && typeof raw === 'object' ? (raw.name || raw.nickname) : raw) || '').trim();
+        const urls = [np.source, np.playURL, np.url, np.shareURL].filter(Boolean).join(' ');
+        let source = String(np.source || '').trim();
+        if (!source) source = /music\.163|163cn|netease/i.test(urls) ? 'netease' : (/qq|tencent/i.test(urls) ? 'qqmusic' : '');
+        this._recordMusicPlay({
+            id: np.id, name, artist, source,
+            duration: np.duration,
+            shareURL: np.shareURL || np.url || '',
+            url: np.playURL || np.url || ''
+        });
+    }
+
+    addMusicFavorite(song) {
+        if (!song || typeof song !== 'object') return { ok: false, error: '歌曲信息为空' };
+        const entry = {
+            id: String(song.id == null ? '' : song.id).trim(),
+            name: String(song.name || '').trim(),
+            artist: String(song.artist || '').trim(),
+            source: String(song.source || '').trim(),
+            duration: Number(song.duration) || 0,
+            fee: Number(song.fee) || 0,
+            shareURL: String(song.shareURL || '').trim(),
+            url: String(song.url || song.playURL || '').trim(),
+            at: Date.now()
+        };
+        if (!entry.id && !entry.name) return { ok: false, error: '歌曲信息为空' };
+        const key = musicEntryKey(entry);
+        const hit = this.musicFavorites.findIndex(x => musicEntryKey(x) === key);
+        if (hit >= 0) this.musicFavorites.splice(hit, 1);
+        else this.musicFavorites.unshift(entry);
+        if (this.musicFavorites.length > 200) this.musicFavorites.length = 200;
+        saveJSONFile(path.join(this.dataDir, 'music-favorites.json'), this.musicFavorites);
+        this.pushState();
+        return { ok: true, added: hit < 0, favorites: this.musicFavorites };
+    }
+
+    removeMusicFavorite(song) {
+        const key = musicEntryKey(song);
+        const before = this.musicFavorites.length;
+        this.musicFavorites = this.musicFavorites.filter(x => musicEntryKey(x) !== key);
+        if (this.musicFavorites.length !== before) {
+            saveJSONFile(path.join(this.dataDir, 'music-favorites.json'), this.musicFavorites);
+            this.pushState();
+        }
+        return { ok: true, favorites: this.musicFavorites };
+    }
+
+    toTalk(t) {
+        return normalizeTalk(t, this.client.profile && this.client.profile.id);
+    }
+
+    // ---------------- 模式切换 ----------------
+    /**
+     * 四态：
+     *   online  在线：完整轮询 + 实时连接 + AI + 记录 + 音乐/指令
+     *   half    半静默：保活且能收发消息、记录并推送到面板；不触发 AI / 音乐 / 指令
+     *   full    全静默：停止轮询与实时连接、不收发消息；不主动退房，等被挤出或踢出
+     *   offline 下线：停止轮询/保活，离开房间
+     */
+    setMode(mode) {
+        const m = normalizeMode(mode);
+        if (!m) return { ok: false, error: '未知模式' };
+        mode = m;
+        if (this.mode === mode) return { ok: true, mode };
+        const prev = this.mode;
+        this.mode = mode;
+        this.pollState.mode = mode;
+        if (mode === 'offline') {
+            this._goOffline();
+        } else if (mode === 'full') {
+            this._goFull();
+        } else {
+            // online / half
+            const label = mode === 'half' ? personal.HALF_MODE_LOG_LABEL : '在线：恢复完整轮询、AI 回复、音乐与记录';
+            this.ai.logLine(mode === 'half' ? `🔵 已切换为${label}` : `▶️ 已切换为${label}`);
+            if (prev !== 'online' && prev !== 'half') {
+                this.needTalkBaseline = true;
+                this.joinBaselineTime = this._newestTalkTime(this.client.room);
+                this.lastUsers = null;
+                this.presence.clear();
+                if (prev === 'offline') this.lastJoinAttempt = 0;
+                this.pollState.failCount = 0;
+                this.pollState.lastError = '';
+                if (this.client.room) this.pollState.status = mode === 'online' ? 'green' : 'gray';
+            } else if (prev !== mode) {
+                // online ↔ half：继续收发，仅切换 AI / 指令处理
+                this.pollState.status = mode === 'online' ? 'green' : 'gray';
+                if (this.client.room && mode === 'online' && !this.socket.running && !this.socketBlocked) this.ensureSocket(this.client.room);
+            }
+        }
+        // 持久化运行模式：重启后恢复为切换前的状态（半静默保持半静默、全静默保持全静默、下线保持下线）
+        if (this.cfg) {
+            this.cfg.mode = mode;
+            if (this.manager && typeof this.manager.saveConfig === 'function') this.manager.saveConfig();
+        }
+        this._wakeLoop();
+        this.pushState();
+        return { ok: true, mode };
+    }
+
+    /** 全静默：停止收发与实时连接，但不主动退房（留在房间里，等被挤出或踢出） */
+    _goFull() {
+        try { this.socket.stop(); } catch { }
+        this.socketStartedRoomId = null;
+        this.pollState.status = 'gray';
+        this.pollState.lastError = '';
+        this.needTalkBaseline = true;
+        this.lastUsers = null;
+        this.presence.clear();
+        this.ai.logLine('🟣 已切换为全静默：停止轮询与收发（不主动退房，等被挤出或踢出）');
+    }
+
+    _goOffline() {
+        try { this.socket.stop(); } catch { }
+        this.socketStartedRoomId = null;
+        const c = this.client;
+        // 尽力离开房间并停止保活（不阻塞面板响应）
+        if (c.profile && c.sessionValid && c.currentRoom) {
+            c.leaveRoom().then(() => {
+                if (this.mode === 'offline') this.pushState();
+            }).catch(() => { });
+        }
+        c.room = null;
+        this.pollState.inRoom = false;
+        this.pollState.status = 'red';
+        this.pollState.lastError = '';
+        this.needTalkBaseline = true;
+        this.lastUsers = null;
+        this.presence.clear();
+        this.ai.logLine('⏹️ 已下线：停止保活');
+    }
+
+    _newestTalkTime(room) {
+        let newest = 0;
+        for (const t of ((room && room.talks) || [])) {
+            const n = Number(t.time) || 0;
+            if (n > newest) newest = n;
+        }
+        return newest;
+    }
+
+    // ---------------- 可唤醒的等待 ----------------
+    _wakeLoop() {
+        if (this._wake) { const fn = this._wake; this._wake = null; fn(); }
+        else this._wakePending = true;
+    }
+
+    _sleep(ms) {
+        if (this.stopped) return Promise.resolve();
+        if (this._wakePending) { this._wakePending = false; return Promise.resolve(); }
+        return new Promise(resolve => {
+            let done = false;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                if (this._wake === finish) this._wake = null;
+                resolve();
+            };
+            const timer = setTimeout(finish, Math.max(0, ms));
+            this._wake = finish;
+        });
+    }
+
+    // ---------------- 启动 / 停止 ----------------
+    start() {
+        if (this._loopStarted || this.stopped) return;
+        this._loopStarted = true;
+        this._loopPromise = this._runLoop().catch(e => {
+            this._logLine(`❌ 账号主循环异常退出: ${e && e.message || e}`);
+        });
+    }
+
+    stop() {
+        this.stopped = true;
+        this._wakeLoop();
+        try { this.socket.stop(); } catch { }
+        try { this.client.saveSession(true); } catch { }
+        try { this.ai.stopSavers(); } catch { }
+        try { this.colorBook.flush(); } catch { }
+    }
+
+    destroy() { this.stop(); }
+
+    requestRelogin(reason = '') {
+        if (reason) this.ai.logLine(reason);
+        this.client.room = null;
+        this.client.sessionValid = false;
+        this.joinAttemptedOnce = false;
+        this.lastJoinAttempt = 0;
+        this.needTalkBaseline = true;
+        this._wakeLoop();
+    }
+
+    // ---------------- 进房 / 离房 ----------------
+    async findRoomIdByName(name) {
+        const lounge = await this.client.loungeJSON(true);
+        const rooms = lounge.rooms || [];
+        const hit = rooms.find(r => r.name && r.name.includes(name));
+        return hit ? hit.roomId : null;
+    }
+
+    _afterEnterRoom() {
+        if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+        this.needTalkBaseline = true;
+        this.joinBaselineTime = this._newestTalkTime(this.client.room);
+        this.lastUsers = null;
+        this.presence.clear();
+        this.forceRejoin = false;
+        this.roomHtmlFailures = 0;
+        this.pollState.inRoom = !!this.client.room;
+        this.pollState.lastError = '';
+        if (this.client.room) this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
+        this.ai._lastReconnectTs = Date.now();
+        this.ai.resetInterjectActivity();
+        this.lastStateSig = '';
+        // 切换/进入房间：聊天记录按房间分文件；仅同一账号从旧房间换到新房间时写入换房分隔
+        if (this.client.room) this._activateRoomBucket(this.client.room, { announce: true });
+        this.pushState();
+        this._wakeLoop();
+    }
+
+    async joinConfiguredRoom() {
+        const roomCfg = this.cfg.room || {};
+        let roomId = roomCfg.id || '';
+        if (!roomId && roomCfg.name) {
+            this.ai.logLine(`🔍 按房间名查找：${roomCfg.name}`);
+            roomId = await this.findRoomIdByName(roomCfg.name).catch(() => null);
+            if (!roomId) { this.ai.logLine('❌ 未找到匹配的房间'); return false; }
+        }
+        if (!roomId && roomCfg.autoJoinFirstRoom) {
+            const lounge = await this.client.loungeJSON(true).catch(() => null);
+            const rooms = (lounge && lounge.rooms) || [];
+            const avail = rooms.find(r => r.total < r.limit) || rooms[0];
+            if (avail) { roomId = avail.roomId; this.ai.logLine(`🔄 自动进入第一个可用房间：${avail.name}`); }
+        }
+        if (!roomId) {
+            this.ai.logLine('💡 未配置目标房间：打开面板（大厅按钮）手动进房，或在配置的「目标房间」里填写');
+            return false;
+        }
+        await this._joinRoomShared(roomId);
+        return true;
+    }
+
+    /**
+     * 同一账号同时只允许一条进房流程（含 PoW）。
+     * 同一房间的重复请求（自动进房还没完成时又从大厅点进入）复用同一个 Promise；
+     * 不同房间的并发请求直接提示等待，避免同时起多组 PoW 线程把机器占满、谁都进不去。
+     */
+    _joinRoomShared(roomId, beforeJoin, joinOpts) {
+        const id = String(roomId);
+        if (this._joinInFlight) {
+            if (this._joinInFlightRoomId === id) return this._joinInFlight;
+            throw new Error(`正在进入房间 ${this._joinInFlightRoomId}（PoW 求解中），请稍候再试`);
+        }
+        const p = (async () => {
+            if (beforeJoin) await beforeJoin();
+            await this.client.joinRoom(id, joinOpts);
+            this._afterEnterRoom();
+        })();
+        this._joinInFlight = p;
+        this._joinInFlightRoomId = id;
+        const clear = () => {
+            if (this._joinInFlight === p) {
+                this._joinInFlight = null;
+                this._joinInFlightRoomId = '';
+            }
+        };
+        p.then(clear, clear);
+        return p;
+    }
+
+    /** 面板手动进房（若当前已在房间，先自动退出当前房间再进入所选房间） */
+    async manualJoin(roomId) {
+        if (!roomId) throw new Error('缺少房间 ID');
+        const id = String(roomId);
+        if (this._joinInFlight) {
+            if (this._joinInFlightRoomId === id) { await this._joinInFlight; return; }
+            throw new Error(`正在进入房间 ${this._joinInFlightRoomId}（PoW 求解中），请稍候再试`);
+        }
+        // 未登录时复用账号主循环的同一个登录 Promise，避免和自动登录并发解两次登录 PoW
+        if (!this.client.profile || !this.client.sessionValid) await this._loginShared(3);
+        if (this._joinInFlight) {
+            if (this._joinInFlightRoomId === id) { await this._joinInFlight; return; }
+            throw new Error(`正在进入房间 ${this._joinInFlightRoomId}（PoW 求解中），请稍候再试`);
+        }
+        const curRoom = this.client.room;
+        const beforeJoin = curRoom ? async () => {
+            const curId = curRoom.roomId || curRoom.id || '';
+            this.ai.logLine(`🚪 先自动退出当前房间${curId ? ' ' + curId : ''}，再进入 ${id}`);
+            await this.client.leaveRoom();
+            if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+            this.client.room = null;
+            this.needTalkBaseline = true;
+            this.pollState.inRoom = false;
+            this.lastUsers = null;
+            this.presence.clear();
+            this.lastStateSig = '';
+            this.pushState();
+        } : null;
+        await this._joinRoomShared(id, beforeJoin, { priority: 3 });   // 手动进房优先于排队中的登录/自动进房 PoW
+    }
+
+    /** 面板手动离房 */
+    async manualLeave() {
+        await this.client.leaveRoom();
+        if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+        this.client.room = null;
+        this.needTalkBaseline = true;
+        this.pollState.inRoom = false;
+        this.lastUsers = null;
+        this.presence.clear();
+        this.lastStateSig = '';
+        this.pushState();
+    }
+
+    // ---------------- talk 去重 / 处理 ----------------
+    rememberTalkId(id) {
+        if (!id || this.seenTalkIds.has(id)) return;
+        this.seenTalkIds.add(id);
+        this.seenTalkIdsOrder.push(id);
+        while (this.seenTalkIdsOrder.length > 1000) {
+            const old = this.seenTalkIdsOrder.shift();
+            this.seenTalkIds.delete(old);
+        }
+    }
+
+    /** 用户列表差分 → 合成 join/leave 事件（成员进出以 user-profile +/- 表达，差分法最可靠） */
+    diffUsers(prev, cur) {
+        const events = [];
+        const prevIds = new Set((prev || []).map(u => u.id));
+        const curIds = new Set((cur || []).map(u => u.id));
+        for (const u of (cur || [])) {
+            if (!prevIds.has(u.id)) events.push({ kind: 'join', user: u });
+        }
+        for (const u of (prev || [])) {
+            if (!curIds.has(u.id)) events.push({ kind: 'leave', user: u });
+        }
+        return events;
+    }
+
+    /** 统一处理一条新 talk（HTTP 轮询与实时连接共用，靠 id 去重） */
+    processTalk(t, room) {
+        if (this.mode !== 'online' && this.mode !== 'half') return;
+        if (!t || !t.id) {
+            if (DEBUG_SOCKET) this.ai.logLine('🐞 processTalk 丢弃：没有 id');
+            return;
+        }
+        if (this.seenTalkIds.has(t.id)) {
+            if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：重复 id=${t.id}`);
+            return;
+        }
+        this.rememberTalkId(t.id);
+        const activeRoom = room || this.client.room;
+        const talk = this.toTalk(t);
+        if (talk.type === 'music' && talk.music && typeof talk.music === 'object') {
+            this._enrichMusicTalk(talk, activeRoom);
+        }
+        if (talk.type === 'user-profile') {
+            if (DEBUG_SOCKET) this.ai.logLine('🐞 processTalk 丢弃：user-profile');
+            return;   // 成员变化走差分，忽略
+        }
+        if (talk.self) {
+            // 自己发出的消息会由服务器回显：交给 DrrrClient 做“手动发言是否真的上了墙”的送达确认
+            try { this.client.noteSelfEcho(talk); } catch { /* 忽略 */ }
+            if (DEBUG_SOCKET) this.ai.logLine('🐞 processTalk 丢弃：self');
+            return;                      // 自己的消息发送时已记录/推送
+        }
+        // 系统 /me（模板正文，无真实内容）：不展示/推送，也不交给 AI
+        if (talk.type === 'me' && talk.systemMe) return;
+        // 成员进出：没有用户信息的系统 talk 交给用户列表差分；有用户信息的做去重
+        if (talk.type === 'join' || talk.type === 'leave' || talk.type === 'timeout') {
+            if (!talk.from || (!talk.from.id && !talk.from.name)) {
+                if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：无用户的 ${talk.type} 系统消息（交给差分）`);
+                return;
+            }
+            if (this.presence.isDuplicate(talk.type, talk.from)) {
+                if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：重复 ${talk.type} ${talk.from.name}`);
+                return;
+            }
+            this.presence.mark(talk.type, talk.from);
+        }
+        if (talk.from && (talk.from.id || talk.from.name)) {
+            const cid = this.colorRoomId(activeRoom);
+            if (cid) {
+                const c = this.colorBook.assign(cid, talk.from);
+                talk.from.color = c;
+                talk.color = c;
+            }
+        }
+        if (DEBUG_SOCKET) {
+            this.ai.logLine(`🐞 processTalk 处理 [${talk.type}] ${talk.from ? talk.from.name : '系统'}: ${String(talk.message || '').slice(0, 60)}`);
+        }
+        // 新消息未读角标：真人发来的普通/动作消息（不含自己、系统、成员进出、音乐分享）
+        if (talk.type === 'message' || (talk.type === 'me' && !talk.systemMe)) {
+            const fn = talk.from && talk.from.name;
+            if (fn && fn !== '系统' && fn !== '?') this._bumpUnread();
+        }
+        this.emit('talk', talk);
+        this.ai.handleTalk(talk, activeRoom, { recordOnly: this.mode === 'half' }).catch(e => this.ai.logLine(`❌ 消息处理异常: ${e.message}`));
+    }
+
+    /** 音乐分享校准：DRRR 房间事件通常只带歌名、不带歌手；用本进程里点歌成功时的完整信息补全，
+     *  让所有账号看到的分享文案一致（都带「歌名 - 歌手」） */
+    _enrichMusicTalk(talk, room) {
+        if (!talk || !talk.music || typeof talk.music !== 'object' || !this.manager) return;
+        try {
+            const rid = this.colorRoomId(room || this.client.room);
+            const known = this.manager.findMusicShare(rid, talk.music);
+            if (!known) return;
+            let changed = false;
+            const m = talk.music;
+            const artistsRaw = m.artists;
+            const hasArtist = !!(String(m.artist || '').trim()
+                || (Array.isArray(artistsRaw) && artistsRaw.length)
+                || (artistsRaw && typeof artistsRaw === 'object' && !Array.isArray(artistsRaw) && (artistsRaw.name || artistsRaw.nickname))
+                || String(m.ar || '').trim());
+            if (!hasArtist && known.artist) {
+                m.artist = known.artist;
+                m.artists = [known.artist];
+                changed = true;
+            }
+            if (!m.name && known.name) { m.name = known.name; changed = true; }
+            if (changed) {
+                const display = buildDisplayMessage({ type: 'music', from: talk.from, music: m, playlist: talk.playlist });
+                if (display) talk.message = display;
+            }
+        } catch { /* 忽略 */ }
+    }
+
+    /**
+     * 进入房间时直接载入房间内已有消息（参考 drrr-bot-share 的 rewind 历史逻辑）：
+     * 只写入聊天记录并通知面板刷新，不触发 AI / 音乐 / 指令 / 黑名单 / 未读角标。
+     * @param {Array} talks 原始 talk 列表（room.talks 或 socket rewind 补发）
+     * @param {object} room 当前房间对象
+     * @returns {number} 实际新增的历史消息条数
+     */
+    _loadRoomHistory(talks, room, opts = {}) {
+        if (!Array.isArray(talks) || !talks.length) return 0;
+        if (this.mode !== 'online' && this.mode !== 'half') return 0;
+        const targetRoom = room || this.client.room;
+        if (!targetRoom) return 0;
+        const known = new Set();
+        for (const l of (this.ai.chatLogs || [])) {
+            if (l && l.id) known.add(String(l.id));
+        }
+        const ordered = talks
+            .filter(t => t && t.id)
+            .slice()
+            .sort((a, b) => ((Number(a.time) || 0) - (Number(b.time) || 0)));
+        let added = 0;
+        for (const raw of ordered) {
+            const id = String(raw.id);
+            if (known.has(id)) { this.rememberTalkId(id); continue; }
+            // 先标记已见：被跳过的系统事件也不应在后续轮询里被当成新消息处理
+            this.rememberTalkId(id);
+            if (HISTORY_SKIP_TYPES.has(raw.type)) continue;
+            let talk;
+            try { talk = this.toTalk(raw); } catch { continue; }
+            if (!talk || talk.self || raw.self) continue;
+            if (talk.type === 'me' && talk.systemMe) continue;
+            if (!talk.message && !talk.rawMessage && !talk.music) continue;
+            try {
+                if (talk.type === 'music' && talk.music && typeof talk.music === 'object') {
+                    this._enrichMusicTalk(talk, targetRoom);
+                }
+                if (talk.from && (talk.from.id || talk.from.name)) {
+                    const cid = this.colorRoomId(targetRoom);
+                    if (cid) {
+                        const c = this.colorBook.assign(cid, talk.from);
+                        talk.from.color = c;
+                        talk.color = c;
+                    }
+                }
+                this.ai.handleTalk(talk, targetRoom, { recordOnly: true })
+                    .catch(e => this.ai.logLine(`❌ 载入历史消息异常：${e.message}`));
+                known.add(id);
+                added++;
+            } catch (e) {
+                this.ai.logLine(`❌ 载入历史消息异常：${e.message}`);
+            }
+        }
+        if (added && !(opts && opts.silent)) this.emit('history', { count: added });
+        return added;
+    }
+
+    /** Socket 实时消息 */
+    handleSocketTalk(t) {
+        if (!t || (this.mode !== 'online' && this.mode !== 'half')) return;
+        if (DEBUG_SOCKET) {
+            this.ai.logLine(`🐞 WS new-talk id=${t.id || '(无)'} type=${t.type} time=${t.time} from=${t.from ? t.from.name : ''} baseline=${this.needTalkBaseline} seen=${t.id ? this.seenTalkIds.has(t.id) : false}`);
+        }
+        if (this.needTalkBaseline) {
+            // 基线期间不要一律丢弃：只丢“进房前”的历史消息。
+            const tm = Number(t.time) || 0;
+            if (!tm || tm <= this.joinBaselineTime) {
+                if (t.id) this.rememberTalkId(t.id);
+                if (DEBUG_SOCKET) this.ai.logLine('🐞 WS new-talk 丢弃：进房前历史消息');
+                return;
+            }
+            if (this._historyGateActive()) { this._bufferLiveTalk(t); return; }
+        } else if (this._historyGateActive()) {
+            const tm = Number(t.time) || 0;
+            if (!tm || tm <= this.joinBaselineTime) {
+                if (t.id) this.rememberTalkId(t.id);
+                if (DEBUG_SOCKET) this.ai.logLine('🐞 WS new-talk 丢弃：进房前历史消息');
+                return;
+            }
+            this._bufferLiveTalk(t);
+            return;
+        }
+        this.processTalk(t, this.client.room);
+    }
+
+    /** Socket rewind 补发：首次进房时作为房间历史载入；短暂断线重连时按实时消息补收 */
+    handleSocketRewind(talks) {
+        if (!Array.isArray(talks) || !talks.length) return;
+        if (this.mode !== 'online' && this.mode !== 'half') return;
+        if (this._socketHistoryLoading) {
+            // 服务端会分多批推送 rewind；这里只累计、不逐批通知面板，rewind-done 时统一刷新
+            this._socketHistoryChunks++;
+            this._socketHistoryAdded += this._loadRoomHistory(talks, this.client.room, { silent: true });
+            return;
+        }
+        for (const t of talks) this.handleSocketTalk(t);
+    }
+
+    /** Socket 控制事件（被踢/房间消失/断线等） */
+    handleSocketControl(kind, data) {
+        if (kind === 'version-update') {
+            this.socketBlocked = true;
+            return;
+        }
+        if (kind === 'rewind-done') {
+            const wasHistory = this._socketHistoryLoading;
+            const added = this._socketHistoryAdded;
+            const chunks = this._socketHistoryChunks;
+            this._socketHistoryLoading = false;
+            this._socketHistoryAdded = 0;
+            this._socketHistoryChunks = 0;
+            if (wasHistory) {
+                const gate = this._histGate;
+                const curKey = this._roomBucketKey(this.client.room) || '';
+                if (gate && gate.done && gate.key === curKey) {
+                    // 历史门控已由超时兜底完成；晚到的补发不再重置面板，避免清掉已显示的新消息
+                    if (added) this.ai.logLine(`📥 实时连接补载房间历史消息 ${added} 条（已显示，未重复刷新）`);
+                } else if (gate && !gate.done && gate.key === curKey) {
+                    if (added) this.ai.logLine(`📥 实时连接补载房间历史消息 ${added} 条`);
+                    this._finalizeRoomHistory(gate, 'rewind-done');
+                } else if (added) {
+                    this.ai.logLine(`📥 实时连接补载房间历史消息 ${added} 条`);
+                    this.emit('history', { count: added });
+                } else if (chunks) {
+                    this.ai.logLine(`👀 实时连接历史补发（已存在或无可见消息，未重复记录）`);
+                }
+            }
+            this.pollState.failCount = 0;
+            return;
+        }
+        if (kind === 'leave' || kind === 'room-not-exist' || kind === 'not-in-any-room') {
+            const reason = data && (data.reason || data.message) ? `（${data.reason || data.message}）` : '';
+            this.ai.logLine(`🚪 实时连接通知：已离开房间${reason}，准备重进`);
+            try { this.socket.stop(); } catch { }
+            this.socketStartedRoomId = null;
+            this.client.room = null;
+            this.needTalkBaseline = true;
+            this.lastUsers = null;
+            this.presence.clear();
+            this.pollState.inRoom = false;
+            if (this.mode === 'online' || this.mode === 'half') this.pollState.status = 'yellow';
+            this.forceRejoin = true;   // 不等 60s 节流，尽快重新进房
+            this._wakeLoop();
+        }
+    }
+
+    /** 进入房间后启动/保持实时连接 */
+    ensureSocket(room) {
+        if (this.socketBlocked) return;
+        if (!room) {
+            if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+            return;
+        }
+        const roomId = room.roomId || room.id;
+        if (!roomId) return;
+        if (this.socket.running && this.socketStartedRoomId === roomId) return;
+        const newest = this._newestTalkTime(room);
+        this.joinBaselineTime = newest;   // 面板进房/换房时也建立“进房前”时间基线
+        this.socketStartedRoomId = roomId;
+        // 参照 drrr-bot-share：首次进房/换房时用 last_time=1 连接，让服务端 rewind 补发房间内最近的历史消息；
+        // 之后断线重连沿用已更新的 last_time，只补收离线期间的消息
+        this._socketHistoryLoading = true;
+        this.socket.start(roomId, 1);
+    }
+
+    async pollOnce() {
+        if (this.mode !== 'online' && this.mode !== 'half') return;
+        // no-store：避免中间缓存把 room.talks 缓存住，导致轮询兜底拿到旧消息
+        const data = await this.client.roomJSON(true, { keepRoomOnHtml: true, timeoutMs: 12000 });
+        this.pollState.lastPollAt = Date.now();
+        this.pollState.failCount = 0;
+        this.pollState.lastError = '';
+        this.roomHtmlFailures = 0;
+
+        const room = data.room;
+        this.pollState.inRoom = !!room;
+        if (!room) {
+            this.pollState.status = 'yellow';
+            // 不在房间时停止实时连接
+            if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+            return; // 不在房间（被踢/离开/还没进）
+        }
+        if (this.mode !== 'online' && this.mode !== 'half') return;
+        this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
+
+        const roomId = this.roomKey(room);
+        // 轮询发现已处于另一个房间（如被换房/房间重建）：切换记录分桶并插入醒目的房间分隔
+        if (this.client.room) {
+            if (this.activeRoomKey !== roomId) this._activateRoomBucket(room, { announce: true, switched: true });
+            else if ((room.name || '') !== this.activeRoomName) this._activateRoomBucket(room, { announce: false });
+        }
+
+        // ---- 收集本轮新 talk（id 为十六进制字符串，Set 去重）；按服务器时间升序处理，保证与网页端顺序一致 ----
+        const talks = room.talks || [];
+        const fresh = [];
+        const gating = this._historyGateActive();
+        for (const t of talks) {
+            if (!t.id) continue;
+            if (this.seenTalkIds.has(t.id)) continue;
+            if (gating) {
+                const tm = Number(t.time) || 0;
+                if (!tm || tm <= this.joinBaselineTime) { this.rememberTalkId(t.id); continue; }
+                this._bufferLiveTalk(t);
+            } else if (!this.needTalkBaseline) {
+                fresh.push(t);
+            }
+        }
+        fresh.sort((a, b) => ((Number(a.time) || 0) - (Number(b.time) || 0)));
+
+        // ---- 用户列表与名字颜色（同主色后来者用同色相变体；按账号+房间持久化） ----
+        const users = room.users || [];
+        if (this.client.profile) {
+            this.client.profile.color = this.colorBook.assign(roomId, this.client.profile);
+        }
+        for (const u of users) this.colorBook.assign(roomId, u);
+        if (room.host) room.host.color = this.colorBook.assign(roomId, room.host);
+        let joinLeaveEvents = [];
+        if (!this.needTalkBaseline && !gating && this.lastUsers) {
+            joinLeaveEvents = this.diffUsers(this.lastUsers, users);
+        }
+        this.lastUsers = users;
+
+        // ---- 黑名单兜底：房主时把名单内仍在房间里的人封掉（仅在线模式执行） ----
+        if (this.mode === 'online') this.ai.enforceBanlist(room);
+
+        // 首次进入房间 / 重新进房：直接把房间内已有消息载入聊天记录与面板（只记录，不触发 AI / 指令）
+        if (this.needTalkBaseline) {
+            this.needTalkBaseline = false;
+            const loaded = this._loadRoomHistory(talks, room);
+            for (const t of talks) if (t && t.id) this.rememberTalkId(t.id);
+            if (loaded) {
+                this.ai.logLine(`📥 已进入房间，直接载入房间内已有消息 ${loaded} 条`);
+            } else {
+                this.ai.logLine(`👀 已建立消息基线（跳过 ${talks.length} 条已有事件，监听启动）`);
+            }
+        } else {
+            // talk 事件（消息/私聊/管理操作等）
+            for (const t of fresh) {
+                if (this.mode !== 'online' && this.mode !== 'half') break;
+                this.processTalk(t, room);
+            }
+            // 差分出的 join/leave（若服务端 join/leave talk 已处理过，这里会去重跳过）
+            for (const ev of joinLeaveEvents) {
+                if (this.mode !== 'online' && this.mode !== 'half') break;
+                if (this.presence.isDuplicate(ev.kind, ev.user)) {
+                    if (DEBUG_SOCKET) this.ai.logLine(`🐞 差分事件丢弃：重复 ${ev.kind} ${ev.user.name}`);
+                    continue;
+                }
+                this.presence.mark(ev.kind, ev.user);
+                const talk = {
+                    id: 'diff-' + ev.kind + '-' + ev.user.id + '-' + Date.now(),
+                    type: ev.kind,
+                    message: ev.kind === 'join'
+                        ? `👉 ${ev.user.name} 加入了房间`
+                        : `👈 ${ev.user.name} 离开了房间`,
+                    from: {
+                        id: ev.user.id, name: ev.user.name, icon: ev.user.icon,
+                        tripcode: ev.user.tripcode || '', device: ev.user.device || '',
+                        color: this.colorBook.assign(roomId, ev.user)
+                    },
+                    to: '', secret: false, loudness: null,
+                    time: Date.now(),
+                    self: false
+                };
+                this.emit('talk', talk);
+                this.ai.handleTalk(talk, room, { recordOnly: this.mode === 'half' }).catch(e => this.ai.logLine(`❌ 事件处理异常：${e.message}`));
+            }
+        }
+
+        // 定时任务（定时播报独立于 AI 开关，bot 与聊天账号都执行；日结/日记提醒仅 bot；仅在线模式触发）
+        if (this.mode === 'online') {
+            this.ai.checkHourlyBroadcast();
+            if (this.type === 'bot') {
+                this.ai.checkDailySummary();
+                this.ai.checkMissingDiariesIfDue();
+            }
+        }
+
+        // 房间/成员/NP 变化时推送状态
+        const sig = JSON.stringify([
+            room.name, room.total, room.limit, room.description || '', room.host && room.host.id,
+            (users || []).map(u => [u.id, u.name, u.icon, u.device || '']),
+            (room.talks && room.talks.length) || 0,
+            (room.np || room.music) ? [(room.np || room.music).id, (room.np || room.music).name, (room.np || room.music).playURL, (room.np || room.music).url, (room.np || room.music).time, (room.np || room.music).duration] : null
+        ]);
+        if (sig !== this.lastStateSig) {
+            this.lastStateSig = sig;
+            this.pushState();
+        }
+
+        // NP 变化：同步广播账号列表（带 np），并校准同房间其它账号的 np，避免不同账号歌曲不同步
+        const npNow = room.np || room.music || null;
+        const npSig = npSigOf(npNow);
+        if (npSig !== this.lastNpSig) {
+            this.lastNpSig = npSig;
+            if (npNow) this._recordNpHistory(npNow);
+            const rid = this.colorRoomId(room);
+            if (this.manager && rid) this.manager.syncRoomNp(rid);
+            if (this.manager) this.manager.accountsChanged();
+        }
+
+        // 维持实时连接（长连接在线判定 + 消息实时推送）
+        this.ensureSocket(room);
+    }
+
+    // ---------------- 登录 / 进房（在线与挂起共用） ----------------
+    /** 同一账号同时只解一次登录 PoW；自动重试与手动进房共用同一个 Promise */
+    _loginShared(priority) {
+        // 手动进房触发的登录可以把排队中的自动登录提升优先级（在真正分配 PoW 名额时才取值）
+        if (priority) this._loginPriority = Math.max(this._loginPriority || 0, priority);
+        if (this._loginInFlight) return this._loginInFlight;
+        const p = (async () => {
+            await this.client.login({ priority: () => this._loginPriority || 2 });
+            this.pollState.loggedIn = true;
+            this.loginBlockedUntil = 0;
+            // 重登得到新会话，旧实时连接需要关闭
+            if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+            this.lastStateSig = '';
+            this.pushState();
+        })();
+        this._loginInFlight = p;
+        const clear = () => {
+            if (this._loginInFlight === p) {
+                this._loginInFlight = null;
+                this._loginPriority = 0;
+            }
+        };
+        p.then(clear, clear);
+        return p;
+    }
+
+    async _ensureLoggedIn() {
+        if (this.client.profile && this.client.sessionValid) return true;
+        const accName = String((this.cfg.account || {}).name || '').trim();
+        if (!accName || accName.length > 10) {
+            if (Date.now() - this._lastConfigWarnAt > 30000) {
+                this._lastConfigWarnAt = Date.now();
+                this.ai.logLine('⏳ 等待有效账号配置（用户名 ≤10 字符，可在面板「配置 → 账号」里填写并保存）');
+            }
+            return false;
+        }
+        if (Date.now() < this.loginBlockedUntil) return false;
+        try {
+            await this._loginShared();
+            return true;
+        } catch (e) {
+            this.pollState.loggedIn = false;
+            this.loginBlockedUntil = Date.now() + 60000;
+            this.ai.logLine(`❌ 登录失败：${e.message} —— 60 秒后重试`);
+            return false;
+        }
+    }
+
+    async _ensureInRoom() {
+        if (this.client.currentRoom) return true;
+        if (this._joinInFlight) return false;   // 手动/自动进房正在求解 PoW，不重复发起
+        // 恢复会话后先问一下服务器：可能仍然在房间里（避免白白重新解进房 PoW）
+        if (this.client.sessionValid && this.client.jar.hasSession()
+            && Date.now() - (this._lastRoomCheckAt || 0) > 30000) {
+            this._lastRoomCheckAt = Date.now();
+            try {
+                const st = await this.client.roomJSON(true, { keepRoomOnHtml: true });
+                if (st && st.room) {
+                    this._afterEnterRoom();
+                    this.pollState.loggedIn = true;
+                    return true;
+                }
+            } catch (e) {
+                if (/ROOM_HTML/.test((e && e.code) || '')) {
+                    this.roomHtmlFailures++;
+                    if (this.roomHtmlFailures >= 3) this.client.sessionValid = false;
+                }
+            }
+        }
+        const roomCfg = this.cfg.room || {};
+        const hasTarget = !!(roomCfg.id || roomCfg.name || roomCfg.autoJoinFirstRoom);
+        const shouldAttempt = hasTarget && (!this.joinAttemptedOnce || roomCfg.autoRejoin !== false);
+        const joinGapMs = this.forceRejoin ? 5000 : 60000;
+        if (!shouldAttempt || Date.now() - this.lastJoinAttempt <= joinGapMs) return false;
+        this.lastJoinAttempt = Date.now();
+        if (this.forceRejoin) this.forceRejoin = false;
+        try {
+            if (await this.joinConfiguredRoom()) {
+                this.joinAttemptedOnce = true;
+                return true;
+            }
+        } catch (e) {
+            if (e.code === 'POW_PREEMPTED') {
+                // 被手动进房抢占线程：不算失败，稍后自动重试（不冷却 60 秒）
+                this.ai.logLine('⏸ 自动进房 PoW 被手动进房抢占，稍后自动重试');
+                this.lastJoinAttempt = 0;
+                return false;
+            }
+            this.ai.logLine(`❌ 进房失败：${e.message}`);
+            if (e.code === 'JOIN_REJECTED' && /相同名称|同名/.test(e.message || '')) {
+                // 同名残留：断开旧实时连接，5 秒后快速重试（不干等 60 秒）
+                if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+                this.forceRejoin = true;
+            }
+            if (/LOUNGE_HTML/.test(e.code || '') || /401|403/.test(e.message || '')) {
+                this.client.sessionValid = false;
+            }
+        }
+        return false;
+    }
+
+    // ---------------- 在线 / 半静默的一步（半静默只记录不触发 AI） ----------------
+    _isActive() { return this.mode === 'online' || this.mode === 'half'; }
+
+    async _onlineStep() {
+        if (!this._isActive()) return;
+        // 1) 确保登录
+        if (!this.client.profile || !this.client.sessionValid) {
+            const ok = await this._ensureLoggedIn();
+            if (!ok) return;
+        }
+        if (!this._isActive()) return;
+        // 2) 确保在房间
+        if (!this.client.currentRoom) {
+            await this._ensureInRoom();
+        }
+        if (!this._isActive()) return;
+        // 3) 轮询一次
+        await this.pollOnce();
+    }
+
+    _handleLoopError(e) {
+        this.pollState.failCount++;
+        this.pollState.lastError = e && e.message ? e.message : String(e);
+        if (/ROOM_HTML|LOUNGE_HTML/.test((e && e.code) || '')) {
+            this.roomHtmlFailures++;
+            if (this.roomHtmlFailures < 3) {
+                // 单次 HTML 错误页不代表会话失效；连续 3 次仍异常才重登。
+                this.ai.logLine(`⚠️ ${e.message}（第 ${this.roomHtmlFailures}/3 次，保留会话继续监听）`);
+            } else {
+                this.roomHtmlFailures = 0;
+                this.client.sessionValid = false;
+                this.client.room = null;
+                this.needTalkBaseline = true;
+                this.lastUsers = null;
+                this.presence.clear();
+                this.ai.logLine(`⚠️ ${e.message} —— 连续 3 次异常，将自动重新登录并回到房间`);
+            }
+        } else if (/ROOM_HTTP|LOUNGE_HTTP/.test((e && e.code) || '') && /HTTP\s+(401|403)\b/.test((e && e.message) || '')) {
+            // 登录会话过期/失效：DRRR 直接返回 401；以前只记为轮询失败不会重登，账号会一直 401（大厅也读不了）
+            this.client.sessionValid = false;
+            this.client.room = null;
+            this.needTalkBaseline = true;
+            this.lastUsers = null;
+            this.presence.clear();
+            this.roomHtmlFailures = 0;
+            this.ai.logLine(`🔐 ${e.message} —— 登录会话已失效，将自动重新登录`);
+        } else if (this.pollState.failCount === 1 || this.pollState.failCount % 15 === 0) {
+            this.ai.logLine(`⚠️ 轮询失败(${this.pollState.failCount})：${this.pollState.lastError}`);
+        }
+        this.pollState.status = 'red';
+    }
+
+    async _runLoop() {
+        while (!this.stopped) {
+            if (this.mode === 'offline' || this.mode === 'full') {
+                await this._sleep(1000);
+                continue;
+            }
+            // online / half 都保持登录、在房、轮询与实时连接；半静默在 handleTalk 内只记录不触发 AI
+            try { await this._onlineStep(); }
+            catch (e) { this._handleLoopError(e); }
+            if (this.mode !== 'online' && this.mode !== 'half') continue;
+            const backoff = Math.min(4, Math.max(1, this.pollState.failCount));
+            await this._sleep((this.pollState.pollIntervalMs || 5000) * backoff);
+        }
+    }
+
+    /** 历史消息发送者没有颜色时，按头像主色补分配（持久化到 colors.json，重进/重启一致） */
+    _mapLogEntry(l, idx, roomId) {
+        const entry = mapLogEntry(l, idx);
+        const from = entry.from;
+        if (from && (from.id || from.name) && from.name !== '系统') {
+            const rid = roomId !== undefined && roomId !== null ? String(roomId) : this.colorRoomId();
+            if (rid) {
+                const c = this.colorBook.assign(rid, from);
+                entry.from = { ...from, color: c };
+                entry.color = c;
+            } else {
+                // 尚未进房时只做展示色，不写进任何房间的持久化颜色表
+                const fallback = from.color || (from.icon ? iconBaseColor(from.icon) : '');
+                if (fallback) {
+                    entry.from = { ...from, color: fallback };
+                    entry.color = fallback;
+                }
+            }
+        }
+        return entry;
+    }
+
+    // ---------------- 快照 / 历史 / 导出 ----------------
+    formatLogEntry(l, idx) { return this._mapLogEntry(l, idx); }
+
+    /** 按房间键取日志桶（不传 = 当前活跃房间）；找不到返回 null */
+    _resolveHistoryBucket(roomKey) {
+        const key = roomKey ? String(roomKey) : '';
+        if (!key || key === this.activeRoomKey) {
+            return { key: this.activeRoomKey, logs: this.ai.chatLogs || [], name: this.activeRoomName || '' };
+        }
+        let meta = this.chatIndex.rooms[key];
+        if (!meta) return null;
+        let arr = this.roomLogs.get(key);
+        if (!arr) {
+            arr = loadJSONFile(path.join(this.chatDir, meta.file || roomLogFileName(key)), []);
+            if (!Array.isArray(arr)) arr = [];
+            this.roomLogs.set(key, arr);
+        }
+        return { key, logs: arr, name: meta.name || meta.id || key };
+    }
+
+    recentHistory(limit = 120) {
+        const logs = this.ai.chatLogs || [];
+        const start = Math.max(0, logs.length - limit);
+        const roomId = this.colorRoomId();
+        return logs.slice(start).map((l, i) => this._mapLogEntry(l, start + i, roomId));
+    }
+
+    getHistory({ beforeTs = 0, before = null, limit = 100, room = '' } = {}) {
+        const bucket = this._resolveHistoryBucket(room);
+        const logs = bucket ? bucket.logs : [];
+        const lim = Math.max(1, Math.min(500, Number(limit) || 100));
+        const total = logs.length;
+        const hasCursor = before !== null && before !== undefined && before !== '' && Number.isFinite(Number(before));
+        let start, end;
+        if (hasCursor) {
+            // 索引游标：稳定、不受同一毫秒多条记录影响
+            end = Math.max(0, Math.min(total, Math.floor(Number(before))));
+            start = Math.max(0, end - lim);
+        } else if (Number(beforeTs) > 0) {
+            // 兼容旧的时间游标
+            let idx = -1;
+            for (let i = total - 1; i >= 0; i--) {
+                if ((Number(logs[i] && logs[i].ts) || 0) < Number(beforeTs)) { idx = i; break; }
+            }
+            if (idx < 0) return { items: [], hasMore: false, oldestTs: 0, beforeIdx: 0, total, room: bucket ? bucket.key : '' };
+            end = idx + 1;
+            start = Math.max(0, end - lim);
+        } else {
+            end = total;
+            start = Math.max(0, total - lim);
+        }
+        const out = [];
+        const roomId = bucket && bucket.key ? bucket.key : this.colorRoomId();
+        for (let i = start; i < end; i++) out.push(this._mapLogEntry(logs[i], i, roomId));
+        const hasMore = start > 0 && out.length > 0;
+        return { items: out, hasMore, oldestTs: out.length ? out[0].ts : 0, beforeIdx: start, total, room: bucket ? bucket.key : '' };
+    }
+
+    exportText(roomKey = '') {
+        const bucket = this._resolveHistoryBucket(roomKey);
+        const logs = bucket ? bucket.logs : [];
+        const lines = [];
+        let prevDay = '';
+        for (const l of logs) {
+            const content = String((l && l.content) || '');
+            let row;
+            if (!l) row = content;
+            else {
+                const dayKey = dayKeyOfLog(l);
+                if (dayKey && dayKey !== prevDay) {
+                    lines.push(`---------- ${fmtDayKeyCN(dayKey) || dayKey} ----------`);
+                    prevDay = dayKey;
+                }
+                const time = l.time || (l.ts ? new Date(l.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '');
+                const who = (l.from && l.from.name) || '系统';
+                const raw = rawLogMessage(l);
+                const display = formatLogMessage(l);
+                if (display === raw && content) row = content;   // 普通消息/已经可读的记录原样导出
+                else {
+                    const body = String(display || '').replace(/\n+/g, ' ').trim();
+                    const m = content.match(/^(\[[^\]]*\]\s*[^:：]*[:：]\s?)/);
+                    if (m) row = m[1] + body;
+                    else row = `[${time}] ${who}: ${body}`;
+                }
+            }
+            lines.push(row);
+        }
+        const roomLabel = bucket && bucket.name ? ` · ${bucket.name}` : '';
+        return `=== Denpara 聊天日志（${this.label}${roomLabel}） ===\n${new Date().toLocaleString()}\n\n` + lines.join('\n');
+    }
+
+    /**
+     * 查看器格式导出：JSON，含头像颜色 / 名字 / Tripcode / 设备 / 时间 / 消息类型 / 私聊 / 轻言轻语 / 系统事件
+     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由临时聊天记录查看器（temp-log-viewer.js）直接导入
+     */
+    exportRich(roomKey = '') {
+        const bucket = this._resolveHistoryBucket(roomKey);
+        const logs = bucket ? bucket.logs : [];
+        const rid = bucket && bucket.key ? String(bucket.key) : this.colorRoomId();
+        const out = [];
+        const dateSeparators = [];
+        let prevDay = '';
+        for (let i = 0; i < logs.length; i++) {
+            const l = logs[i];
+            if (!l) continue;
+            const m = this._mapLogEntry(l, i, rid);
+            const dayKey = dayKeyOfLog(l) || (m.ts ? dayKeyOfLog(m) : '');
+            if (dayKey && dayKey !== prevDay) {
+                dateSeparators.push({ date: dayKey, label: fmtDayKeyCN(dayKey) || dayKey, beforeIndex: out.length });
+                prevDay = dayKey;
+            }
+            const from = m.from && (m.from.id || m.from.name) ? {
+                id: m.from.id || '',
+                name: m.from.name || '',
+                icon: m.from.icon || '',
+                tripcode: m.from.tripcode || '',
+                device: m.from.device || m.device || '',
+                color: m.from.color || m.color || ''
+            } : null;
+            const e = {
+                ts: m.ts || 0,
+                date: m.date || '',
+                dateKey: dayKey || '',
+                time: m.time || '',
+                type: m.type || 'message',
+                from,
+                message: m.message != null ? m.message : '',
+                self: !!m.self,
+                device: m.device || (from && from.device) || ''
+            };
+            if (m.to) e.to = m.to;
+            if (m.toName) e.toName = m.toName;
+            if (m.secret) e.secret = true;
+            if (m.loudness !== undefined && m.loudness !== null) e.loudness = m.loudness;
+            if (m.url) e.url = m.url;
+            if (m.music) e.music = m.music;
+            if (m.playlist) e.playlist = m.playlist;
+            out.push(e);
+        }
+        return {
+            format: 'drrr-chatlog-v1',
+            app: 'Denpara',
+            account: this.label || this.id || '',
+            roomName: (bucket && bucket.name) || '',
+            roomKey: (bucket && bucket.key) || '',
+            exportedAt: Date.now(),
+            count: out.length,
+            dateSeparators,
+            logs: out
+        };
+    }
+
+    snapshot() {
+        const st = this.pollState;
+        const room = this.client.room;
+        const aiCfg = this.cfg.ai || {};
+        const roomId = room ? this.roomKey(room) : '';
+        const colors = roomId ? this.colorBook.roomColors(roomId) : { byId: {}, byName: {} };
+        const profile = this.client.profile ? {
+            ...this.client.profile,
+            color: roomId ? this.colorBook.assign(roomId, this.client.profile) : (this.client.profile.color || '')
+        } : null;
+        const host = (room && room.host) ? {
+            ...room.host,
+            room_id: room.host.room_id || room.host.roomId || '',
+            color: this.colorBook.assign(roomId, room.host)
+        } : null;
+        const users = ((room && room.users) || []).map(u => ({
+            id: u.id, name: u.name, icon: u.icon, tripcode: u.tripcode || '',
+            device: u.device || '',
+            room_id: u.room_id || u.roomId || '',
+            color: this.colorBook.assign(roomId, u)
+        }));
+        const rootClient = this.rootConfig.client || {};
+        const isBot = this.type === 'bot';
+        const maskKey = (k) => (k ? '••••' + String(k).slice(-4) : '');
+        const aiSnap = isBot ? {
+            type: 'bot',
+            enabled: !!aiCfg.enabled,
+            autoSend: aiCfg.autoSend !== false,
+            meMode: aiCfg.meMode !== false,
+            model: aiCfg.model || '',
+            apiKey: maskKey(aiCfg.apiKey),
+            ais: (Array.isArray(aiCfg.ais) ? aiCfg.ais : []).map(a => ({
+                ...a,
+                provider: { ...(a.provider || {}), apiKey: maskKey(a.provider && a.provider.apiKey) }
+            })),
+            masterTripcode: aiCfg.masterTripcode || '',
+            nicknames: Array.isArray(aiCfg.nicknames) ? aiCfg.nicknames.slice() : [],
+            trigger: aiCfg.trigger || {},
+            mentionOnly: aiCfg.mentionOnly === true,
+            replyOnly: aiCfg.replyOnly === true,
+            cooldownSec: Number(aiCfg.cooldownSec) || 0,
+            globalCooldownSec: Number(aiCfg.globalCooldownSec) || 0,
+            contextMessages: Number(aiCfg.contextMessages ?? 10),
+            maxReplyChars: Number(aiCfg.maxReplyChars ?? 200),
+            ignoreStaleSec: Number(aiCfg.ignoreStaleSec) || 0,
+            ignoreBots: aiCfg.ignoreBots === true,
+            ignoreDM: aiCfg.ignoreDM === true,
+            toggles: aiCfg.toggles || {},
+            hourlyIntervalMin: aiCfg.hourlyIntervalMin || 30,
+            hourlyMode: aiCfg.hourlyMode || 'fixed',
+            hourlyJitterMin: Number(aiCfg.hourlyJitterMin ?? 2),
+            hourlyMessages: Array.isArray(aiCfg.hourlyMessages) ? aiCfg.hourlyMessages.slice() : [],
+            interjectChance: aiCfg.interjectChance,
+            interjectAdaptive: aiCfg.interjectAdaptive !== false,
+            persona: aiCfg.persona || '',
+            prompts: aiCfg.prompts || {},
+            bannedWords: aiCfg.bannedWords || '',
+            apiBase: aiCfg.apiBase || '',
+            diaryTime: aiCfg.diaryTime || '23:57'
+        } : {
+            type: 'chat',
+            enabled: false,
+            autoSend: false,
+            meMode: aiCfg.meMode === true,
+            apiKey: '',
+            model: '',
+            masterTripcode: '',
+            nicknames: [],
+            toggles: { hourly: !!(aiCfg.toggles && aiCfg.toggles.hourly) },
+            hourlyIntervalMin: aiCfg.hourlyIntervalMin || 30,
+            hourlyMode: aiCfg.hourlyMode || 'fixed',
+            hourlyJitterMin: Number(aiCfg.hourlyJitterMin ?? 2),
+            hourlyMessages: Array.isArray(aiCfg.hourlyMessages) ? aiCfg.hourlyMessages.slice() : [],
+            prompts: {},
+            bannedWords: '',
+            persona: '',
+            diaryTime: ''
+        };
+        return {
+            id: this.id,
+            type: this.type,
+            label: this.label,
+            mode: this.mode,
+            profile,
+            loggedIn: st.loggedIn,
+            inRoom: !!room,
+            room: room ? {
+                id: roomId,
+                name: room.name,
+                description: room.description || '',
+                host,
+                total: room.total,
+                limit: room.limit,
+                np: room.np || room.music || null,
+                users,
+                selfIsHost: !!(room.host && this.client.profile && room.host.id === this.client.profile.id),
+                // DRRR 原版房间设置（房主面板同步显示）
+                djMode: !!(room.djMode ?? room.dj_mode),
+                knockLimited: !!(room.knockLimited ?? room.knock_limit ?? room.knockLimit),
+                musicFullMode: !!(room.musicFullMode ?? room.music_full_mode)
+            } : null,
+            colors,
+            ai: aiSnap,
+            music: {
+                autoPlay: this.music ? this.music.cfg.autoPlay !== false : true,
+                directMode: this.music ? this.music.cfg.directMode !== false : true,
+                fm: this.music ? this.music.fmStatus : { enabled: false, seed: null, played: 0 },
+                np: (room && (room.np || room.music)) || null,
+                favorites: this.musicFavorites.slice(0, 100),
+                history: this.musicHistory.slice(0, 100)
+            },
+            account: {
+                id: this.id,
+                name: (this.cfg.account || {}).name || '',
+                label: this.label,
+                type: this.type,
+                icon: (this.cfg.account || {}).icon || 'kanra',
+                language: (this.cfg.account || {}).language || 'zh-CN',
+                device: (this.cfg.account || {}).device || 'desktop',
+                hasTripcode: !!(this.cfg.account || {}).tripcode
+            },
+            targetRoom: {
+                id: (this.cfg.room || {}).id || '',
+                name: (this.cfg.room || {}).name || '',
+                autoJoinFirstRoom: !!(this.cfg.room || {}).autoJoinFirstRoom,
+                autoRejoin: (this.cfg.room || {}).autoRejoin !== false
+            },
+            banlist: this.ai.banlist ? this.ai.banlist.snapshot() : { names: [], ids: [], lines: [], count: 0 },
+            whitelist: Array.isArray(this.cfg.whitelist) ? this.cfg.whitelist : [],
+            memory: {
+                historyLen: ((this.ai._mem && this.ai._mem.history) || []).length,
+                summaryLen: ((this.ai._mem && this.ai._mem.summary) || '').length,
+                profilesCount: Object.keys((this.ai._mem && this.ai._mem.profiles) || {}).length,
+                mood: (this.ai._mem && this.ai._mem.mood) || '平静'
+            },
+            poll: {
+                ...st,
+                mode: this.mode,
+                loggedIn: !!(this.client.profile && this.client.sessionValid),
+                inRoom: !!room,
+                socketRunning: !!(this.socket && this.socket.running),
+                accountId: this.id
+            },
+            client: {
+                pollIntervalMs: Number(rootClient.pollIntervalMs) || 2000,
+                panelPort: Number(rootClient.panelPort) || 5151,
+                panelHost: rootClient.panelHost || '127.0.0.1',
+                syncListen: rootClient.syncListen !== false,
+                soundEffects: rootClient.soundEffects !== false
+            },
+            historyCount: (this.ai.chatLogs || []).length,
+            background: normalizeBackground(this.cfg.background),
+            avatarPalette: normalizeAvatarPalette(this.cfg.avatarPalette),
+            unread: this.unread || 0,
+            thought: this.ai.thought
+        };
+    }
+}
+
+// ============================================================================
+// AccountManager
+// ============================================================================
+class AccountManager {
+    /**
+     * @param {{rootDir?:string, dataDir?:string}} [opts]
+     */
+    constructor(opts = {}) {
+        this.rootDir = opts.rootDir || ROOT_DIR;
+        this.dataDir = opts.dataDir || path.join(this.rootDir, 'data');
+        this.accountsDir = path.join(this.dataDir, 'accounts');
+        this.configFile = path.join(this.rootDir, 'config.json');
+        this.config = defaultRootConfig();
+        this.runtimes = new Map();
+        this.musicShares = new Map();   // 跨账号点歌分享信息（用于补全歌名/歌手）
+        this.panel = null;
+        this._loaded = false;
+    }
+
+    accountDataDir(id) { return path.join(this.accountsDir, String(id).replace(/[^a-zA-Z0-9_-]/g, '_')); }
+
+    /** 加载配置（必要时把旧单账号 config.json + data/* 迁移到多账号结构） */
+    load() {
+        if (this._loaded) return this.config;
+        ensureDir(this.accountsDir);
+        const raw = loadJSONFile(this.configFile, null);
+        if (raw && Array.isArray(raw.accounts)) {
+            this.config = this._normalizeRoot(raw);
+            // 规范化可能迁移了旧字段（如仅回复名单合并、旧版单条播报提示词迁移），立即写回
+            this.saveConfig();
+        } else if (raw && (raw.account || raw.ai || raw.room)) {
+            this.config = this._migrateLegacy(raw);
+        } else {
+            this.config = defaultRootConfig();
+            // 全新安装：先给一个默认 bot 账号，方便面板填写
+            const acc = defaultBotAccount(makeId('acc'));
+            this.config.accounts.push(acc);
+            this.saveConfig();
+        }
+        this._loaded = true;
+        return this.config;
+    }
+
+    _normalizeRoot(raw) {
+        const root = deepMerge(defaultRootConfig(), raw);
+        root.version = 2;
+        root.accounts = (Array.isArray(root.accounts) ? root.accounts : [])
+            .filter(a => a && typeof a === 'object')
+            .map(a => {
+                if (!a.id) a.id = makeId('acc');
+                return normalizeAccountConfig(a);
+            });
+        // id 去重
+        const seen = new Set();
+        for (const a of root.accounts) {
+            while (seen.has(a.id)) a.id = makeId('acc');
+            seen.add(a.id);
+        }
+        return root;
+    }
+
+    _migrateLegacy(raw) {
+        const root = defaultRootConfig();
+        root.client = deepMerge(root.client, raw.client || {});
+        const id = 'main';
+        const acc = normalizeAccountConfig({
+            id,
+            type: 'bot',
+            label: (raw.account && raw.account.name) || '主账号',
+            account: raw.account || {},
+            room: raw.room || {},
+            ai: raw.ai || {},
+            music: raw.music || {}
+        });
+        root.accounts.push(acc);
+        // 备份旧配置（如尚未备份）
+        try {
+            const bak = path.join(this.rootDir, 'config.v1.bak.json');
+            if (fs.existsSync(this.configFile) && !fs.existsSync(bak)) fs.copyFileSync(this.configFile, bak);
+        } catch { }
+        // 把旧 data/*.json 复制到账号独立目录（保留旧文件作备份）
+        const destDir = this.accountDataDir(id);
+        ensureDir(destDir);
+        for (const f of LEGACY_DATA_FILES) copyIfMissing(path.join(this.dataDir, f), path.join(destDir, f));
+        this.config = root;
+        this.saveConfig();
+        return root;
+    }
+
+    saveConfig() {
+        try {
+            return saveJSONFile(this.configFile, this.config);
+        } catch (e) {
+            console.error('[accounts] 保存配置失败：' + e.message);
+            return false;
+        }
+    }
+
+    setPanel(panel) { this.panel = panel; }
+
+    broadcast(accountId, event, data) {
+        if (this.panel) this.panel.broadcast(accountId, event, data);
+    }
+
+    pushState(accountId) {
+        const rt = this.runtimes.get(accountId);
+        if (rt && this.panel) this.panel.broadcast(accountId, 'state', rt.snapshot());
+    }
+
+    accountsChanged() {
+        if (this.panel) this.panel.broadcastAll('accounts', this.listAccounts());
+    }
+
+    listAccounts() {
+        return this.config.accounts.map(a => {
+            const rt = this.runtimes.get(a.id);
+            const room = rt && rt.client ? rt.client.room : null;
+            const bg = normalizeBackground(a.background);
+            const npRaw = room ? (room.np || room.music || null) : null;
+            return {
+                id: a.id,
+                type: a.type || 'bot',
+                label: a.label || a.account.name || a.id,
+                name: a.account.name || '',
+                icon: a.account.icon || 'kanra',
+                mode: rt ? rt.mode : 'online',
+                loggedIn: !!(rt && rt.client.profile && rt.client.sessionValid),
+                inRoom: !!(rt && rt.client.room),
+                roomId: rt && room ? rt.roomKey(room) : '',
+                roomName: room ? (room.name || '') : '',
+                unread: rt ? (rt.unread || 0) : 0,
+                background: bg,
+                avatarPalette: normalizeAvatarPalette(a.avatarPalette),
+                np: npRaw,
+                status: rt ? rt.pollState.status : 'gray'
+            };
+        });
+    }
+
+    /** 调整左侧账号顺序（持久化到 config.json） */
+    reorderAccounts(ids) {
+        const list = Array.isArray(ids) ? ids.map(String) : [];
+        const byId = new Map(this.config.accounts.map(a => [a.id, a]));
+        const next = [];
+        for (const id of list) {
+            const acc = byId.get(id);
+            if (acc && !next.includes(acc)) next.push(acc);
+        }
+        for (const acc of this.config.accounts) if (!next.includes(acc)) next.push(acc);
+        this.config.accounts = next;
+        this.saveConfig();
+        this.accountsChanged();
+        return { ok: true, accounts: this.listAccounts() };
+    }
+
+    /** 清除某账号未读角标 */
+    markRead(id) {
+        const rt = this.runtimes.get(String(id || ''));
+        if (rt && rt.unread) {
+            rt.unread = 0;
+            this.accountsChanged();
+        }
+        return { ok: true, accounts: this.listAccounts() };
+    }
+
+    /** 设置账号聊天区背景（模式 1 颜色背景 + 模式 2 账号名文字可叠加） */
+    setBackground(id, bg) {
+        const cfg = this.getAccountConfig(String(id || ''));
+        if (!cfg) return { ok: false, error: '账号不存在' };
+        cfg.background = normalizeBackground(bg, cfg.background);
+        this.saveConfig();
+        this.accountsChanged();
+        this.pushState(cfg.id);
+        return { ok: true, background: cfg.background, accounts: this.listAccounts() };
+    }
+
+    /** 设置左侧账号头像配色预设（空 = 恢复默认配色「深海」） */
+    setAvatarPalette(id, paletteId) {
+        const cfg = this.getAccountConfig(String(id || ''));
+        if (!cfg) return { ok: false, error: '账号不存在' };
+        const raw = String(paletteId == null ? '' : paletteId).trim();
+        if (raw && !isAvatarPaletteId(raw)) return { ok: false, error: '未知头像配色' };
+        cfg.avatarPalette = raw;
+        this.saveConfig();
+        this.accountsChanged();
+        this.pushState(cfg.id);
+        return { ok: true, avatarPalette: cfg.avatarPalette, accounts: this.listAccounts() };
+    }
+
+    /** 同房间多账号 np 校准：同房各账号轮询时间不同会短暂出现新旧歌曲不一致，
+     *  这里取时间戳最新的 np 记录同步给同房间其它账号，保证状态与同步听都是同一首 */
+    syncRoomNp(roomId) {
+        const rid = String(roomId || '');
+        if (!rid) return;
+        const entries = [];
+        let best = null;
+        let bestTime = -1;
+        for (const rt of this.runtimes.values()) {
+            if (!rt || !rt.client || !rt.client.room) continue;
+            const room = rt.client.room;
+            if (String(rt.roomKey(room)) !== rid) continue;
+            const np = room.np || room.music || null;
+            entries.push({ rt, room, np });
+            const t = npTimeOf(np);
+            if (np && (t > bestTime || (!best && t >= bestTime))) { best = np; bestTime = t; }
+        }
+        if (!best) return;
+        const bestSig = npSigOf(best);
+        for (const e of entries) {
+            if (npSigOf(e.np) === bestSig) continue;
+            // 没有 np 或比最新记录更旧 → 采用最新；比最新还新则保留（应由它来校准别人）
+            if (e.np && npTimeOf(e.np) > bestTime) continue;
+            e.room.np = best;
+            e.rt.lastNpSig = bestSig;
+            try { e.rt.pushState(); } catch { /* 忽略 */ }
+        }
+    }
+
+    /** 记住某次成功点歌的完整信息（歌名 + 歌手），供同房间其它账号的分享文案补全 */
+    rememberMusicShare(roomId, song) {
+        if (!roomId || !song) return;
+        const name = String(song.name || '').trim();
+        if (!name) return;
+        const norm = normMusicName(name);
+        if (!norm) return;
+        const ttl = 30 * 60 * 1000;
+        const now = Date.now();
+        for (const [k, v] of this.musicShares) if (!v || now - (v.at || 0) > ttl) this.musicShares.delete(k);
+        const rec = {
+            id: song.id != null ? String(song.id) : '',
+            name,
+            artist: String(song.artist || '').trim(),
+            at: now
+        };
+        this.musicShares.set(String(roomId) + '|n|' + norm, rec);
+        if (rec.id) this.musicShares.set(String(roomId) + '|i|' + rec.id, rec);
+    }
+
+    /** 查找某房间的点歌分享信息：优先按归一化歌名（兼容 DRRR 只给歌名 / 已带歌手），再按 id */
+    findMusicShare(roomId, music) {
+        if (!roomId || !music || typeof music !== 'object') return null;
+        const ttl = 30 * 60 * 1000;
+        const now = Date.now();
+        const rid = String(roomId);
+        const name = String(music.name || music.song || music.title || '').trim();
+        let rec = null;
+        if (name) {
+            const direct = normMusicName(name);
+            rec = this.musicShares.get(rid + '|n|' + direct) || null;
+            if (!rec) {
+                const base = normMusicName(name.split(/\s+-\s+/)[0]);
+                if (base && base !== direct) rec = this.musicShares.get(rid + '|n|' + base) || null;
+            }
+        }
+        if (!rec && music.id != null) rec = this.musicShares.get(rid + '|i|' + String(music.id)) || null;
+        if (rec && now - (rec.at || 0) > ttl) return null;
+        return rec;
+    }
+
+    getRuntime(id) { return this.runtimes.get(id) || null; }
+
+    getAccountConfig(id) { return this.config.accounts.find(a => a.id === id) || null; }
+
+    /** 创建全部运行时（不启动循环） */
+    initRuntimes() {
+        for (const acc of this.config.accounts) this._createRuntime(acc);
+    }
+
+    _createRuntime(acc) {
+        const rt = new AccountRuntime({
+            manager: this,
+            cfg: acc,
+            rootConfig: this.config,
+            dataDir: this.accountDataDir(acc.id)
+        });
+        this.runtimes.set(acc.id, rt);
+        return rt;
+    }
+
+    startAll() {
+        for (const rt of this.runtimes.values()) rt.start();
+    }
+
+    /** 添加账号（type: bot | chat） */
+    addAccount(data = {}) {
+        const type = data.type === 'chat' ? 'chat' : 'bot';
+        const defaults = type === 'chat' ? defaultChatAccount('') : defaultBotAccount('');
+        const id = data.id && !this.getAccountConfig(String(data.id)) ? String(data.id) : makeId(type === 'chat' ? 'chat' : 'acc');
+        const merged = deepMerge(defaults, {
+            id,
+            type,
+            label: data.label || data.name || '',
+            account: data.account || {},
+            room: data.room || {},
+            ai: data.ai || {},
+            music: data.music || {}
+        });
+        const acc = normalizeAccountConfig(merged);
+        acc.id = id;
+        // 新账号用空 API Key（除非显式传入）
+        if (type === 'bot' && acc.ai && (!data.ai || !data.ai.apiKey)) acc.ai.apiKey = '';
+        if (!acc.label) acc.label = acc.account.name || (type === 'chat' ? '聊天账号' : 'AI 账号');
+        this.config.accounts.push(acc);
+        this.saveConfig();
+        const rt = this._createRuntime(acc);
+        rt.start();
+        this.accountsChanged();
+        this.pushState(acc.id);
+        return acc;
+    }
+
+    /** 删除账号（保留磁盘上的数据目录作为备份；至少保留一个账号） */
+    removeAccount(id) {
+        if (this.config.accounts.length <= 1) return { ok: false, error: '至少保留一个账号' };
+        const idx = this.config.accounts.findIndex(a => a.id === id);
+        if (idx < 0) return { ok: false, error: '账号不存在' };
+        const rt = this.runtimes.get(id);
+        if (rt) { rt.destroy(); this.runtimes.delete(id); }
+        this.config.accounts.splice(idx, 1);
+        this.saveConfig();
+        this.accountsChanged();
+        return { ok: true, accounts: this.listAccounts(), removed: id };
+    }
+
+    setMode(id, mode) {
+        const rt = this.runtimes.get(id);
+        if (!rt) return { ok: false, error: '账号不存在' };
+        const r = rt.setMode(mode);
+        if (r.ok) this.accountsChanged();
+        return { ...r, accounts: this.listAccounts() };
+    }
+
+    stopAll() {
+        for (const rt of this.runtimes.values()) {
+            try { rt.stop(); } catch { }
+        }
+    }
+}
+
+module.exports = { AccountRuntime, AccountManager, mapLogEntry };

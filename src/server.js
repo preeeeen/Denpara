@@ -1,0 +1,1153 @@
+// ======================================================
+// src/server.js —— 本地控制面板服务器（多账号）
+//   提供面板静态资源、账号/房间/聊天记录/AI/音乐/字体等本地 API 与 SSE 推送。
+// ======================================================
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { normalizeDevice } = require('./drrr');
+const { normalizeAttachmentUrl, extractImageUrl } = require('./talk');
+const { normalizeBackground, normalizeAiList, normalizeStringList } = require('./config');
+const { loadJSONFile, saveJSONFile } = require('./store');
+
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+class PanelServer {
+    /**
+     * @param {object} opts
+     * @param {number} opts.port
+     * @param {string} opts.host
+     * @param {import('./accounts').AccountManager} opts.manager
+     */
+    constructor(opts) {
+        this.port = opts.port;
+        this.host = opts.host || '127.0.0.1';
+        this.manager = opts.manager;
+        this.sseClients = new Map();   // res -> accountId (或 '*' 全局)
+        this.server = null;
+    }
+
+    start() {
+        return new Promise((resolve, reject) => {
+            this.server = http.createServer((req, res) => this._route(req, res));
+            this.server.on('error', (e) => {
+                if (e.code === 'EADDRINUSE') reject(new Error(`端口 ${this.port} 被占用，请在 config.json 修改 client.panelPort`));
+                else reject(e);
+            });
+            this.server.listen(this.port, this.host, () => resolve());
+        });
+    }
+
+    /** 向订阅指定账号的面板推送 SSE 事件 */
+    broadcast(accountId, event, data) {
+        const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        for (const [res, sub] of this.sseClients) {
+            if (sub !== accountId && sub !== '*') continue;
+            try { res.write(payload); } catch { }
+        }
+    }
+
+    /** 全局事件（账号列表变化等） */
+    broadcastAll(event, data) {
+        const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        for (const res of this.sseClients.keys()) {
+            try { res.write(payload); } catch { }
+        }
+    }
+
+    /** 某账号当前是否正被至少一个面板页面查看 */
+    isWatched(accountId) {
+        for (const sub of this.sseClients.values()) {
+            if (sub === accountId || sub === '*') return true;
+        }
+        return false;
+    }
+
+    _json(res, code, obj) {
+        const body = JSON.stringify(obj);
+        res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(body);
+    }
+
+    async _body(req) {
+        return new Promise((resolve, reject) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+                catch (e) { reject(e); }
+            });
+            req.on('error', reject);
+        });
+    }
+
+    _static(res, file) {
+        let file2 = file === '/' ? 'index.html' : file.replace(/^\/+/, '');
+        if (file2.startsWith('public/')) file2 = file2.slice('public/'.length);
+        const full = path.join(PUBLIC_DIR, file2);
+        if (!full.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('forbidden'); }
+        fs.readFile(full, (err, buf) => {
+            if (err) { res.writeHead(404); return res.end('not found'); }
+            const ext = path.extname(full).toLowerCase();
+            const mime = {
+                '.html': 'text/html; charset=utf-8',
+                '.js': 'text/javascript; charset=utf-8',
+                '.css': 'text/css; charset=utf-8',
+                '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+                '.gif': 'image/gif', '.webp': 'image/webp',
+                '.svg': 'image/svg+xml', '.woff': 'font/woff', '.woff2': 'font/woff2',
+                '.ttf': 'font/ttf', '.otf': 'font/otf',
+                '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4'
+            }[ext] || 'application/octet-stream';
+            res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store' });
+            res.end(buf);
+        });
+    }
+
+    // ---------- 导入字体（保存在客户端 data/fonts/，随客户端目录一起迁移） ----------
+    _fontsDir() {
+        return path.join(this.manager.dataDir || path.join(__dirname, '..', 'data'), 'fonts');
+    }
+    _fontsManifestFile() {
+        return path.join(this._fontsDir(), 'index.json');
+    }
+    _loadFontsManifest() {
+        const raw = loadJSONFile(this._fontsManifestFile(), []);
+        if (!Array.isArray(raw)) return [];
+        return raw.filter(f => f && typeof f === 'object' && f.name && f.file)
+            .map(f => ({
+                name: String(f.name),
+                file: String(f.file),
+                family: String(f.family || ''),
+                addedAt: Number(f.addedAt) || 0,
+                size: Number(f.size) || 0
+            }));
+    }
+    _saveFontsManifest(list) {
+        if (!saveJSONFile(this._fontsManifestFile(), list)) throw new Error('写入字体索引失败');
+    }
+    _fontListPublic(list) {
+        return (list || []).map(f => ({ name: f.name, family: f.family, addedAt: f.addedAt, size: f.size }));
+    }
+    _fontFamilyId(name) {
+        let h = 0;
+        const s = String(name || 'font');
+        for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+        return 'DRRRUser_' + Math.abs(h).toString(36) + '_' + s.replace(/[^\w\u4e00-\u9fa5]/g, '_').slice(0, 16);
+    }
+
+    /** 解析目标账号运行时（accountId 来自 body 或 ?account=；缺省取第一个账号） */
+    _rt(url, body) {
+        const id = (body && (body.accountId || body.account)) || url.searchParams.get('account') || '';
+        if (id) return this.manager.getRuntime(String(id));
+        const first = this.manager.config.accounts[0];
+        return first ? this.manager.getRuntime(first.id) : null;
+    }
+
+    async _route(req, res) {
+        const url = new URL(req.url, `http://${this.host}:${this.port}`);
+        const p = url.pathname;
+        try {
+            if (req.method === 'GET' && (p === '/' || p.startsWith('/public/'))) {
+                return this._static(res, p === '/' ? 'index.html' : p);
+            }
+            if (req.method === 'GET' && p === '/favicon.ico') { res.writeHead(204); return res.end(); }
+
+            // ---- SSE ----
+            if (req.method === 'GET' && p === '/api/stream') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                res.writeHead(200, {
+                    'Content-Type': 'text/event-stream',
+                    'Cache-Control': 'no-store',
+                    'Connection': 'keep-alive',
+                    'Access-Control-Allow-Origin': '*'
+                });
+                res.write(`event: state\ndata: ${JSON.stringify(rt.snapshot())}\n\n`);
+                res.write(`event: logback\ndata: ${JSON.stringify(rt.ai.aiLogBuf.slice(-100))}\n\n`);
+                res.write(`event: logbackTalks\ndata: ${JSON.stringify(rt.recentHistory(80))}\n\n`);
+                this.sseClients.set(res, rt.id);
+                req.on('close', () => this.sseClients.delete(res));
+                return;
+            }
+
+            // ---- 导入字体（保存在 data/fonts/，换客户端时随 data/ 一起迁移）----
+            if (p === '/api/fonts/file') {
+                if (req.method !== 'GET') return this._json(res, 405, { ok: false, error: 'method not allowed' });
+                const name = url.searchParams.get('name') || '';
+                const item = this._loadFontsManifest().find(f => f.name === name);
+                if (!item) return this._json(res, 404, { ok: false, error: '字体不存在' });
+                const dir = path.resolve(this._fontsDir());
+                const full = path.resolve(dir, item.file);
+                if (!full.startsWith(dir + path.sep)) return this._json(res, 400, { ok: false, error: '字体路径无效' });
+                return fs.readFile(full, (err, buf) => {
+                    if (err) return this._json(res, 404, { ok: false, error: '字体文件不存在' });
+                    const ext = path.extname(full).toLowerCase();
+                    const mime = { '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2' }[ext] || 'application/octet-stream';
+                    res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store' });
+                    res.end(buf);
+                });
+            }
+            if (p === '/api/fonts') {
+                if (req.method === 'GET') {
+                    const list = this._loadFontsManifest();
+                    return this._json(res, 200, { ok: true, fonts: this._fontListPublic(list), dir: 'data/fonts' });
+                }
+                if (req.method === 'POST') {
+                    const body = await this._body(req);
+                    const action = body.action || 'add';
+                    const list = this._loadFontsManifest();
+                    if (action === 'add') {
+                        let name = String(body.name == null ? '' : body.name).trim();
+                        name = name.replace(/\.(ttf|otf|woff|woff2)$/i, '').trim();
+                        if (!name) return this._json(res, 400, { ok: false, error: '字体名称不能为空' });
+                        if (name.length > 80) return this._json(res, 400, { ok: false, error: '字体名称不能超过 80 个字符' });
+                        if (/[\\/:*?"<>|\r\n]/.test(name)) return this._json(res, 400, { ok: false, error: '字体名称包含非法字符' });
+                        if (list.some(f => f.name === name)) return this._json(res, 409, { ok: false, error: '已存在同名字体，请先删除或重命名文件' });
+                        let ext = String(body.ext || '').toLowerCase();
+                        if (ext && !ext.startsWith('.')) ext = '.' + ext;
+                        if (!['.ttf', '.otf', '.woff', '.woff2'].includes(ext)) {
+                            return this._json(res, 400, { ok: false, error: '仅支持 .ttf / .otf / .woff / .woff2 字体文件' });
+                        }
+                        const b64 = String(body.data || '').replace(/^data:[^;]+;base64,/, '');
+                        if (!b64) return this._json(res, 400, { ok: false, error: '字体内容为空' });
+                        let buf;
+                        try { buf = Buffer.from(b64, 'base64'); } catch { return this._json(res, 400, { ok: false, error: '字体数据无效' }); }
+                        if (!buf.length) return this._json(res, 400, { ok: false, error: '字体内容为空' });
+                        if (buf.length > 20 * 1024 * 1024) return this._json(res, 400, { ok: false, error: '字体文件不能超过 20MB' });
+                        const dir = this._fontsDir();
+                        fs.mkdirSync(dir, { recursive: true });
+                        const file = `font-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+                        const full = path.join(dir, file);
+                        fs.writeFileSync(full, buf);
+                        const font = {
+                            name,
+                            file,
+                            family: String(body.family || '').trim() || this._fontFamilyId(name),
+                            addedAt: Number(body.addedAt) || Date.now(),
+                            size: buf.length
+                        };
+                        list.push(font);
+                        try { this._saveFontsManifest(list); }
+                        catch (e) { try { fs.unlinkSync(full); } catch { } return this._json(res, 500, { ok: false, error: e.message }); }
+                        return this._json(res, 200, { ok: true, font: { name: font.name, family: font.family, addedAt: font.addedAt, size: font.size }, fonts: this._fontListPublic(list) });
+                    }
+                    if (action === 'delete') {
+                        const name = String(body.name == null ? '' : body.name).trim();
+                        const item = list.find(f => f.name === name);
+                        if (!item) return this._json(res, 200, { ok: true, fonts: this._fontListPublic(list) });
+                        const next = list.filter(f => f !== item);
+                        const dir = path.resolve(this._fontsDir());
+                        const full = path.resolve(dir, item.file);
+                        if (full.startsWith(dir + path.sep)) { try { fs.unlinkSync(full); } catch { } }
+                        this._saveFontsManifest(next);
+                        return this._json(res, 200, { ok: true, fonts: this._fontListPublic(next) });
+                    }
+                    return this._json(res, 400, { ok: false, error: '未知 action（add / delete）' });
+                }
+            }
+
+            // ---- 客户端全局设置（所有账号 / 房间共享）----
+            if (req.method === 'POST' && p === '/api/client/config') {
+                const body = await this._body(req);
+                const c = this.manager.config.client || (this.manager.config.client = {});
+                if (body.syncListen !== undefined) c.syncListen = !!body.syncListen;
+                if (body.soundEffects !== undefined) c.soundEffects = !!body.soundEffects;
+                this.manager.saveConfig();
+                for (const id of this.manager.runtimes.keys()) this.manager.pushState(id);
+                return this._json(res, 200, { ok: true, client: { syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false } });
+            }
+
+            // ---- 账号列表 / 增删改状态 ----
+            if (req.method === 'GET' && p === '/api/accounts') {
+                return this._json(res, 200, { ok: true, accounts: this.manager.listAccounts() });
+            }
+            if (req.method === 'POST' && p === '/api/accounts') {
+                const body = await this._body(req);
+                const action = body.action || 'add';
+                if (action === 'add') {
+                    const acc = this.manager.addAccount({
+                        type: body.type === 'chat' ? 'chat' : 'bot',
+                        label: body.label || '',
+                        account: body.account || {}
+                    });
+                    return this._json(res, 200, { ok: true, account: acc, accounts: this.manager.listAccounts() });
+                }
+                if (action === 'remove') {
+                    const r = this.manager.removeAccount(String(body.id || ''));
+                    return this._json(res, r.ok ? 200 : 400, { ...r, accounts: this.manager.listAccounts() });
+                }
+                if (action === 'mode') {
+                    const mode = body.mode === 'standby' ? 'half' : body.mode;
+                    if (!['online', 'half', 'full', 'offline'].includes(mode)) {
+                        return this._json(res, 400, { ok: false, error: '未知状态' });
+                    }
+                    const r = this.manager.setMode(String(body.id || ''), mode);
+                    return this._json(res, r.ok ? 200 : 400, { ...r, accounts: this.manager.listAccounts() });
+                }
+                if (action === 'read') {
+                    return this._json(res, 200, this.manager.markRead(String(body.id || '')));
+                }
+                if (action === 'reorder') {
+                    const r = this.manager.reorderAccounts(body.ids || []);
+                    return this._json(res, 200, r);
+                }
+                if (action === 'background') {
+                    const r = this.manager.setBackground(String(body.id || ''), body.background || {
+                        colorOn: body.colorOn, color: body.color, textOn: body.textOn,
+                        textColor: body.textColor, textOpacity: body.textOpacity, textSize: body.textSize,
+                        mode: body.mode
+                    });
+                    return this._json(res, r.ok ? 200 : 400, r);
+                }
+                if (action === 'avatar') {
+                    const r = this.manager.setAvatarPalette(String(body.id || ''), body.paletteId);
+                    return this._json(res, r.ok ? 200 : 400, r);
+                }
+                if (action === 'label') {
+                    const cfg = this.manager.getAccountConfig(String(body.id || ''));
+                    if (!cfg) return this._json(res, 400, { ok: false, error: '账号不存在' });
+                    cfg.label = String(body.label || '').trim() || cfg.account.name || cfg.label || cfg.id;
+                    this.manager.saveConfig();
+                    this.manager.accountsChanged();
+                    this.manager.pushState(cfg.id);
+                    return this._json(res, 200, { ok: true, accounts: this.manager.listAccounts() });
+                }
+                return this._json(res, 400, { ok: false, error: '未知 action' });
+            }
+
+            // ---- 状态 ----
+            if (req.method === 'GET' && p === '/api/state') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                return this._json(res, 200, rt.snapshot());
+            }
+
+            // ---- 分页历史 ----
+            if (req.method === 'GET' && p === '/api/history/rooms') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                return this._json(res, 200, { ok: true, rooms: rt.listHistoryRooms(), activeRoom: rt.activeRoomKey || '' });
+            }
+            if (req.method === 'GET' && p === '/api/history') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const beforeTs = Number(url.searchParams.get('beforeTs') || 0);
+                const beforeRaw = url.searchParams.get('before');
+                const before = beforeRaw === null || beforeRaw === '' ? null : Number(beforeRaw);
+                const limit = Number(url.searchParams.get('limit') || 100);
+                const room = url.searchParams.get('room') || '';
+                return this._json(res, 200, { ok: true, ...rt.getHistory({ beforeTs, before, limit, room }) });
+            }
+
+            // ---- 发送 ----
+            if (req.method === 'POST' && p === '/api/send') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (rt.mode !== 'online' && rt.mode !== 'half') {
+                    return this._json(res, 400, { ok: false, error: rt.mode === 'full' ? '账号处于全静默，禁止发送消息' : '账号已下线' });
+                }
+                const text = String(body.text || '').trim();
+                let attachmentUrl = normalizeAttachmentUrl(body.url || '');
+                if (!attachmentUrl && text) attachmentUrl = extractImageUrl(text);
+                if (attachmentUrl && !/^https?:\/\//i.test(attachmentUrl)) {
+                    if (/^\/\//.test(attachmentUrl)) attachmentUrl = 'https:' + attachmentUrl;
+                    else if (/^www\./i.test(attachmentUrl)) attachmentUrl = 'https://' + attachmentUrl;
+                    else return this._json(res, 400, { ok: false, error: 'URL 需要以 http:// 或 https:// 开头' });
+                }
+                if (!text && !attachmentUrl) return this._json(res, 400, { ok: false, error: '消息为空' });
+                let to = body.to || null;
+                let toName = String(body.toName || '').trim();
+                if (to) {
+                    if (!/^[a-f0-9]{32}$/i.test(to)) {
+                        const u = await rt.client.findUser(to, true);
+                        if (!u) return this._json(res, 400, { ok: false, error: `找不到用户 ${to}` });
+                        if (!toName) toName = u.name || String(body.to);
+                        to = u.id;
+                    } else {
+                        const users = (rt.client.room && rt.client.room.users) || [];
+                        const hit = users.find(u => u.id === to);
+                        if (hit && !toName) toName = hit.name || '';
+                        else if (!toName && typeof body.to === 'string' && body.to !== to) toName = String(body.to);
+                    }
+                } else {
+                    toName = '';
+                }
+                // reliable：发完等房间回显确认真的上了墙；限速/网络错误/未确认时自动重发（同一 X-Request-ID 幂等）
+                const sent = await rt.ai.sendAsBot(text, {
+                    to, toName,
+                    forceQuiet: body.quiet === undefined ? null : !!body.quiet,
+                    url: attachmentUrl,
+                    reliable: true
+                });
+                return this._json(res, 200, {
+                    ok: true, url: attachmentUrl,
+                    confirmed: !sent || sent.confirmed !== false,
+                    alreadySent: !!(sent && sent.alreadySent),
+                    attempts: (sent && Number(sent.attempts)) || 1,
+                    talkId: (sent && sent.talkId) || '',
+                    mentionIds: (sent && Array.isArray(sent.mentionIds)) ? sent.mentionIds : []
+                });
+            }
+
+            // ---- AI 配置预设（全局；每个预设包含人设 / 模型与 API / 触发规则等）----
+            if (p === '/api/ai/presets') {
+                if (req.method === 'GET') {
+                    return this._json(res, 200, { ok: true, presets: this._loadAiPresets().map(preset => this._presetSummary(preset)) });
+                }
+                if (req.method === 'POST') {
+                    const body = await this._body(req);
+                    const action = body.action || '';
+                    const rt = this._rt(url, body);
+                    if (action === 'save' || action === 'apply') {
+                        if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                        if (rt.type !== 'bot') return this._json(res, 400, { ok: false, error: '只有 bot 账号可以使用 AI 预设' });
+                    }
+                    try {
+                        if (action === 'save') {
+                            const name = String(body.name || '').trim().slice(0, 60);
+                            if (!name) return this._json(res, 400, { ok: false, error: '预设名称不能为空' });
+                            const presetAi = this._preparePresetAi(body.ai, rt);
+                            if (!presetAi.ais.length) return this._json(res, 400, { ok: false, error: '预设里至少要包含一个 AI' });
+                            const list = this._loadAiPresets();
+                            const now = Date.now();
+                            let item = list.find(x => x && x.name === name);
+                            if (item) {
+                                item.updatedAt = now;
+                                item.ai = presetAi;
+                            } else {
+                                item = {
+                                    id: 'preset-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+                                    name, createdAt: now, updatedAt: now, ai: presetAi
+                                };
+                                list.unshift(item);
+                            }
+                            this._saveAiPresets(list);
+                            // 保存预设时，顺手把当前表单的 AI 配置同步到当前账号，避免还要再点一遍保存
+                            this._applySave(rt, { ai: presetAi });
+                            return this._json(res, 200, { ok: true, applied: true, preset: this._presetSummary(item), presets: list.map(x => this._presetSummary(x)) });
+                        }
+                        if (action === 'apply') {
+                            const item = this._loadAiPresets().find(x => x && x.id === String(body.id || ''));
+                            if (!item) return this._json(res, 404, { ok: false, error: '预设不存在' });
+                            const presetAi = this._preparePresetAi(item.ai, rt);
+                            if (!presetAi.ais.length) return this._json(res, 400, { ok: false, error: '预设里没有可用的 AI' });
+                            this._applySave(rt, { ai: presetAi });
+                            return this._json(res, 200, { ok: true, applied: true, preset: this._presetSummary(item) });
+                        }
+                        if (action === 'delete') {
+                            const id = String(body.id || '');
+                            const list = this._loadAiPresets();
+                            const next = list.filter(x => x && x.id !== id);
+                            this._saveAiPresets(next);
+                            return this._json(res, 200, { ok: true, presets: next.map(x => this._presetSummary(x)) });
+                        }
+                        return this._json(res, 400, { ok: false, error: '未知 action（save / apply / delete）' });
+                    } catch (e) {
+                        return this._json(res, 400, { ok: false, error: e.message });
+                    }
+                }
+            }
+
+            // ---- AI 控制 / 保存配置 ----
+            if (req.method === 'POST' && p === '/api/ai') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const a = body.action;
+                const cfg = rt.cfg;
+
+                if (a === 'enable') {
+                    if (rt.type !== 'bot') return this._json(res, 400, { ok: false, error: '聊天账号没有 AI 引擎' });
+                    cfg.ai.enabled = true;
+                    this.manager.saveConfig();
+                    this.manager.pushState(rt.id);
+                    return this._json(res, 200, { ok: true });
+                }
+                if (a === 'disable') {
+                    if (rt.type !== 'bot') return this._json(res, 400, { ok: false, error: '聊天账号没有 AI 引擎' });
+                    cfg.ai.enabled = false;
+                    this.manager.saveConfig();
+                    this.manager.pushState(rt.id);
+                    return this._json(res, 200, { ok: true });
+                }
+                if (a === 'autoSend') {
+                    if (rt.type !== 'bot') return this._json(res, 400, { ok: false, error: '聊天账号没有 AI 引擎' });
+                    cfg.ai.autoSend = !(cfg.ai.autoSend !== false);
+                    this.manager.saveConfig();
+                    this.manager.pushState(rt.id);
+                    return this._json(res, 200, { ok: true, autoSend: cfg.ai.autoSend });
+                }
+                if (a === 'meMode') {
+                    const curOn = rt.type === 'bot' ? (cfg.ai.meMode !== false) : (cfg.ai.meMode === true);
+                    cfg.ai.meMode = !curOn;
+                    this.manager.saveConfig();
+                    this.manager.pushState(rt.id);
+                    return this._json(res, 200, { ok: true, meMode: cfg.ai.meMode });
+                }
+                if (a === 'clear') {
+                    rt.ai.clearMemory();
+                    return this._json(res, 200, { ok: true });
+                }
+                if (a === 'diaryCheck') {
+                    try {
+                        const r = await rt.ai.checkMissingDiaries({ reason: '手动' });
+                        return this._json(res, 200, { ok: true, ...r });
+                    } catch (e) {
+                        return this._json(res, 400, { ok: false, error: e.message });
+                    }
+                }
+                if (a === 'summary') {
+                    rt.ai.triggerDailySummary({ force: true, label: '手动' }).catch(() => { });
+                    return this._json(res, 200, { ok: true });
+                }
+                if (a === 'relogin') {
+                    rt.client.room = null;
+                    rt.client.sessionValid = false;
+                    rt.joinAttemptedOnce = false;
+                    rt.lastJoinAttempt = 0;
+                    rt.needTalkBaseline = true;
+                    rt.ai.logLine('🔄 手动重新登录...');
+                    rt._wakeLoop();
+                    return this._json(res, 200, { ok: true });
+                }
+                if (a === 'save') {
+                    const pl = body.payload || {};
+                    const needRelogin = this._applySave(rt, pl);
+                    return this._json(res, 200, { ok: true, relogin: needRelogin });
+                }
+                return this._json(res, 400, { ok: false, error: '未知 action' });
+            }
+
+            // ---- 管理 ----
+            if (req.method === 'POST' && p === '/api/mod') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const fn = { kick: 'kick', ban: 'ban', unban: 'unban', host: 'handover' }[body.action];
+                if (!fn) return this._json(res, 400, { ok: false, error: '未知 action' });
+                // 踢人 / 封禁前检查白名单（白名单内的人不操作）
+                if ((body.action === 'kick' || body.action === 'ban') && rt.ai && typeof rt.ai.isWhitelisted === 'function') {
+                    const users = (rt.client.room && rt.client.room.users) || [];
+                    const target = users.find(u => u.name === body.name || u.id === body.name);
+                    if (target && rt.ai.isWhitelisted(target)) {
+                        return this._json(res, 400, { ok: false, error: `🛡 ${target.name} 在白名单内，不能${body.action === 'kick' ? '踢出' : '封禁'}` });
+                    }
+                }
+                try {
+                    await rt.client[fn](body.name);
+                    return this._json(res, 200, { ok: true });
+                } catch (e) {
+                    return this._json(res, 400, { ok: false, error: e.message });
+                }
+            }
+
+            // ---- 大厅 / 房间 ----
+            if (req.method === 'GET' && p === '/api/lounge') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                // 未登录/全静默的账号没有 DRRR 会话，直接请求大厅只会得到 HTTP 401；这里给出明确原因并尽量自动补登录
+                if (rt.mode === 'offline' || rt.mode === 'full') {
+                    return this._json(res, 400, {
+                        ok: false,
+                        error: rt.mode === 'full' ? '账号处于全静默（不登录/不收发），请先切换为在线或半静默再打开大厅' : '账号已下线，请先上线再打开大厅'
+                    });
+                }
+                if (!rt.client.profile || !rt.client.sessionValid) {
+                    if (!rt._loginInFlight) rt._ensureLoggedIn().catch(() => { });
+                    return this._json(res, 400, {
+                        ok: false,
+                        error: rt._loginInFlight ? '账号正在登录（解 PoW 中），请稍候再打开大厅' : '账号尚未登录，正在尝试登录，请稍候再试'
+                    });
+                }
+                try {
+                    const lounge = await rt.client.loungeJSON(true);
+                    const rooms = (lounge.rooms || []).map(r => {
+                        const roomId = r.roomId || r.id || '';
+                        const mapUser = (u) => {
+                            if (!u) return null;
+                            let color = '';
+                            try { color = roomId ? rt.colorBook.assign(roomId, u) : ''; } catch { /* 忽略 */ }
+                            return {
+                                id: u.id || '',
+                                name: u.name || '',
+                                icon: u.icon || '',
+                                tripcode: u.tripcode || '',
+                                device: u.device || '',
+                                color
+                            };
+                        };
+                        const host = mapUser(r.host);
+                        const users = (Array.isArray(r.users) ? r.users : []).map(mapUser).filter(Boolean);
+                        return {
+                            roomId,
+                            name: r.name || '',
+                            language: r.language || '',
+                            total: r.total,
+                            limit: r.limit,
+                            host: host ? host.name : '',
+                            hostUser: host,
+                            since: Number(r.since) || 0,
+                            description: String(r.description || ''),
+                            musicRoom: !!r.musicRoom,
+                            gameRoom: !!r.gameRoom,
+                            adultRoom: !!r.adultRoom,
+                            staticRoom: !!r.staticRoom,
+                            users
+                        };
+                    });
+                    return this._json(res, 200, { ok: true, rooms });
+                } catch (e) {
+                    const msg = String((e && e.message) || '');
+                    if (/HTTP\s+(401|403)\b/.test(msg)) {
+                        // 会话已过期：标记失效并唤醒主循环重新登录（否则会一直 401，大厅和轮询都不可用）
+                        rt.client.sessionValid = false;
+                        rt.client.room = null;
+                        rt.needTalkBaseline = true;
+                        rt.ai.logLine('🔐 读取大厅时发现登录会话已失效（' + msg + '），自动重新登录...');
+                        rt._wakeLoop();
+                        return this._json(res, 400, { ok: false, error: '登录会话已失效，正在自动重新登录，请稍候再打开大厅' });
+                    }
+                    return this._json(res, 400, { ok: false, error: e.message });
+                }
+            }
+            if (req.method === 'POST' && p === '/api/room') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (rt.mode === 'offline' || rt.mode === 'full') {
+                    return this._json(res, 400, { ok: false, error: rt.mode === 'full' ? '账号处于全静默，暂不可操作房间' : '账号已下线，请先上线' });
+                }
+                try {
+                    if (body.action === 'create') {
+                        const nm = String(body.name || '').trim();
+                        if (!nm) return this._json(res, 400, { ok: false, error: '请填写房间名' });
+                        if (rt.client.currentRoom) await rt.manualLeave();
+                        const r = await rt.client.createRoom({
+                            name: nm,
+                            description: body.description,
+                            limit: body.limit,
+                            language: body.language,
+                            music: body.music !== false
+                        });
+                        rt._afterEnterRoom();
+                        return this._json(res, 200, { ok: true, room: { id: rt.roomKey(r.room), name: (r.room && r.room.name) || nm } });
+                    }
+                    if (body.action === 'leave') {
+                        await rt.manualLeave();
+                        return this._json(res, 200, { ok: true });
+                    }
+                    if (body.action === 'join') {
+                        if (!body.id) return this._json(res, 400, { ok: false, error: '缺少房间 ID' });
+                        await rt.manualJoin(body.id);
+                        return this._json(res, 200, { ok: true });
+                    }
+                    if (body.action === 'update') {
+                        const r = await rt.client.updateRoom({
+                            name: body.name, description: body.description, limit: body.limit,
+                            djMode: body.djMode, knockLimit: body.knockLimit, historyMarker: body.historyMarker
+                        });
+                        return this._json(res, 200, { ok: true, ...r });
+                    }
+                    return this._json(res, 400, { ok: false, error: '未知 action' });
+                } catch (e) {
+                    return this._json(res, 400, { ok: false, error: e.message });
+                }
+            }
+
+            // ---- 黑名单 ----
+            if (req.method === 'GET' && p === '/api/banlist') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const b = rt.ai.banlist;
+                return this._json(res, 200, { ok: true, ...(b ? b.snapshot() : { names: [], ids: [], lines: [], count: 0 }) });
+            }
+            if (req.method === 'POST' && p === '/api/banlist') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const b = rt.ai.banlist;
+                if (!b) return this._json(res, 400, { ok: false, error: '黑名单未启用' });
+                if (body.action === 'add') {
+                    const r = b.add(body.value);
+                    return this._json(res, 200, { ok: true, ...r, ...b.snapshot() });
+                }
+                if (body.action === 'remove') {
+                    const r = b.remove(body.value);
+                    return this._json(res, 200, { ok: true, ...r, ...b.snapshot() });
+                }
+                if (body.action === 'set') {
+                    const s = b.setFromLines(body.text);
+                    return this._json(res, 200, { ok: true, ...s });
+                }
+                return this._json(res, 400, { ok: false, error: '未知 action（add / remove / set）' });
+            }
+
+            // ---- 音乐 ----
+            if (req.method === 'GET' && p === '/api/music/search') {
+                try {
+                    const keyword = url.searchParams.get('keyword') || '';
+                    const offset = Number(url.searchParams.get('offset') || 0);
+                    if (!keyword.trim()) return this._json(res, 400, { ok: false, error: '关键词为空' });
+                    const { searchSongsPage } = require('./music');
+                    const songs = await searchSongsPage(keyword.trim(), offset, 20);
+                    return this._json(res, 200, { ok: true, songs });
+                } catch (e) {
+                    return this._json(res, 400, { ok: false, error: e.message });
+                }
+            }
+            if (req.method === 'POST' && p === '/api/music/play') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (!body.song || (!body.song.id && !body.song.shareURL)) return this._json(res, 400, { ok: false, error: '缺少歌曲信息' });
+                const r = await rt.music.play(body.song);
+                return this._json(res, r.ok ? 200 : 400, r);
+            }
+            if (req.method === 'POST' && p === '/api/music/fav') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (!body.song || (!body.song.id && !body.song.name)) return this._json(res, 400, { ok: false, error: '缺少歌曲信息' });
+                const r = (body.action === 'remove')
+                    ? rt.removeMusicFavorite(body.song)
+                    : rt.addMusicFavorite(body.song);
+                return this._json(res, 200, { ok: true, ...r });
+            }
+            if (req.method === 'POST' && p === '/api/music/fm') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                try {
+                    if (body.on) await rt.music.startFm(null);
+                    else await rt.music.stopFm(null);
+                    return this._json(res, 200, { ok: true });
+                } catch (e) {
+                    return this._json(res, 400, { ok: false, error: e.message });
+                }
+            }
+            if (req.method === 'POST' && p === '/api/music/config') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (body.autoPlay !== undefined) rt.music.cfg.autoPlay = !!body.autoPlay;
+                if (body.directMode !== undefined) rt.music.cfg.directMode = !!body.directMode;
+                if (body.requestCooldownSec !== undefined) {
+                    const n = Number(body.requestCooldownSec);
+                    if (Number.isFinite(n) && n >= 0) rt.music.cfg.requestCooldownSec = n;
+                }
+                this.manager.saveConfig();
+                this.manager.pushState(rt.id);
+                return this._json(res, 200, { ok: true });
+            }
+
+            // ---- 导出 ----
+            if (req.method === 'GET' && p === '/api/export') {
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const roomKey = url.searchParams.get('room') || '';
+                const fmt = url.searchParams.get('format') === 'json' ? 'json' : 'txt';
+                // 查看器格式 JSON：含头像颜色、名字、Tripcode、设备、时间，可由临时聊天记录查看器直接导入
+                const c = fmt === 'json' ? JSON.stringify(rt.exportRich(roomKey), null, 2) : rt.exportText(roomKey);
+                const meta = roomKey ? rt.chatIndex.rooms[roomKey] : null;
+                const roomPart = meta && meta.name ? '_' + String(meta.name).replace(/[^\w\u4e00-\u9fa5-]/g, '_').slice(0, 24) : '';
+                const fname = `ChatLog_${(rt.label || rt.id).replace(/[^\w\u4e00-\u9fa5-]/g, '_')}${roomPart}_${Date.now()}.${fmt}`;
+                res.writeHead(200, {
+                    'Content-Type': fmt === 'json' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
+                    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(fname)}`
+                });
+                return res.end(c);
+            }
+
+            // ---- 查看 ----
+            if (req.method === 'POST' && p === '/api/view') {
+                const body = await this._body(req);
+                const rt = this._rt(url, body);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (body.kind === 'profiles') {
+                    let str = '=== 人物印象表 ===\n\n';
+                    const entries = Object.entries((rt.ai._mem && rt.ai._mem.profiles) || {});
+                    if (!entries.length) str += '暂无记录。';
+                    else entries.forEach(([n, p2]) => { str += `【${n}】\n${p2}\n\n`; });
+                    if (rt.ai._mem && rt.ai._mem.summary) str += `\n=== 对话摘要 ===\n${rt.ai._mem.summary}`;
+                    return this._json(res, 200, { ok: true, text: str });
+                }
+                if (body.kind === 'daily') {
+                    const arr = rt.ai.dailyLogs || [];
+                    return this._json(res, 200, { ok: true, text: arr.length ? arr.join('\n\n') : '暂无。' });
+                }
+                if (body.kind === 'diaries') {
+                    const arr = rt.ai.aiDiaries || [];
+                    return this._json(res, 200, { ok: true, text: arr.length ? arr.join('\n\n') : '暂无。' });
+                }
+                return this._json(res, 400, { ok: false, error: '未知 kind' });
+            }
+
+            res.writeHead(404); res.end('not found');
+        } catch (e) {
+            try { this._json(res, (e && e.statusCode) || 500, { ok: false, error: e.message }); } catch { }
+        }
+    }
+
+    // ---------- AI 配置预设 ----------
+    _presetsFile() {
+        return path.join(this.manager.dataDir || path.join(__dirname, '..', 'data'), 'ai-presets.json');
+    }
+
+    _loadAiPresets() {
+        const raw = loadJSONFile(this._presetsFile(), []);
+        return Array.isArray(raw) ? raw.filter(p => p && p.id && p.ai && typeof p.ai === 'object') : [];
+    }
+
+    _saveAiPresets(list) {
+        if (!saveJSONFile(this._presetsFile(), list)) throw new Error('写入 AI 预设文件失败');
+    }
+
+    _presetSummary(p) {
+        const ai = (p && p.ai) || {};
+        const ais = Array.isArray(ai.ais) ? ai.ais : [];
+        return {
+            id: p && p.id || '',
+            name: p && p.name || '',
+            createdAt: Number(p && p.createdAt) || 0,
+            updatedAt: Number(p && p.updatedAt) || 0,
+            aiCount: ais.length,
+            models: ais.map(a => ({
+                name: (a && a.name) || '',
+                type: (a && a.provider && a.provider.type) || '',
+                model: (a && a.provider && a.provider.model) || ''
+            })),
+            personaLength: String(ai.persona || '').length
+        };
+    }
+
+    /** 把面板/预设里的 AI 配置整理成可安全应用到账号的 ai 字段（不含权限、白名单和定时播报） */
+    _preparePresetAi(src, rt) {
+        const s = (src && typeof src === 'object') ? src : {};
+        const cur = (rt && rt.cfg && rt.cfg.ai) || {};
+        const incomingAis = Array.isArray(s.ais) ? s.ais.filter(a => a && typeof a === 'object' && a.provider) : [];
+        if (!incomingAis.length) return { ais: [] };
+
+        const oldAis = Array.isArray(cur.ais) ? cur.ais : [];
+        const normalized = normalizeAiList(incomingAis, {
+            baseUrl: cur.apiBase, apiKey: cur.apiKey, model: cur.model,
+            persona: cur.persona, options: cur.options
+        });
+        for (const entry of normalized) {
+            const old = oldAis.find(x => x && x.id === entry.id) || oldAis.find(x => x && x.name === entry.name);
+            if (old && old.provider && (!entry.provider.apiKey || /^••••/.test(String(entry.provider.apiKey)))) {
+                entry.provider.apiKey = old.provider.apiKey || '';
+            }
+            if (/^••••/.test(String(entry.provider.apiKey || ''))) entry.provider.apiKey = '';
+        }
+        const seenIds = new Set();
+        for (const entry of normalized) {
+            while (seenIds.has(entry.id)) entry.id = entry.id + '-' + Math.random().toString(36).slice(2, 5);
+            seenIds.add(entry.id);
+        }
+
+        const pickBool = (v, fallback) => (v !== undefined ? !!v : !!fallback);
+        const pickNum = (v, fallback) => {
+            const n = Number(v !== undefined ? v : fallback);
+            return Number.isFinite(n) ? n : fallback;
+        };
+        const ai = { ais: normalized };
+        ai.persona = s.persona !== undefined ? String(s.persona) : (cur.persona || '');
+        ai.enabled = pickBool(s.enabled, cur.enabled);
+        ai.autoSend = pickBool(s.autoSend, cur.autoSend);
+        ai.meMode = pickBool(s.meMode, cur.meMode);
+        ai.bannedWords = s.bannedWords !== undefined ? String(s.bannedWords) : (cur.bannedWords || '');
+        ai.interjectChance = Math.max(0, Math.min(100, pickNum(s.interjectChance, cur.interjectChance ?? 10)));
+        ai.interjectAdaptive = pickBool(s.interjectAdaptive, cur.interjectAdaptive !== false);
+        ai.diaryTime = s.diaryTime !== undefined ? (String(s.diaryTime || '23:57').trim() || '23:57') : (cur.diaryTime || '23:57');
+        ai.nicknames = normalizeStringList(s.nicknames !== undefined ? s.nicknames : cur.nicknames);
+        ai.mentionOnly = pickBool(s.mentionOnly, cur.mentionOnly);
+        ai.replyOnly = pickBool(s.replyOnly, cur.replyOnly);
+        ai.ignoreBots = pickBool(s.ignoreBots, cur.ignoreBots);
+        ai.ignoreDM = pickBool(s.ignoreDM, cur.ignoreDM);
+        ai.cooldownSec = Math.max(0, pickNum(s.cooldownSec, cur.cooldownSec ?? 0));
+        ai.globalCooldownSec = Math.max(0, pickNum(s.globalCooldownSec, cur.globalCooldownSec ?? 0));
+        ai.contextMessages = Math.max(0, Math.min(200, pickNum(s.contextMessages, cur.contextMessages ?? 10)));
+        ai.maxReplyChars = Math.max(1, Math.min(4000, pickNum(s.maxReplyChars, cur.maxReplyChars ?? 200)));
+        ai.ignoreStaleSec = Math.max(0, pickNum(s.ignoreStaleSec, cur.ignoreStaleSec ?? 0));
+
+        const st = s.trigger && typeof s.trigger === 'object' ? s.trigger : {};
+        const ct = cur.trigger && typeof cur.trigger === 'object' ? cur.trigger : {};
+        ai.trigger = {
+            mention: pickBool(st.mention, ct.mention !== false),
+            prefixes: normalizeStringList(st.prefixes !== undefined ? st.prefixes : ct.prefixes),
+            all: pickBool(st.all, ct.all),
+            probability: Math.max(0, Math.min(1, pickNum(st.probability, ct.probability ?? 0)))
+        };
+
+        const prompts = s.prompts && typeof s.prompts === 'object' ? s.prompts : {};
+        const curPrompts = cur.prompts && typeof cur.prompts === 'object' ? cur.prompts : {};
+        ai.prompts = {};
+        for (const k of ['welcome', 'farewell', 'interject']) {
+            const v = prompts[k] !== undefined ? prompts[k] : curPrompts[k];
+            if (v !== undefined) ai.prompts[k] = String(v);
+        }
+        const toggles = s.toggles && typeof s.toggles === 'object' ? s.toggles : {};
+        const curToggles = cur.toggles && typeof cur.toggles === 'object' ? cur.toggles : {};
+        ai.toggles = {};
+        for (const k of ['welcome', 'leave', 'interject', 'guard']) {
+            const v = toggles[k] !== undefined ? toggles[k] : curToggles[k];
+            if (v !== undefined) ai.toggles[k] = !!v;
+        }
+        if (!Object.keys(ai.prompts).length) delete ai.prompts;
+        if (!Object.keys(ai.toggles).length) delete ai.toggles;
+        return ai;
+    }
+
+    /** 应用面板保存的配置；返回是否需要重新登录 */
+    _applySave(rt, pl) {
+        const cfg = rt.cfg;
+        const isBot = rt.type === 'bot';
+
+        // ---- AI / 功能配置 ----
+        if (pl.ai && typeof pl.ai === 'object') {
+            const src = pl.ai;
+            if (isBot) {
+                const ai = cfg.ai;
+                if (src.apiKey === '') delete src.apiKey;
+                if (src.apiKey && !/^••••/.test(String(src.apiKey))) ai.apiKey = String(src.apiKey).trim();
+                if (src.apiBase !== undefined) ai.apiBase = String(src.apiBase || '').trim();
+                if (src.model !== undefined) ai.model = String(src.model || '').trim();
+                if (Array.isArray(src.ais) && src.ais.length) {
+                    const oldList = Array.isArray(ai.ais) ? ai.ais : [];
+                    const normalized = normalizeAiList(src.ais, {
+                        baseUrl: ai.apiBase, apiKey: ai.apiKey, model: ai.model,
+                        persona: ai.persona, options: ai.options
+                    });
+                    for (const entry of normalized) {
+                        const old = oldList.find(x => x && x.id === entry.id) || oldList.find(x => x && x.name === entry.name);
+                        if (old && old.provider) {
+                            if (!entry.provider.apiKey || /^••••/.test(String(entry.provider.apiKey))) {
+                                entry.provider.apiKey = old.provider.apiKey || '';
+                            }
+                        }
+                        if (/^••••/.test(String(entry.provider.apiKey || ''))) entry.provider.apiKey = '';
+                    }
+                    const seenIds = new Set();
+                    for (const entry of normalized) {
+                        while (seenIds.has(entry.id)) entry.id = entry.id + '-' + Math.random().toString(36).slice(2, 5);
+                        seenIds.add(entry.id);
+                    }
+                    ai.ais = normalized;
+                    const first = normalized[0];
+                    if (first) {
+                        ai.apiKey = first.provider.apiKey || '';
+                        ai.apiBase = first.provider.baseUrl || first.provider.url || '';
+                        ai.model = first.provider.model || '';
+                        ai.options = first.provider.options && typeof first.provider.options === 'object' ? first.provider.options : {};
+                    }
+                }
+                if (src.masterTripcode !== undefined) ai.masterTripcode = String(src.masterTripcode || '').trim();
+                for (const k of ['mentionOnly', 'replyOnly', 'ignoreBots', 'ignoreDM']) {
+                    if (src[k] !== undefined) ai[k] = !!src[k];
+                }
+                for (const k of ['cooldownSec', 'globalCooldownSec', 'ignoreStaleSec']) {
+                    if (src[k] !== undefined) {
+                        const n = Number(src[k]);
+                        if (Number.isFinite(n)) ai[k] = Math.max(0, n);
+                    }
+                }
+                if (src.contextMessages !== undefined) {
+                    const n = Number(src.contextMessages);
+                    if (Number.isFinite(n)) ai.contextMessages = Math.max(0, Math.min(200, n));
+                }
+                if (src.maxReplyChars !== undefined) {
+                    const n = Number(src.maxReplyChars);
+                    if (Number.isFinite(n)) ai.maxReplyChars = Math.max(1, Math.min(4000, n));
+                }
+                if (src.trigger && typeof src.trigger === 'object') {
+                    ai.trigger = ai.trigger || {};
+                    if (src.trigger.mention !== undefined) ai.trigger.mention = !!src.trigger.mention;
+                    if (src.trigger.all !== undefined) ai.trigger.all = !!src.trigger.all;
+                    if (src.trigger.probability !== undefined) {
+                        const n = Number(src.trigger.probability);
+                        if (Number.isFinite(n)) ai.trigger.probability = Math.max(0, Math.min(1, n));
+                    }
+                    if (src.trigger.prefixes !== undefined) {
+                        const raw = src.trigger.prefixes;
+                        ai.trigger.prefixes = normalizeStringList(typeof raw === 'string' ? raw.split(/[,，]/) : raw);
+                    }
+                }
+                if (src.persona !== undefined) ai.persona = String(src.persona);
+                if (src.bannedWords !== undefined) ai.bannedWords = String(src.bannedWords);
+                if (src.hourlyIntervalMin !== undefined) {
+                    const n = Number(src.hourlyIntervalMin);
+                    if (Number.isFinite(n) && n > 0) ai.hourlyIntervalMin = n;
+                }
+                if (src.hourlyMode !== undefined) ai.hourlyMode = src.hourlyMode === 'interval' ? 'interval' : 'fixed';
+                if (src.hourlyJitterMin !== undefined) {
+                    const n = Number(src.hourlyJitterMin);
+                    if (Number.isFinite(n) && n >= 0) ai.hourlyJitterMin = Math.min(10080, n);
+                }
+                if (src.hourlyMessages !== undefined) ai.hourlyMessages = normalizeStringList(src.hourlyMessages);
+                if (src.interjectChance !== undefined) {
+                    const n = Number(src.interjectChance);
+                    if (Number.isFinite(n)) ai.interjectChance = Math.max(0, Math.min(100, n));
+                }
+                if (src.interjectAdaptive !== undefined) ai.interjectAdaptive = !!src.interjectAdaptive;
+                if (src.diaryTime !== undefined) ai.diaryTime = String(src.diaryTime || '23:57').trim() || '23:57';
+                if (src.meMode !== undefined) ai.meMode = !!src.meMode;
+                if (src.autoSend !== undefined) ai.autoSend = !!src.autoSend;
+                if (src.enabled !== undefined) ai.enabled = !!src.enabled;
+                if (Array.isArray(src.nicknames)) {
+                    const seen = new Set();
+                    ai.nicknames = src.nicknames
+                        .map(v => String(v == null ? '' : v).trim())
+                        .filter(v => v && !seen.has(v.toLowerCase()) && seen.add(v.toLowerCase()));
+                }
+                if (src.prompts && typeof src.prompts === 'object') {
+                    ai.prompts = ai.prompts || {};
+                    for (const k of ['welcome', 'farewell', 'interject']) {
+                        if (src.prompts[k] !== undefined) ai.prompts[k] = String(src.prompts[k]);
+                    }
+                }
+                if (src.toggles && typeof src.toggles === 'object') {
+                    ai.toggles = ai.toggles || {};
+                    for (const k of ['welcome', 'leave', 'hourly', 'interject', 'guard']) {
+                        if (src.toggles[k] !== undefined) ai.toggles[k] = !!src.toggles[k];
+                    }
+                }
+            } else {
+                // 聊天账号：只允许非 AI 的定时播报配置
+                const ai = cfg.ai || (cfg.ai = { enabled: false, toggles: {} });
+                ai.enabled = false;
+                delete ai.prompts;
+                if (src.meMode !== undefined) ai.meMode = !!src.meMode;
+                if (src.toggles && src.toggles.hourly !== undefined) {
+                    ai.toggles = ai.toggles || {};
+                    ai.toggles.hourly = !!src.toggles.hourly;
+                }
+                if (src.hourlyIntervalMin !== undefined) {
+                    const n = Number(src.hourlyIntervalMin);
+                    if (Number.isFinite(n) && n > 0) ai.hourlyIntervalMin = n;
+                }
+                if (src.hourlyMode !== undefined) ai.hourlyMode = src.hourlyMode === 'interval' ? 'interval' : 'fixed';
+                if (src.hourlyJitterMin !== undefined) {
+                    const n = Number(src.hourlyJitterMin);
+                    if (Number.isFinite(n) && n >= 0) ai.hourlyJitterMin = Math.min(10080, n);
+                }
+                if (src.hourlyMessages !== undefined) ai.hourlyMessages = normalizeStringList(src.hourlyMessages);
+            }
+        }
+
+        // ---- 账号登录字段 ----
+        let needRelogin = false;
+        const acc = cfg.account || (cfg.account = {});
+        if (pl.account && typeof pl.account === 'object') {
+            const src = pl.account;
+            if (src.name !== undefined) {
+                const nm = String(src.name).trim();
+                if (nm.length > 10) { const e = new Error('用户名不能超过 10 个字符'); e.statusCode = 400; throw e; }
+            }
+            const same = (v, cur) => v === undefined || String(v) === String(cur === undefined ? '' : cur);
+            const nameSame = same(src.name, acc.name);
+            const iconSame = same(src.icon, acc.icon);
+            const langSame = same(src.language, acc.language);
+            const tripSame = src.tripcode === undefined || src.tripcode === '' || String(src.tripcode) === String(acc.tripcode || '');
+            const rawDevice = src.device === undefined ? undefined : normalizeDevice(src.device);
+            const deviceSame = rawDevice === undefined || String(rawDevice) === String(acc.device || 'desktop');
+            if (!(nameSame && iconSame && langSame && tripSame && deviceSame)) {
+                if (!nameSame) acc.name = String(src.name).trim();
+                if (!iconSame) acc.icon = String(src.icon || 'kanra');
+                if (!langSame) acc.language = String(src.language || 'zh-CN');
+                if (!tripSame) acc.tripcode = String(src.tripcode);
+                if (!deviceSame) acc.device = rawDevice;
+                rt.client.name = acc.name || '';
+                rt.client.tripcode = acc.tripcode || '';
+                rt.client.icon = acc.icon || 'kanra';
+                rt.client.language = acc.language || 'zh-CN';
+                rt.client.setDevice(acc.device);
+                rt.client.room = null;
+                rt.client.sessionValid = false;
+                rt.joinAttemptedOnce = false;
+                rt.lastJoinAttempt = 0;
+                rt.needTalkBaseline = true;
+                rt.lastUsers = null;
+                rt.presence.clear();
+                rt._wakeLoop();
+                needRelogin = true;
+            }
+        }
+        if (pl.forceRelogin) {
+            rt.client.room = null;
+            rt.client.sessionValid = false;
+            rt.joinAttemptedOnce = false;
+            rt.lastJoinAttempt = 0;
+            rt.needTalkBaseline = true;
+            rt._wakeLoop();
+            needRelogin = true;
+        }
+
+        // ---- 目标房间 ----
+        if (pl.room && typeof pl.room === 'object') {
+            const r = cfg.room || (cfg.room = {});
+            if (pl.room.id !== undefined) r.id = String(pl.room.id || '').trim();
+            if (pl.room.name !== undefined) r.name = String(pl.room.name || '').trim();
+            if (pl.room.autoJoinFirstRoom !== undefined) r.autoJoinFirstRoom = !!pl.room.autoJoinFirstRoom;
+            if (pl.room.autoRejoin !== undefined) r.autoRejoin = !!pl.room.autoRejoin;
+            rt.forceRejoin = true;
+        }
+
+        // ---- 音乐 ----
+        if (pl.music && typeof pl.music === 'object') {
+            const m = cfg.music || (cfg.music = {});
+            if (pl.music.autoPlay !== undefined) m.autoPlay = !!pl.music.autoPlay;
+            if (pl.music.directMode !== undefined) m.directMode = !!pl.music.directMode;
+            if (pl.music.requestCooldownSec !== undefined) {
+                const n = Number(pl.music.requestCooldownSec);
+                if (Number.isFinite(n) && n >= 0) m.requestCooldownSec = n;
+            }
+        }
+
+        // ---- 白名单（仅 bot 账号；原地更新以保持 BanEnforcer 引用同步）----
+        if (isBot && pl.whitelist !== undefined) {
+            const arr = cfg.whitelist || (cfg.whitelist = []);
+            arr.length = 0;
+            for (const e of (Array.isArray(pl.whitelist) ? pl.whitelist : [])) {
+                const nm = String((e && e.name) || '').trim();
+                const tc = String((e && e.tripcode) || '').trim();
+                if (nm || tc) arr.push({ name: nm, tripcode: tc });
+            }
+        }
+
+        // ---- 聊天区背景（颜色背景 / 账号名文字可叠加）----
+        if (pl.background && typeof pl.background === 'object') {
+            cfg.background = normalizeBackground(pl.background, cfg.background);
+        }
+
+        // ---- 显示名 ----
+        if (pl.label !== undefined) {
+            cfg.label = String(pl.label || '').trim() || cfg.account.name || cfg.label || cfg.id;
+        } else if (cfg.type === 'chat') {
+            cfg.label = cfg.label || cfg.account.name || '聊天账号';
+        }
+
+        // ---- 客户端全局项 ----
+        if (pl.client && typeof pl.client === 'object') {
+            const c = this.manager.config.client || (this.manager.config.client = {});
+            if (pl.client.pollIntervalMs !== undefined) {
+                const n = Number(pl.client.pollIntervalMs);
+                if (Number.isFinite(n) && n > 0) c.pollIntervalMs = Math.max(5000, n);
+            }
+            if (pl.client.panelHost !== undefined) c.panelHost = String(pl.client.panelHost || '127.0.0.1');
+            for (const rtx of this.manager.runtimes.values()) {
+                rtx.pollState.pollIntervalMs = Math.max(Number(c.pollIntervalMs) || 2000, 5000);
+            }
+        }
+
+        this.manager.saveConfig();
+        this.manager.accountsChanged();
+        this.manager.pushState(rt.id);
+        return needRelogin;
+    }
+}
+
+module.exports = { PanelServer };
