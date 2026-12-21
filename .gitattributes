@@ -1,3 +1,6 @@
 # Windows 脚本按原样保存：.bat 必须是 CRLF，否则 cmd.exe 会截断行首
 *.bat -text
 *.vbs -text
+
+# macOS 双击脚本必须是 LF
+*.command text eol=lf

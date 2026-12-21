@@ -34,11 +34,13 @@
 
 ## 🚀 快速开始
 
-> 环境要求：**Node.js 22+**（Windows）。无需 `npm install`，下载后直接运行。
+> 环境要求：**Node.js 22+**。无需 `npm install`，下载后直接运行。
 
 **1. 启动**
 
-双击 `启动器\启动客户端.bat`，或在项目目录执行：
+- Windows：双击 `启动器\启动客户端.bat`
+- macOS：双击 `启动器/启动客户端-macOS.command`（首次若被系统拦截，右键 → 打开）
+- 或在项目目录执行：
 
 ```bash
 node index.js
@@ -71,6 +73,8 @@ node index.js
 | `启动器\启动守护.bat` | 每 10 秒检查客户端，崩溃后自动重启并回到上次房间；单实例锁 `127.0.0.1:5160`，日志在 `data/watchdog.log` |
 | `启动器\启动客户端-后台.vbs` | 无窗口后台运行 + 自动守护；用 `启动器\停止客户端-后台.vbs` 停止，日志在 `data/launcher.log` |
 | 计划任务 `Denpara-Background` | 登录后自动后台运行，详见下方命令 |
+
+> macOS 没有 `.bat` / `.vbs`，请使用 `启动器/启动守护-macOS.command`、`启动器/启动客户端-后台-macOS.command`、`启动器/停止客户端-后台-macOS.command`。
 
 ```powershell
 schtasks /Run /TN "Denpara-Background"                  # 启动

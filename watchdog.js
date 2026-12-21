@@ -96,7 +96,7 @@ function startClient() {
     const err = fs.openSync(path.join(DATA, 'real-err.log'), 'a');
     let child;
     try {
-        child = spawn(process.execPath, ['index.js'], {
+        child = spawn(process.execPath, [path.join(ROOT, 'index.js')], {
             cwd: ROOT, windowsHide: true, stdio: ['ignore', out, err]
         });
     } finally {
