@@ -26,6 +26,7 @@ class PanelServer {
         this.host = opts.host || '127.0.0.1';
         this.manager = opts.manager;
         this.sseClients = new Map();   // res -> accountId (或 '*' 全局)
+        this.soundClients = new Set(); // 全局提示音订阅（所有账号的 talk 事件，轻量只推送提示音所需数据）
         this.server = null;
     }
 
@@ -46,6 +47,19 @@ class PanelServer {
         for (const [res, sub] of this.sseClients) {
             if (sub !== accountId && sub !== '*') continue;
             try { res.write(payload); } catch { }
+        }
+        // 提示音单独走全局流：面板需要听到所有已开启提示音账号的新消息/进出事件，
+        // 而普通聊天 UI 仍然只订阅当前查看的账号。
+        if (event === 'talk' && data && this.soundClients.size) {
+            let roomId = '';
+            try {
+                const rt = this.manager && this.manager.runtimes ? this.manager.runtimes.get(accountId) : null;
+                if (rt && typeof rt.colorRoomId === 'function') roomId = String(rt.colorRoomId() || '');
+            } catch { /* 忽略 */ }
+            const soundPayload = `event: sound-talk\ndata: ${JSON.stringify({ accountId, roomId, talk: data })}\n\n`;
+            for (const soundRes of this.soundClients) {
+                try { soundRes.write(soundPayload); } catch { }
+            }
         }
     }
 
@@ -156,6 +170,18 @@ class PanelServer {
             if (req.method === 'GET' && p === '/favicon.ico') { res.writeHead(204); return res.end(); }
 
             // ---- SSE ----
+            if (req.method === 'GET' && p === '/api/sound-stream') {
+                res.writeHead(200, {
+                    'Content-Type': 'text/event-stream; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    'Connection': 'keep-alive',
+                    'Access-Control-Allow-Origin': '*'
+                });
+                res.write('retry: 3000\n\n');
+                this.soundClients.add(res);
+                req.on('close', () => this.soundClients.delete(res));
+                return;
+            }
             if (req.method === 'GET' && p === '/api/stream') {
                 const rt = this._rt(url);
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
@@ -306,6 +332,10 @@ class PanelServer {
                     const r = this.manager.setAvatarPalette(String(body.id || ''), body.paletteId);
                     return this._json(res, r.ok ? 200 : 400, r);
                 }
+                if (action === 'sound') {
+                    const r = this.manager.setAccountSoundEffects(String(body.id || ''), !!body.enabled);
+                    return this._json(res, r.ok ? 200 : 400, r);
+                }
                 if (action === 'label') {
                     const cfg = this.manager.getAccountConfig(String(body.id || ''));
                     if (!cfg) return this._json(res, 400, { ok: false, error: '账号不存在' });
@@ -389,7 +419,10 @@ class PanelServer {
                     alreadySent: !!(sent && sent.alreadySent),
                     attempts: (sent && Number(sent.attempts)) || 1,
                     talkId: (sent && sent.talkId) || '',
-                    mentionIds: (sent && Array.isArray(sent.mentionIds)) ? sent.mentionIds : []
+                    mentionIds: (sent && Array.isArray(sent.mentionIds)) ? sent.mentionIds : [],
+                    native: (sent && sent.native) || '',
+                    feedback: (sent && sent.feedback) || '',
+                    left: !!(sent && sent.left)
                 });
             }
 

@@ -797,6 +797,7 @@ function openCtxMenu(x, y, items) {
 function openAccountMenu(ev, acc) {
     const items = [];
     const curMode = normMode(acc.mode);
+    const soundOn = acc.soundEffects !== false;
     items.push({ head: (acc.label || acc.name || acc.id) });
     for (const mode of MODE_ORDER) {
         items.push({
@@ -808,11 +809,27 @@ function openAccountMenu(ev, acc) {
     items.push({ sep: true });
     items.push({ label: '🎨 修改头像配色', onClick: () => openAvatarPaletteModal(acc) });
     items.push({ label: '🎨 修改背景', onClick: () => openBackgroundModal(acc) });
+    items.push({ label: (soundOn ? '🔔 提示音：开（点击关闭）' : '🔕 提示音：关（点击开启）'), cls: soundOn ? 'current' : '', onClick: () => toggleAccountSound(acc) });
     items.push({ label: '✏️ 重命名', onClick: () => renameAccount(acc) });
     items.push({ label: '⚙ 打开配置', onClick: () => { if (S.accountId !== acc.id) switchAccount(acc.id).then(() => openConfig()); else openConfig(); } });
     items.push({ sep: true });
     items.push({ label: '🗑 删除账号', cls: 'danger', onClick: () => removeAccount(acc) });
     openCtxMenu(ev.clientX, ev.clientY, items);
+}
+/** 单个账号的消息提示音开关（写入该账号配置；全局总开关在配置抽屉「音效（全局）」） */
+async function toggleAccountSound(acc) {
+    if (!acc || !acc.id) return;
+    const enabled = acc.soundEffects === false;   // 当前关闭 → 点击开启；当前开启 → 点击关闭
+    try {
+        const r = await post('/api/accounts', { action: 'sound', id: acc.id, enabled });
+        if (!r || !r.ok) { toast('保存账号提示音开关失败：' + ((r && r.error) || '未知错误')); return; }
+        if (Array.isArray(r.accounts)) applyAccounts(r.accounts);
+        if (S.state && S.state.id === acc.id) S.state.soundEffects = enabled;
+        toast('账号「' + (accountLabelOf(acc) || acc.id) + '」提示音已' + (enabled ? '开启' : '关闭'));
+        if (enabled && soundFxEnabled()) playSfx('bubble', 1, true);
+    } catch (e) {
+        toast('保存账号提示音开关失败：' + ((e && e.message) || e));
+    }
 }
 /** 修改头像配色（账号级保存；色系选择器 + 50 组预设网格，点卡片即预览，保存后应用到左侧头像） */
 function openAvatarPaletteModal(acc) {
@@ -1536,6 +1553,7 @@ function canStartComposerHistory(inp) {
 /** 只重置当前聊天显示（换房刷新 / 切账号时都复用），保留账号状态与其它面板 */
 function resetTalkViewOnly() {
     clearRoomLoading();
+    closeSysUserCard();
     S.histSeq++;
     S.seenTalkKeys = new Set();
     S.oldestTs = 0;
@@ -1567,6 +1585,28 @@ function resetViewState() {
     updateTraysSummary();
 }
 let streamSeq = 0;
+// 全局提示音流：订阅所有账号的实时 talk 事件，按“账号提示音开关 + 全局总开关”决定是否播放。
+// 当前查看账号仍由主 SSE 的 addLiveTalk 播放；这里只处理其他账号，避免同一条消息响两次。
+let soundStream = null;
+function connectSoundStream() {
+    if (soundStream) { try { soundStream.close(); } catch { /* 忽略 */ } soundStream = null; }
+    let es;
+    try { es = new EventSource('/api/sound-stream'); } catch { return; }
+    soundStream = es;
+    S.soundES = es;
+    es.addEventListener('sound-talk', ev => {
+        if (es !== soundStream) return;
+        let d = null;
+        try { d = JSON.parse(ev.data); } catch { return; }
+        if (!d || !d.accountId || !d.talk) return;
+        // 当前正在看的账号走主 SSE（addLiveTalk），这里跳过避免重复
+        if (String(d.accountId) === String(S.accountId || '')) return;
+        try {
+            playTalkSound(d.talk, fromLiveTalk(d.talk), { accountId: String(d.accountId), roomId: String(d.roomId || '') });
+        } catch (e) { console.warn('提示音处理失败', e); }
+    });
+    es.onerror = () => { /* EventSource 会自动重连 */ };
+}
 function connectStream(id) {
     if (S.es) { try { S.es.close(); } catch { /* 忽略 */ } S.es = null; }
     resetViewState();
@@ -2361,7 +2401,227 @@ function appendChatText(container, text) {
     if (last < text.length) container.append(document.createTextNode(text.slice(last)));
 }
 
-const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host']);
+// ============================================================
+// 系统事件里的可点击用户名 → Tripcode 卡片
+//   roll / kick / ban / unban 的 to 是“事件目标”而不是私聊对象；
+//   进入、离开、掉线、被踢等系统行里的名字都可点击查看对方 Tripcode（有的话）。
+// ============================================================
+const SYS_NAME_BOUNDARY_RE = /[\s@,.:;!?，。：；！？、（）()\[\]【】「」『』<>《》~～…·\-_/\\|"'“”‘’]/;
+function isSysNameBoundary(ch) {
+    return !ch || SYS_NAME_BOUNDARY_RE.test(ch);
+}
+function isRealSysName(name) {
+    const n = String(name || '').trim();
+    return !!n && n !== '系统' && n !== '?' && n !== '有人' && n !== '未知';
+}
+/** 把某个系统事件参与者的各种来源（from / toUser / 当前成员列表）合并成一张用户资料 */
+function resolveSysUserInfo(name, m) {
+    const nm = String(name || '').trim();
+    const out = { id: '', name: nm, icon: '', tripcode: '', device: '', color: '' };
+    if (!nm) return out;
+    const take = (u) => {
+        if (!u || typeof u !== 'object') return;
+        if (String(u.name || u.nickname || '').trim() !== nm) return;
+        for (const k of ['id', 'icon', 'tripcode', 'device', 'color']) {
+            if (out[k]) continue;
+            const v = String(u[k] == null ? '' : u[k]).trim();
+            if (v) out[k] = v;
+        }
+    };
+    if (m) {
+        take(m.from);
+        take(m.toUser);
+        take(m.user);
+        if (m.to && typeof m.to === 'object') take(m.to);
+    }
+    const room = S.state && S.state.room;
+    if (room) {
+        take(room.host);
+        for (const u of (room.users || [])) take(u);
+    }
+    out.tripcode = out.tripcode.replace(/^#/, '');
+    return out;
+}
+/** 当前系统消息文本里可能出现、应可点击的用户（按名字长度倒序，避免短名字抢先匹配） */
+function collectSysActors(m) {
+    const type = String(m && m.type || '');
+    const raw = [];
+    const add = (v) => {
+        const nm = typeof v === 'string' ? v.trim() : talkNameOf(v);
+        if (!isRealSysName(nm)) return;
+        if (!raw.includes(nm)) raw.push(nm);
+    };
+    if (type === 'roll') {
+        add(m.from);
+        add(m.toUser);
+        add(m.toName || (typeof m.to === 'string' ? m.to : talkNameOf(m.to)));
+    } else if (type === 'kick' || type === 'ban' || type === 'unban') {
+        // 官方 writeBanKickUnban 把被踢/被封/解封的人放在 to；from 通常是“系统”
+        add(m.toUser);
+        add(m.toName || (typeof m.to === 'string' ? m.to : talkNameOf(m.to)));
+        if (isRealSysName(talkNameOf(m.from))) add(m.from);
+    } else {
+        add(m.from);
+        add(m.toUser);
+    }
+    return raw.map(name => ({ name, user: resolveSysUserInfo(name, m) }))
+        .sort((a, b) => b.name.length - a.name.length);
+}
+let sysUserCardEl = null;
+let sysUserCardAnchor = null;
+function ensureSysUserCard() {
+    let card = sysUserCardEl && document.body.contains(sysUserCardEl) ? sysUserCardEl : document.getElementById('sysUserCard');
+    if (card) { sysUserCardEl = card; return card; }
+    card = document.createElement('div');
+    card.id = 'sysUserCard';
+    card.className = 'user-pop-card';
+    card.hidden = true;
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', '用户 Tripcode');
+    // 静态结构，用户数据一律用 textContent 填入
+    card.innerHTML =
+        '<div class="uc-head">' +
+            '<span class="uc-av" aria-hidden="true"></span>' +
+            '<div class="uc-main">' +
+                '<div class="uc-name"></div>' +
+                '<div class="uc-tc-row">' +
+                    '<span class="uc-tc-label">Tripcode</span>' +
+                    '<code class="uc-tc"></code>' +
+                    '<span class="uc-none"></span>' +
+                    '<button type="button" class="uc-copy" title="复制 Tripcode">复制</button>' +
+                '</div>' +
+            '</div>' +
+        '</div>' +
+        '<div class="uc-foot">点击名字可再次关闭 · Esc 关闭</div>';
+    card.addEventListener('click', (ev) => ev.stopPropagation());
+    document.body.appendChild(card);
+    sysUserCardEl = card;
+    return card;
+}
+function closeSysUserCard() {
+    if (sysUserCardAnchor) {
+        sysUserCardAnchor.classList.remove('open');
+        sysUserCardAnchor.setAttribute('aria-expanded', 'false');
+    }
+    sysUserCardAnchor = null;
+    if (sysUserCardEl) sysUserCardEl.hidden = true;
+}
+function showSysUserCard(anchor, user) {
+    const card = ensureSysUserCard();
+    const u = user || {};
+    const nm = u.name || (anchor && anchor.dataset.name) || '';
+    const tc = String(u.tripcode || '').replace(/^#/, '').trim();
+    const color = colorForUser(u, nm);
+    const av = card.querySelector('.uc-av');
+    if (av) {
+        av.textContent = String(nm || '?').trim().charAt(0).toUpperCase() || '?';
+        av.style.background = color;
+        av.style.color = readableOn(color);
+    }
+    const nameEl = card.querySelector('.uc-name');
+    if (nameEl) nameEl.textContent = nm || '未知用户';
+    const tcEl = card.querySelector('.uc-tc');
+    const noneEl = card.querySelector('.uc-none');
+    const copyBtn = card.querySelector('.uc-copy');
+    if (tcEl) { tcEl.textContent = tc ? '#' + tc : ''; tcEl.hidden = !tc; }
+    if (noneEl) {
+        noneEl.hidden = !!tc;
+        noneEl.textContent = tc ? '' : ((u.id || u.icon || u.device) ? '该用户没有设置 Tripcode' : '未记录到该用户的 Tripcode');
+    }
+    if (copyBtn) {
+        copyBtn.hidden = !tc;
+        copyBtn.onclick = (ev) => { ev.stopPropagation(); copyText(tc); };
+    }
+    closeSysUserCard();
+    sysUserCardAnchor = anchor;
+    if (anchor) {
+        anchor.classList.add('open');
+        anchor.setAttribute('aria-expanded', 'true');
+    }
+    card.hidden = false;
+    // 先显示再量尺寸，贴着名字下方（下方不够则翻到上方），并限制在视口内
+    if (anchor && anchor.getBoundingClientRect) {
+        const r = anchor.getBoundingClientRect();
+        const cw = card.offsetWidth || 260;
+        const ch = card.offsetHeight || 100;
+        const gap = 8;
+        let left = r.left + r.width / 2 - cw / 2;
+        left = Math.max(gap, Math.min((window.innerWidth || cw) - cw - gap, left));
+        let top = r.bottom + 6;
+        if (top + ch > (window.innerHeight || 0) - gap) top = Math.max(gap, r.top - ch - 6);
+        card.style.left = Math.round(left) + 'px';
+        card.style.top = Math.round(top) + 'px';
+    }
+}
+function toggleSysUserCard(anchor, user) {
+    if (sysUserCardAnchor === anchor && sysUserCardEl && !sysUserCardEl.hidden) { closeSysUserCard(); return; }
+    showSysUserCard(anchor, user);
+}
+function makeSysUserNameEl(actor) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sys-user';
+    btn.textContent = actor.name;
+    btn.dataset.name = actor.name;
+    if (actor.user && actor.user.id) btn.dataset.uid = actor.user.id;
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-label', '查看 ' + actor.name + (actor.user && actor.user.tripcode ? ' 的 Tripcode' : ' 的用户信息'));
+    btn.title = actor.user && actor.user.tripcode ? '点击查看 Tripcode #' + actor.user.tripcode : '点击查看用户信息';
+    btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleSysUserCard(btn, actor.user || { name: actor.name });
+        if (btn.classList.contains('open')) {
+            const copyBtn = sysUserCardEl && sysUserCardEl.querySelector('.uc-copy');
+            if (copyBtn && !copyBtn.hidden) { try { copyBtn.focus({ preventScroll: true }); } catch { /* 忽略 */ } }
+        }
+    });
+    return btn;
+}
+/** 把系统行文本里的参与者名字替换成可点击按钮，其余保持纯文本 */
+function appendInteractiveSysText(line, text, m, timeStr) {
+    if (timeStr) {
+        const ts = document.createElement('span');
+        ts.className = 'tstamp';
+        ts.textContent = timeStr;
+        line.appendChild(ts);
+        line.appendChild(document.createTextNode(' '));
+    }
+    const s = String(text == null ? '' : text);
+    const actors = collectSysActors(m);
+    let i = 0, buf = '';
+    const flush = () => { if (buf) { line.appendChild(document.createTextNode(buf)); buf = ''; } };
+    while (i < s.length) {
+        let hit = null;
+        for (const a of actors) {
+            const n = a.name.length;
+            if (!n || i + n > s.length) continue;
+            if (s.startsWith(a.name, i) && isSysNameBoundary(s[i - 1]) && isSysNameBoundary(s[i + n])) { hit = a; break; }
+        }
+        if (hit) {
+            flush();
+            line.appendChild(makeSysUserNameEl(hit));
+            i += hit.name.length;
+        } else {
+            buf += s[i];
+            i++;
+        }
+    }
+    flush();
+    if (!line.childNodes.length) line.textContent = s;
+}
+document.addEventListener('click', (ev) => {
+    if (!sysUserCardEl || sysUserCardEl.hidden) return;
+    if (sysUserCardEl.contains(ev.target)) return;
+    if (ev.target && ev.target.closest && ev.target.closest('.sys-user')) return;
+    closeSysUserCard();
+});
+document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && sysUserCardEl && !sysUserCardEl.hidden) closeSysUserCard();
+});
+window.addEventListener('resize', closeSysUserCard);
+window.addEventListener('scroll', () => { if (sysUserCardEl && !sysUserCardEl.hidden) closeSysUserCard(); }, true);
+
+const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host', 'roll', 'kick', 'ban', 'unban']);
 function talkNameOf(v) {
     if (!v) return '';
     if (typeof v === 'string') return v.trim();
@@ -2487,10 +2747,13 @@ function fromLiveTalk(t) {
     let message = t.message != null ? String(t.message) : '';
     if (t.type === 'me' && t.content && typeof t.content === 'string') message = t.content;
     const key = t.id ? 'id:' + t.id : 'live:' + ts + ':' + ((from && (from.id || from.name)) || '') + ':' + message.slice(0, 40);
+    const type = t.type || 'message';
     const m = {
-        key, id: t.id || '', ts, type: t.type || 'message', message, from, rawMessage: t.rawMessage || '',
+        key, id: t.id || '', ts, type, message, from, rawMessage: t.rawMessage || '',
         systemMe: !!t.systemMe, self: !!t.self, to: t.to || '', toName: t.toName || '',
-        secret: !!t.secret || !!(t.to && t.to !== '' && t.type !== 'room-switch'),
+        toUser: (t.toUser && typeof t.toUser === 'object') ? t.toUser : null,
+        // 只有普通消息/动作带 to 才是私聊；roll/kick/ban 等的 to 是事件目标，绝不能标成私聊
+        secret: !!t.secret || ((type === 'message' || type === 'me') && !!t.to && type !== 'room-switch'),
         loudness: t.loudness, device: t.device || (from && from.device) || '',
         url: typeof t.url === 'string' ? t.url : '', music: t.music || null, playlist: t.playlist || null,
         description: t.description || '',
@@ -2511,10 +2774,12 @@ function fromHistoryItem(it) {
         message = mm ? mm[1] : c;
     }
     const key = it.id ? 'id:' + it.id : 'h:' + (it.key || (ts + ':' + message.slice(0, 40)));
+    const type = it.type || 'message';
     const m = {
-        key, id: it.id || '', ts, type: it.type || 'message', message, from, rawMessage: it.rawMessage || '',
+        key, id: it.id || '', ts, type, message, from, rawMessage: it.rawMessage || '',
         systemMe: false, self: !!it.self, to: it.to || '', toName: it.toName || '',
-        secret: !!it.secret || !!(it.to && it.to !== '' && it.type !== 'room-switch'),
+        toUser: (it.toUser && typeof it.toUser === 'object') ? it.toUser : null,
+        secret: !!it.secret || ((type === 'message' || type === 'me') && !!it.to && type !== 'room-switch'),
         loudness: it.loudness, device: it.device || (from && from.device) || '',
         url: typeof it.url === 'string' ? it.url : '', music: it.music || null, playlist: it.playlist || null,
         description: it.description || ''
@@ -2580,13 +2845,7 @@ function renderTalkNode(m) {
         if (m.type === 'leave' && fromName && (!text || !/离开|退出|超时|掉线|断开|踢/.test(text))) text = '👈 ' + fromName + ' 离开了房间';
         if (m.type === 'timeout' && fromName && (!text || !/超时|掉线|断开/.test(text))) text = '⏱️ ' + fromName + ' 连接超时';
         if (!text) text = '[' + m.type + ']';
-        if (timeStr) {
-            const ts = document.createElement('span');
-            ts.className = 'tstamp';
-            ts.textContent = timeStr;
-            line.appendChild(ts);
-            line.appendChild(document.createTextNode(' ' + text));
-        } else line.textContent = text;
+        appendInteractiveSysText(line, text, m, timeStr);
         el.appendChild(line);
         return el;
     }
@@ -2730,6 +2989,16 @@ function soundFxEnabled() {
     return !(S.state && S.state.client && S.state.client.soundEffects === false);
 }
 
+/** 账号级提示音开关（左侧头像右键里设置）；找不到账号时按默认开启处理 */
+function accountSoundEnabled(accountId) {
+    const id = String(accountId || '');
+    if (!id) return true;
+    const acc = accountById(id);
+    if (acc) return acc.soundEffects !== false;
+    if (S.state && S.state.id === id) return S.state.soundEffects !== false;
+    return true;
+}
+
 /** 官方 renderLoudness：没写 loudness 或 >=4 视为普通音量(5)，3/2/1 逐级衰减 */
 function officialLoudness(v) {
     if (v === null || v === undefined || v === '') return 5;
@@ -2767,10 +3036,71 @@ function preloadSfx() {
     for (const n of Object.keys(SFX_FILES)) { try { sfxAudio(n); } catch { /* 忽略 */ } }
 }
 
-/** 新到达的实时消息 → 选对应官方音效 */
-function playTalkSound(raw, m) {
-    if (!m || m.self || !soundFxEnabled()) return;
+// 提示音去重：同一房间多个已启用账号会各自收到同一条消息/同一次进出。
+//  - id 键：服务器事件 id 相同的多个账号只响一次（包括自己发送时乐观事件与其他账号回显不一致的情况由语义键兜底）。
+//  - 语义键：自己发的消息（乐观事件 id=self-*）与别的账号收到的服务器回显 id 不同，按 房间+类型+发送者+内容 短时间去重。
+//  - 进出键：服务器 join/leave/timeout/kick 与差分离房可能 id 不同，按 房间+方向+成员 id 在较长窗口内只响一次。
+const SOUND_RECENT = new Map();
+const SOUND_ID_TTL_MS = 15000;
+const SOUND_MESSAGE_TTL_MS = 2500;
+const SOUND_PRESENCE_TTL_MS = 8000;
+function soundDedupeHit(key, ttlMs) {
+    const now = Date.now();
+    const prev = SOUND_RECENT.get(key);
+    if (prev && now - prev < ttlMs) return true;
+    SOUND_RECENT.set(key, now);
+    if (SOUND_RECENT.size > 600) {
+        for (const [k, ts] of SOUND_RECENT) {
+            if (now - ts > SOUND_ID_TTL_MS) SOUND_RECENT.delete(k);
+        }
+        while (SOUND_RECENT.size > 500) SOUND_RECENT.delete(SOUND_RECENT.keys().next().value);
+    }
+    return false;
+}
+function isDuplicateNotificationSound(roomId, m) {
+    const rid = String(roomId || '');
     const type = String(m.type || 'message');
+    if (m.id && soundDedupeHit('id|' + rid + '|' + String(m.id), SOUND_ID_TTL_MS)) return true;
+    if (type === 'message' || type === 'me' || type === 'music') {
+        const from = m.from || {};
+        const who = String(from.id || from.name || '');
+        let content = '';
+        if (type === 'music') {
+            const mu = m.music || {};
+            content = String(mu.name || mu.song || mu.title || mu.id || m.message || '');
+        } else if (type === 'me') {
+            content = String(m.message || m.content || m.rawMessage || '');
+        } else {
+            content = String(m.message || '') + '|' + String(m.url || '');
+        }
+        content = content.replace(/\s+/g, ' ').trim().slice(0, 300);
+        return soundDedupeHit('msg|' + rid + '|' + type + '|' + who + '|' + content, SOUND_MESSAGE_TTL_MS);
+    }
+    if (type === 'join' || type === 'leave' || type === 'timeout' || type === 'kick' || type === 'ban') {
+        const family = type === 'join' ? 'join' : 'leave';
+        const subject = (type === 'kick' || type === 'ban') ? (m.toUser || m.toName || m.to || {}) : (m.from || {});
+        const who = typeof subject === 'string' ? subject : String(subject.id || subject.name || '');
+        return soundDedupeHit('presence|' + rid + '|' + family + '|' + who, SOUND_PRESENCE_TTL_MS);
+    }
+    return false;
+}
+
+/**
+ * 新到达的实时消息/自己的乐观消息 → 选对应官方音效。
+ * @param {object} raw 原始 talk（knock 需要 intervals）
+ * @param {object} m 前端规范化后的 talk
+ * @param {{accountId?:string, roomId?:string}} [opts] 事件来源账号与房间（全局提示音流会带）
+ */
+function playTalkSound(raw, m, opts) {
+    if (!m) return;
+    const options = opts || {};
+    const accountId = String(options.accountId || S.accountId || '');
+    if (!soundFxEnabled() || !accountSoundEnabled(accountId)) return;
+    const roomId = String(options.roomId || (S.state && S.state.room && S.state.room.id) || '');
+    const type = String(m.type || 'message');
+    const known = type === 'message' || type === 'music' || type === 'leave' || type === 'timeout' || type === 'knock' || SFX_SYSTEM_TYPES.has(type);
+    if (!known) return;
+    if (isDuplicateNotificationSound(roomId, m)) return;
     if (type === 'message') {
         const ld = officialLoudness(m.loudness);
         if (ld >= 5) playSfx('bubble', 1);
@@ -2779,6 +3109,7 @@ function playTalkSound(raw, m) {
     }
     if (type === 'music') { playSfx('bubble', 1); return; }
     if (type === 'leave' || type === 'timeout') { playSfx('userout', 1); return; }
+    if (type === 'join') { playSfx('userin', 1); return; }
     if (type === 'knock') {
         const rawIntervals = (raw && Array.isArray(raw.intervals)) ? raw.intervals : (m.intervals || null);
         const intervals = (rawIntervals && rawIntervals.length ? rawIntervals : [160, 160])
@@ -2861,7 +3192,7 @@ function addLiveTalk(t) {
         setUnreadNew((Number(S.unreadNew) || 0) + 1);
     }
     updateLoadOlderBtn();
-    playTalkSound(t, m);
+    playTalkSound(t, m, { accountId: S.accountId || '', roomId: String((S.state && S.state.room && S.state.room.id) || '') });
 }
 function onTalkEvent(t) {
     if (!S.historyReady) { S.pendingTalks.push(t); return; }
@@ -3179,6 +3510,29 @@ function resetComposerAfterSubmit() {
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => autoGrowComposer());
     hideMentionPopup();
 }
+/** 仅本机可见的指令反馈（服务器对 /roll player 等指令的纯文本答复），不写入房间，也不参与历史持久化 */
+function showCommandFeedback(commandText, feedback) {
+    const msg = String(feedback == null ? '' : feedback).trim();
+    if (!msg) return;
+    const box = $('talks');
+    if (!box) { toast(msg, 3600); return; }
+    const el = document.createElement('div');
+    el.className = 'talk system command-feedback';
+    el.dataset.ts = String(Date.now());
+    const line = document.createElement('div');
+    line.className = 'sysline';
+    const cmd = document.createElement('span');
+    cmd.className = 'cmd-echo';
+    cmd.textContent = '⌨️ ' + String(commandText || '').trim().slice(0, 40);
+    line.appendChild(cmd);
+    line.appendChild(document.createTextNode(' → ' + msg));
+    el.appendChild(line);
+    box.appendChild(el);
+    refreshDateSeparators(box);
+    scrollTalksToLatest();
+    toast('指令反馈：' + msg, 3600);
+    appendLogLine('ℹ️ 指令反馈：' + msg);
+}
 async function pumpSendQueue() {
     if (SEND_QUEUE.running) return;
     SEND_QUEUE.running = true;
@@ -3193,6 +3547,12 @@ async function pumpSendQueue() {
                 const msg = (r && r.error) || '未知错误';
                 toast('发送失败（已自动重试仍未送达）：' + msg, 6500);
                 appendLogLine('❌ 手动发言失败：' + msg);
+            } else if (r.native && r.feedback) {
+                // DRRR 原生命令被服务器拒绝/无可执行对象时的纯文本反馈（如 /roll player → 没有可以摇号的用户。）
+                showCommandFeedback(payload.text, r.feedback);
+            } else if (r.left) {
+                toast('已按 /leave 离开房间；不会自动回房，可从大厅手动重新进房', 5200);
+                appendLogLine('🚪 已执行 /leave：主动离开房间（不自动回房）');
             } else if (r.confirmed === false) {
                 toast('消息已提交，但暂未检测到房间回显', 4200);
             }
@@ -3326,11 +3686,163 @@ let npConsent = null;
 // 本次会话中拒绝过首次询问的账号（不再自动弹询问，只保留手动同步按钮）
 const npDeclined = new Set();
 const NP_CONSENT_KEY = 'drrr-np-consent';
+// 切换账号/房间时“是否切换为当前房间歌曲”的选择按“账号 + 当前歌曲（含开始时间）”分别记住：
+// switch=再遇到这一首歌时自动切过去；keep=再遇到这一首歌时保持当前。换到另一首歌（新的开始时间/key）会重新询问。
+const NP_SWITCH_PREF_KEY = 'drrr-np-switch-pref';            // 旧版全局偏好 key：仅用于迁移时清理，避免继续压住其他房间的新歌
+const NP_SONG_CHOICES_KEY = 'drrr-np-song-choices';           // { [accountId|songKey]: { choice:'switch'|'keep', at } }
+let npSongChoices = null;
 // 切换询问去重键（accountId|key），避免同一首歌重复弹窗
 let npPromptedKey = '';
 let npPromptBusy = '';   // 正在显示的音乐询问（防止 npTick 每秒重复弹窗）
 // 超过歌曲时长后允许的极小容差（秒），避免刚好卡在末尾 1 秒内仍弹询问
 const NP_END_GRACE_SEC = 0.25;
+// 曾经在本地真正播放到结束的歌曲 key（服务器 np 可能滞后或缺少时长，记住它避免换房时再次提示/播放）
+const npEndedKeys = new Map();
+// 服务器对部分直链/直传音乐不给 duration；在弹窗或自动播放前异步探测音频元数据得到真实时长
+const npDurationCache = new Map();      // url -> 秒
+const npDurationFailedAt = new Map();   // url -> 上次探测失败/超时时间（短时间不反复探测）
+const npDurationPending = new Map();    // url -> Promise<number>
+const npAliveChecks = new Map();        // info.key -> { at, promise }
+const npAutoPending = new Set();        // 防止元数据探测期间 npTick 重复触发自动切歌/自动播放
+const NP_PROBE_TIMEOUT_MS = 5000;
+function npChoiceKey(accountId, info) {
+    return String(accountId || '') + '|' + String((info && info.key) || '');
+}
+function npSongChoiceMap() {
+    if (npSongChoices) return npSongChoices;
+    npSongChoices = {};
+    try {
+        const raw = JSON.parse(localStorage.getItem(NP_SONG_CHOICES_KEY) || '{}');
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            for (const [k, v] of Object.entries(raw)) {
+                const choice = v && typeof v === 'object' ? v.choice : v;
+                if (choice === 'switch' || choice === 'keep') npSongChoices[k] = { choice, at: Number(v && v.at) || 0 };
+            }
+        }
+        // 旧版保存的是全局偏好（不区分歌曲），会让别的房间之后的新歌也不提示；迁移时直接丢弃。
+        localStorage.removeItem(NP_SWITCH_PREF_KEY);
+    } catch { /* 忽略 */ }
+    return npSongChoices;
+}
+function npSongChoiceGet(accountId, info) {
+    const map = npSongChoiceMap();
+    const ent = map[npChoiceKey(accountId, info)];
+    return ent && (ent.choice === 'switch' || ent.choice === 'keep') ? ent.choice : '';
+}
+function npSongChoiceSet(accountId, info, choice) {
+    if (choice !== 'switch' && choice !== 'keep') return;
+    const map = npSongChoiceMap();
+    map[npChoiceKey(accountId, info)] = { choice, at: Date.now() };
+    const keys = Object.keys(map);
+    if (keys.length > 300) {
+        keys.sort((a, b) => (Number(map[a] && map[a].at) || 0) - (Number(map[b] && map[b].at) || 0));
+        for (const k of keys.slice(0, keys.length - 300)) delete map[k];
+    }
+    try { localStorage.setItem(NP_SONG_CHOICES_KEY, JSON.stringify(map)); } catch { /* 忽略 */ }
+}
+function npRememberEndedKey(key) {
+    const k = String(key || '');
+    if (!k) return;
+    npEndedKeys.set(k, Date.now());
+    while (npEndedKeys.size > 200) npEndedKeys.delete(npEndedKeys.keys().next().value);
+}
+/** 异步探测音频元数据时长（不占用正在播放的 npAudio；同一 URL 只探测一次并缓存） */
+function npProbeDuration(info) {
+    if (!info) return Promise.resolve(0);
+    if (info.dur > 0) return Promise.resolve(info.dur);
+    const url = String(info.url || '');
+    if (!url) return Promise.resolve(0);
+    if (npDurationCache.has(url)) return Promise.resolve(npDurationCache.get(url));
+    const failedAt = npDurationFailedAt.get(url) || 0;
+    if (failedAt && Date.now() - failedAt < 60000) return Promise.resolve(0);
+    if (npDurationPending.has(url)) return npDurationPending.get(url);
+    const p = new Promise(resolve => {
+        let done = false, probe = null, timer = null;
+        const finish = (dur) => {
+            if (done) return;
+            done = true;
+            try { clearTimeout(timer); } catch { /* 忽略 */ }
+            try {
+                if (probe) {
+                    if (typeof probe.pause === 'function') probe.pause();
+                    if (typeof probe.removeAttribute === 'function') probe.removeAttribute('src');
+                    if (typeof probe.load === 'function') probe.load();
+                }
+            } catch { /* 忽略 */ }
+            npDurationPending.delete(url);
+            if (Number.isFinite(dur) && dur > 0) {
+                npDurationCache.set(url, dur);
+                while (npDurationCache.size > 300) npDurationCache.delete(npDurationCache.keys().next().value);
+                resolve(dur);
+            } else {
+                npDurationFailedAt.set(url, Date.now());
+                resolve(0);
+            }
+        };
+        try {
+            probe = new Audio();
+            probe.preload = 'metadata';
+            const onMeta = () => {
+                const d = Number(probe && probe.duration);
+                if (Number.isFinite(d) && d > 0) finish(d);
+            };
+            if (typeof probe.addEventListener === 'function') {
+                probe.addEventListener('loadedmetadata', onMeta);
+                probe.addEventListener('durationchange', onMeta);
+                probe.addEventListener('error', () => finish(0));
+            }
+            timer = setTimeout(() => finish(0), NP_PROBE_TIMEOUT_MS);
+            probe.src = url;
+            try { if (typeof probe.load === 'function') probe.load(); } catch { /* 忽略 */ }
+        } catch { finish(0); }
+    });
+    npDurationPending.set(url, p);
+    return p;
+}
+/**
+ * 在提示/自动播放前异步确认“当前房间这首歌还没结束”。
+ * 已知时长的走同步时间判断；服务器缺 duration 的先用 npProbeDuration 探测真实时长，绝不在探测完成前弹窗。
+ * 探测失败也无法证明还在播放时返回 false（不自动提示/播放，仍可手动点同步听）。
+ */
+function npIsAlive(info, audio) {
+    if (!info) return Promise.resolve(false);
+    if (npEnded(info, audio)) return Promise.resolve(false);
+    if (info.dur > 0) return Promise.resolve(true);
+    const ck = String(info.key || info.url || '');
+    const cached = npAliveChecks.get(ck);
+    if (cached && Date.now() - cached.at < NP_PROBE_TIMEOUT_MS + 8000) return cached.promise;
+    const p = (async () => {
+        const d = await npProbeDuration(info);
+        if (!(d > 0)) return false;
+        try { info.dur = d; } catch { /* 忽略 */ }
+        // npEnded 现在能用真实时长判断：已到期/已播完会记入 endedKeys
+        return !npEnded(info, audio);
+    })();
+    npAliveChecks.set(ck, { at: Date.now(), promise: p });
+    while (npAliveChecks.size > 200) npAliveChecks.delete(npAliveChecks.keys().next().value);
+    return p;
+}
+/**
+ * 给 npbar 的“当前房间正在播放”提示用：只在该歌已确认还没结束时返回 true。
+ * 缺时长时后台探测元数据并刷新横条，探测完成前先不显示，避免把已经结束的歌写成“正在播放”。
+ */
+function npViewedAliveForUi(info, audio) {
+    if (!info || !info.url) return false;
+    if (npEnded(info, audio)) return false;
+    if (info.dur > 0) return true;
+    const url = String(info.url || '');
+    const failedAt = url ? (npDurationFailedAt.get(url) || 0) : 0;
+    if (failedAt && Date.now() - failedAt < 60000) return false;
+    const ck = 'ui|' + String(info.key || url);
+    if (!npAutoPending.has(ck)) {
+        npAutoPending.add(ck);
+        npIsAlive(info, audio).then(() => {
+            npAutoPending.delete(ck);
+            try { updateNpBar(); } catch { /* 忽略 */ }
+        }).catch(() => npAutoPending.delete(ck));
+    }
+    return false;
+}
 function npConsentSet() {
     if (npConsent) return npConsent;
     npConsent = new Set();
@@ -3399,7 +3911,8 @@ function npInfo(np) {
     const artist = artistText(np.artists ?? np.artist ?? (np.music && (np.music.artists ?? np.music.artist)));
     title = songLabel(title, artist);
     const start = Number(np.time || 0);
-    const dur = Number(np.duration || np.duration_full || 0);
+    let dur = Number(np.duration || np.duration_full || 0);
+    if (!(dur > 0) && url && npDurationCache.has(url)) dur = npDurationCache.get(url);
     return {
         url, title, start, dur,
         key: String(np.id || url || title) + '|' + start + '|' + (url ? '1' : '0'),
@@ -3429,14 +3942,24 @@ function npTimeExpired(info) {
     return (Date.now() / 1000) >= info.start + info.dur + NP_END_GRACE_SEC;
 }
 function npEnded(info, audio) {
-    if (!info || !(info.dur > 0)) return false;
-    // 先按时间判定：超过可播放时长即默认已结束（切账号/切房间时即使音频里还是别的歌也算结束）
-    if (npTimeExpired(info)) return true;
+    if (!info) return false;
+    if (info.key && npEndedKeys.has(info.key)) return true;
     const a = audio || $('npAudio');
     const same = !!(a && a.dataset && a.dataset.npKey === info.key);
-    if (same && a.ended) return true;
-    if (info.start) return npRawPosition(info, a) >= info.dur;
-    return !!(same && a.currentTime >= info.dur);
+    // 本地音频已经真正播完（即使服务器 np 没有给时长或时长偏长）
+    if (same && a.ended) { npRememberEndedKey(info.key); return true; }
+    // 房间/服务器给了时长：超过“开始时间 + 时长”即已结束（切账号/切房间时即使音频里还是别的歌也算）
+    let dur = info.dur > 0 ? info.dur : 0;
+    if (info.dur > 0 && npTimeExpired(info)) { npRememberEndedKey(info.key); return true; }
+    // 服务器缺时长时，用已加载音频的 duration 兜底（同一首歌的本地元数据）
+    if (!(dur > 0) && same) {
+        const ad = Number(a.duration);
+        if (Number.isFinite(ad) && ad > 0) dur = ad;
+    }
+    if (!(dur > 0)) return false;
+    if (info.start && npRawPosition(info, a) >= dur) { npRememberEndedKey(info.key); return true; }
+    if (same && (a.currentTime || 0) >= dur - 0.05) { npRememberEndedKey(info.key); return true; }
+    return false;
 }
 function npFmt(sec) {
     const s = Math.max(0, Math.floor(sec || 0));
@@ -3501,12 +4024,111 @@ function syncNpPlay() {
         else toast('同步听播放失败：' + ((e && e.message) || ''));
     });
 }
+/** 自动播放当前查看账号的歌，但先异步确认未结束（缺时长时等元数据探测完成） */
+function npAutoplayIfAlive(info, accountId) {
+    if (!info) return;
+    const audio = $('npAudio');
+    if (npEnded(info, audio)) return;
+    const stillCurrent = () => S.accountId === accountId && npActive && npActive.info && npActive.info.key === info.key;
+    if (info.dur > 0) {
+        if (stillCurrent()) syncNpPlay();
+        return;
+    }
+    const ck = 'auto|' + accountId + '|' + info.key;
+    if (npAutoPending.has(ck)) return;
+    npAutoPending.add(ck);
+    npIsAlive(info, audio).then(alive => {
+        npAutoPending.delete(ck);
+        if (alive && stillCurrent()) syncNpPlay();
+    }).catch(() => npAutoPending.delete(ck));
+}
+/** 更新 npbar 里“当前查看房间正在播放什么歌曲 + 切换播放按钮”的显隐与文本 */
+function setNpRoomNowUi(show, viewed) {
+    const bar = $('npBar'), box = $('npRoomNow'), titleEl = $('npRoomNowTitle'), btn = $('npSwitchViewed');
+    if (bar) bar.classList.toggle('has-room-now', !!show);
+    if (box) {
+        box.hidden = !show;
+        if (show && viewed) {
+            const text = viewed.title || '未知歌曲';
+            if (titleEl) titleEl.textContent = text;
+            box.title = '当前房间正在播放：' + text;
+            box.setAttribute('aria-label', box.title);
+        }
+    }
+    if (btn) {
+        btn.hidden = !show;
+        btn.disabled = !show;
+        if (show && viewed) {
+            const text = viewed.title || '未知歌曲';
+            btn.title = '切换到当前房间正在播放的「' + text + '」并固定播放';
+            btn.setAttribute('aria-label', btn.title);
+        }
+    }
+}
+/** 用户主动选择播放当前查看房间的歌：切换 npActive、固定为这首歌的选择并开始播放 */
+function npPlayViewedNow(info) {
+    if (!info || !info.url) return;
+    const acct = S.accountId || '';
+    npActive = { accountId: acct, info };
+    loadNpAudio(info);
+    npPromptedKey = acct + '|' + info.key;
+    if (acct) {
+        npSongChoiceSet(acct, info, 'switch');
+        npSetConsent(acct, true);
+        npDeclined.delete(acct);
+    }
+    npWantedPlay = true;
+    syncNpPlay();
+}
+/**
+ * 同步听开启且当前没有在播（npActive 为空 / 上一首已结束）或当前正在收听的同一账号房间换新歌时：
+ * 确认这首歌未结束后直接跟播，不再弹“是否播放”。调用前已设置 npActive/loadNpAudio。
+ */
+function npAdoptCurrentSong(info, accountId) {
+    if (!info || !info.url) return;
+    const audio = $('npAudio');
+    if (npEnded(info, audio)) return;
+    const commit = () => {
+        if (S.accountId !== accountId) return;
+        if (!npActive || !npActive.info || npActive.info.key !== info.key) return;
+        if (npEnded(info, audio)) return;
+        if (accountId) npSongChoiceSet(accountId, info, 'switch');
+        npDeclined.delete(accountId);
+        npAutoplayIfAlive(info, accountId);
+    };
+    if (info.dur > 0) { commit(); return; }
+    const ck = 'adopt|' + accountId + '|' + info.key;
+    if (npAutoPending.has(ck)) return;
+    npAutoPending.add(ck);
+    npIsAlive(info, audio).then(alive => {
+        npAutoPending.delete(ck);
+        if (alive) commit(); else try { updateNpBar(); } catch { /* 忽略 */ }
+    }).catch(() => npAutoPending.delete(ck));
+}
+/** npbar 的独立「切换播放」按钮：立即把固定播放切到当前查看房间正在播放的这首歌（不先暂停旧歌） */
+async function npSwitchToViewedSong() {
+    if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return; }
+    const askedAcct = S.accountId || '';
+    const viewed = viewedNpInfo();
+    if (!viewed || !viewed.url) { toast('当前房间没有可播放的音乐'); return; }
+    const audio = $('npAudio');
+    if (npEnded(viewed, audio)) { toast('当前房间这首歌已经播完了'); updateNpBar(); return; }
+    // 缺时长的歌先确认未结束（通常横条显示按钮前已经探测成功，这里再防竞态）
+    const alive = await npIsAlive(viewed, audio);
+    if (!alive) { toast('当前房间这首歌已经播完了'); updateNpBar(); return; }
+    if (S.accountId !== askedAcct) return;
+    const cur = viewedNpInfo();
+    if (!cur || !cur.url || cur.key !== viewed.key) return;
+    npPlayViewedNow(cur);
+    updateNpBar();
+}
 function updateNpBar() {
     const titleEl = $('npTitle'), playBtn = $('npPlay'), openEl = $('npOpen'), audio = $('npAudio');
     if (!titleEl || !playBtn || !audio) return;
     const acct = S.accountId || '';
     const viewed = viewedNpInfo();
     if (!syncListenEnabled()) {
+        setNpRoomNowUi(false);
         if (audio && !audio.paused) audio.pause();
         if (audio && audio.getAttribute('src')) { audio.removeAttribute('src'); try { audio.load(); } catch { /* 忽略 */ } }
         if (audio && audio.dataset) delete audio.dataset.npKey;
@@ -3530,43 +4152,31 @@ function updateNpBar() {
 
     // ---- 决定 npActive（音频里该放哪首歌）----
     if (viewed) {
-        if (!npActive || npActive.accountId === acct) {
-            if (npActive && npActive.info.key !== viewed.key) {
-                // 同一账号换歌：已同意同步听则自动跟着换
+        if (!npActive) {
+            // 当前没有在播任何歌：同步听已开启时，当前查看房间有歌就直接播放（不询问）
+            npActive = { accountId: acct, info: viewed };
+            loadNpAudio(viewed);
+            npAdoptCurrentSong(viewed, acct);
+        } else if (npActive.accountId === acct) {
+            if (npActive.info.key !== viewed.key) {
+                // 正在收听的同一账号房间换了新歌：直接跟播新歌（不再询问）
                 npActive = { accountId: acct, info: viewed };
                 loadNpAudio(viewed);
-                if (npHasConsent(acct) && !npEnded(viewed, audio)) syncNpPlay();
-            } else if (!npActive) {
-                // 该账号首次遇到歌曲；若按时间已超过可播放时长则默认已结束，不再弹询问
-                npActive = { accountId: acct, info: viewed };
-                loadNpAudio(viewed);
-                if (!npHasConsent(acct) && !npDeclined.has(acct) && !npEnded(viewed, audio)) {
-                    if (!npPromptBusy) {
-                        npPromptBusy = 'first|' + acct + '|' + viewed.key;
-                        const askedAcct = acct, askedView = viewed;
-                        uiConfirm('账号「' + npAccountLabel(askedAcct) + '」所在房间正在播放「' + askedView.title + '」，是否播放？', { title: '同步听', okText: '播放', cancelText: '不播放' }).then(ok => {
-                            npPromptBusy = '';
-                            if (ok) {
-                                npSetConsent(askedAcct, true);
-                                npDeclined.delete(askedAcct);
-                                if (S.accountId === askedAcct && npActive && npActive.info && npActive.info.key === askedView.key && !npEnded(askedView, audio)) syncNpPlay();
-                            } else {
-                                npDeclined.add(askedAcct);
-                            }
-                            updateNpBar();
-                        });
-                    }
-                } else if (npHasConsent(acct) && !npEnded(viewed, audio)) {
-                    syncNpPlay();
-                }
+                npAdoptCurrentSong(viewed, acct);
             }
+        } else if (npEnded(npActive.info, audio)) {
+            // 之前固定播的其他账号歌曲已经结束，现在没有在播：直接播放当前查看房间未结束的歌（不再询问/不用先点同步听）
+            npActive = { accountId: acct, info: viewed };
+            loadNpAudio(viewed);
+            npAdoptCurrentSong(viewed, acct);
         } else {
-            // 切账号后的音乐切换：先检测两个账号是否在同一房间
+            // 正在听其他账号/房间的歌且当前曲目未结束：查看的房间若开始时是不同歌曲，再询问是否切换
             const ownerId = npActive.accountId;
             const ownerAcc = accountById(ownerId);
             const curAcc = accountById(acct);
             const ownerRoomId = String((ownerAcc && ownerAcc.roomId) || '');
             const curRoomId = String((S.state && S.state.room && S.state.room.id) || (curAcc && curAcc.roomId) || '');
+            const pref = npSongChoiceGet(acct, viewed);
             if (ownerRoomId && curRoomId && ownerRoomId === curRoomId) {
                 // 同一房间：本来就是同一首歌 → 不弹「是否切换为当前房间的歌曲」，直接归属当前账号并保持播放状态
                 const wasPlaying = !audio.paused;
@@ -3574,27 +4184,47 @@ function updateNpBar() {
                 npActive = { accountId: acct, info: viewed };
                 loadNpAudio(viewed);
                 npPromptedKey = acct + '|' + viewed.key;
-                if (wasPlaying && !npEnded(viewed, audio)) { npWantedPlay = true; syncNpPlay(); }
+                if (wasPlaying && !npEnded(viewed, audio)) { npWantedPlay = true; npAutoplayIfAlive(viewed, acct); }
+            } else if (pref === 'switch' || pref === 'keep') {
+                // 这首歌之前已做过选择：
+                //  - 不再询问；
+                //  - 也不自动切歌。尤其选过“切换”的歌只是当时把播放固定到它，不能浏览回旧房间/别的房间时又被自动切走。
+                // 音频保持当前固定选中的歌；想听当前查看房间的歌时由用户手动点 npbar 的「同步听 / 切换并播放」。
+                npPromptedKey = acct + '|' + viewed.key;
             } else {
-                // 不同房间：音频里在放别的账号的歌，而当前账号也在放歌 → 询问是否切换（旧歌继续播，取消则继续）
-                // 当前房间的歌若已超过可播放时长则默认已结束，不再弹询问窗口
+                // 首次遇到不同房间的歌曲：只询问一次，之后记住选择（switch / keep）
+                // 当前房间的歌若已超过可播放时长或本地已播完，默认已结束，不再弹询问窗口
                 const promptKey = acct + '|' + viewed.key;
                 if (!npEnded(viewed, audio) && !npPromptBusy && npPromptedKey !== promptKey) {
-                    npPromptedKey = promptKey;
                     npPromptBusy = promptKey;
                     const askedAcct = acct, askedView = viewed, ownerLabel = npAccountLabel(npActive.accountId), ownerTitle = npActive.info.title;
-                    uiConfirm('账号「' + ownerLabel + '」正在播放「' + ownerTitle + '」。\n' +
-                        '当前账号「' + npAccountLabel(askedAcct) + '」所在房间正在播放「' + askedView.title + '」，是否切换为当前房间的歌曲？', { title: '切换播放歌曲', okText: '切换', cancelText: '保持当前' }).then(ok => {
-                            npPromptBusy = '';
-                            if (ok && S.accountId === askedAcct) {
-                                npActive = { accountId: askedAcct, info: askedView };
-                                loadNpAudio(askedView);
-                                npSetConsent(askedAcct, true);
-                                npDeclined.delete(askedAcct);
-                                syncNpPlay();
-                            }
-                            // 取消：npActive 不变，旧歌继续播放
-                            updateNpBar();
+                    // 先异步确认当前房间这首歌还没结束，再弹窗询问
+                    npIsAlive(askedView, audio).then(alive => {
+                        if (npPromptBusy === promptKey) npPromptBusy = '';
+                        if (!alive) {
+                            // 已结束/无法确认仍在播放：本次不弹窗；记录已检查，避免每秒重复探测
+                            npPromptedKey = promptKey;
+                            if (S.accountId === askedAcct) updateNpBar();
+                            return;
+                        }
+                        if (S.accountId !== askedAcct || !npActive || !npActive.info || npActive.info.key === askedView.key) return;
+                        npPromptedKey = promptKey;
+                        uiConfirm('账号「' + ownerLabel + '」正在播放「' + ownerTitle + '」。\n' +
+                            '当前账号「' + npAccountLabel(askedAcct) + '」所在房间正在播放「' + askedView.title + '」，是否切换为当前房间的歌曲？\n' +
+                            '（本次选择会被记住，之后不再重复询问；想听另一个房间时可用同步听按钮手动切换。）', { title: '切换播放歌曲', okText: '切换', cancelText: '保持当前' }).then(ok => {
+                                npPromptBusy = '';
+                                npSongChoiceSet(askedAcct, askedView, ok ? 'switch' : 'keep');
+                                if (ok && S.accountId === askedAcct && !npEnded(askedView, audio)) {
+                                    npActive = { accountId: askedAcct, info: askedView };
+                                    loadNpAudio(askedView);
+                                    npDeclined.delete(askedAcct);
+                                    syncNpPlay();
+                                } else if (!ok) {
+                                    npDeclined.add(askedAcct);
+                                }
+                                // 取消：npActive 不变，旧歌继续播放
+                                updateNpBar();
+                            });
                         });
                 }
             }
@@ -3604,6 +4234,7 @@ function updateNpBar() {
     // ---- 根据 npActive 渲染 npbar ----
     const info = npActiveInfo();
     if (!info) {
+        setNpRoomNowUi(false);
         titleEl.textContent = '当前没有播放';
         playBtn.disabled = true; setNpPlayButton('▶', '同步听');
         if (openEl) openEl.style.display = 'none';
@@ -3614,9 +4245,14 @@ function updateNpBar() {
         updateNpTime();
         return;
     }
+    // 正在固定播放/保留另一首歌时，查看的房间若在播不同的歌，在横条里写明“当前房间：歌名”并显示独立切换按钮
+    const viewedIsOther = !!(viewed && viewed.url && (!npActive || npActive.info.key !== viewed.key));
+    const viewedAlive = viewedIsOther ? npViewedAliveForUi(viewed, audio) : false;
+    setNpRoomNowUi(viewedAlive, viewed);
     playBtn.disabled = !info.url;
     const ended = npEnded(info, audio);
     if (ended) {
+        // 当前固定播放的歌已结束：npPlay 只负责当前音轨，切换当前房间的歌由旁边的独立「切换播放」按钮完成
         playBtn.disabled = true;
         if (!audio.paused) audio.pause();
         npWantedPlay = false;
@@ -3697,12 +4333,19 @@ function bindNpBar() {
             npActive = { accountId: S.accountId || '', info: viewed };
             loadNpAudio(viewed);
             npPromptedKey = (S.accountId || '') + '|' + viewed.key;
+            // 手动点同步听切换：把这首歌记为已选中“播放”（固定播这首），之后回访其他房间不会又自动切走
+            if (S.accountId) npSongChoiceSet(S.accountId, viewed, 'switch');
         }
         if (npEnded(target, a)) { toast('这首歌已经播完了'); return; }
         const ownerAcct = npActive ? npActive.accountId : (S.accountId || '');
         if (ownerAcct) { npSetConsent(ownerAcct, true); npDeclined.delete(ownerAcct); }
         npWantedPlay = true;
         syncNpPlay();
+    };
+    const switchViewed = $('npSwitchViewed');
+    if (switchViewed) switchViewed.onclick = (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        npSwitchToViewedSong().catch(e => toast('切换播放失败：' + ((e && e.message) || e)));
     };
     if (vol && audio) {
         applyNpVolume(npSavedVolume(), false);
@@ -3713,6 +4356,7 @@ function bindNpBar() {
     }
     if (audio) {
         audio.addEventListener('ended', () => {
+            try { if (audio.dataset && audio.dataset.npKey) npRememberEndedKey(audio.dataset.npKey); } catch { /* 忽略 */ }
             npWantedPlay = false;
             setNpPlayButton('▶', '同步听');
             updateNpBar();
@@ -4456,8 +5100,9 @@ function buildConfigHtml(st, isBot) {
     const soundOn = !(st.client && st.client.soundEffects === false);
     const soundBody =
         '<div class="checks">' +
-            chkHtml('cfg-sound-effects', '收到新消息时播放 DRRR 效果音（动画原版）', soundOn, '普通消息=气泡音；轻言轻语/私聊=耳语音（按音量衰减）；成员进出等系统事件有对应音效。自己的消息与历史加载不播放。') +
+            chkHtml('cfg-sound-effects', '收到新消息时播放 DRRR 效果音（动画原版）', soundOn, '普通消息=气泡音；轻言轻语/私聊=耳语音（按音量衰减）；成员进出等系统事件有对应音效。自己发送的消息也会播放；历史加载不播放。') +
         '</div>' +
+        '<div class="hint sfx-account-note">🔔 <b>每个账号的提示音开关在左侧头像右键菜单里</b>（右键头像 →「🔔 提示音：开 / 关」），各账号可单独开启或关闭；同房间多个已开启账号听到同一条消息只响一次。这里是所有提示音的总开关，关闭后所有账号都不响。</div>' +
         '<div class="hint">全局设置（所有账号共用，立即生效并写入 config.json）；只影响本面板浏览器里的播放。' +
             ' <button type="button" id="btnTestSfx" class="sfx-test-btn">🔊 试听</button></div>';
     mods.push(cfgModule('sound', cfgModuleHead(num++, '音效（全局）', 'sound'), soundBody));
@@ -5676,6 +6321,7 @@ async function init() {
     S.accountId = wanted && S.accounts.some(a => a.id === wanted) ? wanted : S.accounts[0].id;
     renderAccounts();
     syncMobileRailUi();
+    connectSoundStream();
     connectStream(S.accountId);
 }
 
