@@ -41,6 +41,12 @@ class PresenceDeduper {
         }
     }
 
+    /** 清除某用户某类事件的去重记录（例如离开后重新进房，应允许下一次离开再触发） */
+    forget(kind, user) {
+        const key = this._key(kind, user);
+        if (key) this.seen.delete(key);
+    }
+
     clear() {
         this.seen.clear();
     }
