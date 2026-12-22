@@ -539,6 +539,57 @@ main {
     font-size: 11.5px; color: var(--dim); background: var(--sys-bg); border-radius: 8px;
     padding: 3px 12px; display: inline-block; text-align: center; max-width: 92%;
 }
+/* 进出/掉线/被踢/roll 等系统事件里的可点击用户名：点击弹出 Tripcode 卡片 */
+.talk.system .sysline .sys-user {
+    appearance: none; -webkit-appearance: none; display: inline; vertical-align: baseline;
+    margin: 0; padding: 0 1px; border: 0; border-radius: 3px; background: transparent;
+    color: var(--acc2); font: inherit; font-weight: 700; line-height: inherit; cursor: pointer;
+    text-decoration: underline dotted; text-underline-offset: 2px; text-decoration-thickness: 1px;
+}
+.talk.system .sysline .sys-user:hover,
+.talk.system .sysline .sys-user.open { color: var(--txt); background: var(--chip-bg); text-decoration-style: solid; }
+.talk.system .sysline .sys-user:focus-visible { outline: 2px solid var(--acc2); outline-offset: 1px; }
+.talk.system.command-feedback .sysline {
+    color: var(--soft); background: rgba(var(--acc-rgb), .10);
+    border: 1px dashed rgba(var(--acc-rgb), .45);
+}
+.talk.system.command-feedback .cmd-echo { color: var(--acc2); font-weight: 700; }
+/* 系统消息用户名卡片（fixed，挂在 body 末尾，不受聊天区 overflow 裁切） */
+.user-pop-card {
+    position: fixed; z-index: 9000; width: 278px; max-width: calc(100vw - 16px);
+    padding: 12px 13px 9px; border-radius: 12px; border: 1px solid var(--line-strong);
+    background: var(--panel); color: var(--txt); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    box-shadow: 0 14px 38px rgba(0, 0, 0, .48), 0 2px 8px rgba(0, 0, 0, .28);
+    font-size: 13px; line-height: 1.45; animation: fadeIn .12s ease-out;
+}
+.user-pop-card[hidden] { display: none !important; }
+.user-pop-card .uc-head { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.user-pop-card .uc-av {
+    flex: 0 0 auto; width: 38px; height: 38px; border-radius: 50%; display: inline-flex;
+    align-items: center; justify-content: center; font-weight: 800; font-size: 16px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, .25); user-select: none;
+}
+.user-pop-card .uc-main { min-width: 0; flex: 1; }
+.user-pop-card .uc-name {
+    font-weight: 800; font-size: 15px; color: var(--txt);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.user-pop-card .uc-tc-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 3px; }
+.user-pop-card .uc-tc-label { font-size: 11px; color: var(--dim); }
+.user-pop-card .uc-tc {
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    font-size: 13px; font-weight: 700; color: var(--acc2); background: var(--chip-bg);
+    border: 1px solid var(--chip-border); border-radius: 5px; padding: 1px 7px;
+    max-width: 100%; overflow-wrap: anywhere; user-select: all;
+}
+.user-pop-card .uc-tc[hidden], .user-pop-card .uc-none[hidden], .user-pop-card .uc-copy[hidden] { display: none; }
+.user-pop-card .uc-none { font-size: 11.5px; color: var(--dim); }
+.user-pop-card .uc-copy {
+    appearance: none; border: 1px solid var(--chip-border); background: var(--chip-bg); color: var(--soft);
+    border-radius: 5px; padding: 1px 7px; font-size: 11px; line-height: 1.55; cursor: pointer;
+}
+.user-pop-card .uc-copy:hover { color: var(--txt); border-color: var(--line-strong); }
+.user-pop-card .uc-foot { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--muted); text-align: right; }
 .talk .tstamp { font-size: 10px; color: var(--muted); margin-left: 2px; font-weight: 400; white-space: nowrap; }
 
 /* 消息内链接与图片 */
@@ -567,6 +618,23 @@ main {
 #npBar .nplabel { color: var(--acc2); font-weight: 600; white-space: nowrap; }
 #npTitle { flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--txt); }
 #npTime { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* 当前查看房间正在播放的歌（与同步听固定播放的歌不同时显示） */
+#npRoomNow {
+    display: inline-flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; max-width: 34%;
+    padding: 2px 9px; border-radius: 999px; border: 1px solid var(--chip-border); background: var(--chip-bg);
+    color: var(--soft); font-size: 11.5px; line-height: 1.55; white-space: nowrap; overflow: hidden;
+}
+#npRoomNow .np-room-label { flex: 0 0 auto; color: var(--dim); }
+#npRoomNow .np-room-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--txt); font-weight: 600; }
+#npBar #npSwitchViewed {
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex: 0 0 auto;
+    border: 1px solid rgba(var(--acc-rgb), .58); background: rgba(var(--acc-rgb), .16); color: var(--txt);
+    border-radius: 6px; font-weight: 700; cursor: pointer;
+}
+#npBar #npSwitchViewed:hover { background: rgba(var(--acc-rgb), .30); border-color: var(--acc2); }
+#npBar #npSwitchViewed:active { transform: translateY(1px); }
+#npBar #npSwitchViewed:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+#npBar #npRoomNow[hidden], #npBar #npSwitchViewed[hidden] { display: none; }
 #npBar button { padding: 3px 10px; font-size: 11.5px; white-space: nowrap; }
 #npBar #npPlay { display: inline-flex; align-items: center; gap: 4px; }
 #npVol { width: 74px; accent-color: var(--acc); }
@@ -1511,6 +1579,13 @@ input[type=file]::file-selector-button {
     #npTime { font-size: 12px; }
     #npBar button { min-height: 34px; padding: 4px 9px; font-size: 13px; }
     #npBar #npPlay { min-width: 36px; }
+    /* 窄屏出现“当前房间 + 切换播放”时单独换到第二行，避免挤压原同步听控件 */
+    #npBar.has-room-now { flex-wrap: wrap; row-gap: 4px; }
+    #npBar.has-room-now #npRoomNow {
+        order: 20; flex: 1 1 0; max-width: none; min-width: 0; font-size: 12px;
+        padding: 3px 8px; border-radius: 7px;
+    }
+    #npBar.has-room-now #npSwitchViewed { order: 21; min-height: 30px; padding: 3px 9px; font-size: 12.5px; }
     #npVol { width: 54px; height: 22px; }
     #npOpen { font-size: 13px; padding: 8px 2px; }
     #npOpen .np-open-full { display: none; }
@@ -1649,3 +1724,18 @@ input[type=file]::file-selector-button {
     #thought { height: 34px; }
     #ailog { height: 64px; }
 }
+
+/* ---------- 配置 → 检查更新 ---------- */
+.update-box { display: flex; flex-direction: column; gap: 9px; }
+.update-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; font-size: 13px; }
+.update-line b { color: var(--text, inherit); font-weight: 700; }
+.update-source { font-size: 11.5px; color: var(--dim); }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.update-actions button { flex: 1 1 150px; padding: 9px 12px; min-height: 36px; }
+.update-actions button[hidden], .update-detail[hidden] { display: none !important; }
+.update-actions button:disabled { opacity: .6; cursor: wait; }
+.update-actions .update-install { background: linear-gradient(135deg, #16a34a, #0d9488); }
+.update-status { font-size: 12.5px; line-height: 1.6; color: var(--dim); padding: 8px 10px; border-radius: 9px; background: rgba(127, 127, 127, .08); border: 1px solid rgba(127, 127, 127, .16); overflow-wrap: anywhere; }
+.update-status.has-update { color: #16a34a; border-color: rgba(22, 163, 74, .45); background: rgba(22, 163, 74, .1); font-weight: 600; }
+.update-status.error { color: #dc2626; border-color: rgba(220, 38, 38, .4); background: rgba(220, 38, 38, .08); }
+.update-detail { font-size: 11.5px; line-height: 1.6; color: var(--dim); overflow-wrap: anywhere; }
