@@ -11,6 +11,58 @@ function nameOf(v) {
     return '';
 }
 
+/**
+ * 把 DRRR 用户引用整理成固定结构。
+ * 服务器在 roll 的 to / kick·ban·unban 的 to 里可能给完整用户对象（带 id、icon、tripcode、device），
+ * 也可能只给名字字符串；这里统一保留下来，供“点击系统消息里的名字看 Tripcode”使用。
+ */
+function normalizeUserRef(v) {
+    if (!v) return null;
+    if (typeof v === 'string') {
+        const name = v.trim();
+        return name ? { id: '', name, icon: '', tripcode: '', device: '' } : null;
+    }
+    if (typeof v !== 'object') return null;
+    const name = nameOf(v);
+    const id = String(v.id || '').trim();
+    if (!name && !id && !v.tripcode) return null;
+    return {
+        id,
+        name,
+        icon: String(v.icon || '').trim(),
+        tripcode: String(v.tripcode || v.tc || '').trim(),
+        device: String(v.device || '').trim()
+    };
+}
+
+// 官方前端认可的全部聊天原生命令（前缀支持 /、全角 ／、顿号 、）。
+// 只匹配 DRRR 自身指令；像 /点播、/房名 这类本客户端自己的中文指令仍按普通消息/指令处理。
+const DRRR_COMMAND_RE = /^(\/|／|、)(mc|me|milkcookies|roll|leave|share|skip|start|stop|clear|next|add|shuffle)(?![A-Za-z])([\s\S]*)$/;
+
+/**
+ * 解析 DRRR 原生命令。
+ * @returns {null | { raw:string, prefix:string, name:string, kind:string, rest:string, action:string }}
+ *   kind: 'me'（/me /mc /milkcookies 的别名统一为 me）| 'roll' | 'leave' | 'share' | 其他游戏房指令名
+ */
+function parseDrrrCommand(text) {
+    const raw = String(text == null ? '' : text);
+    const m = DRRR_COMMAND_RE.exec(raw);
+    if (!m) return null;
+    const prefix = m[1];
+    const name = m[2];
+    const rest = m[3];
+    const kind = (name === 'mc' || name === 'me' || name === 'milkcookies') ? 'me' : name;
+    return {
+        raw,
+        prefix,
+        name,
+        kind,
+        rest,
+        // /me、/mc、/milkcookies 的动作正文（去掉开头的空白）
+        action: kind === 'me' ? rest.replace(/^\s+/, '') : ''
+    };
+}
+
 /** 聊天里的 @ 提及；系统伪发送者不加 @ */
 function mentionOf(name) {
     const n = String(name || '').trim();
@@ -329,6 +381,9 @@ function normalizeTalk(t, myId) {
     const playlist = t.playlist || null;
     const target = targetNameFromTalk(t, type, from);
     const description = descriptionFromTalk(t);
+    // 保留服务器给的完整目标用户（roll 被掷中者 / kick·ban·unban 被操作者 / 私聊对象）。
+    // 之前这里只留了名字字符串，导致踢人、/roll 等事件无法在历史里查看到对方的 Tripcode。
+    const toUser = normalizeUserRef(t.to);
 
     let display = '';
     if (systemMe) {
@@ -364,6 +419,8 @@ function normalizeTalk(t, myId) {
             device
         } : null,
         to: toName,
+        toName,
+        toUser,
         secret: !!t.secret,
         loudness: t.loudness,
         device,
@@ -414,6 +471,8 @@ function formatLogMessage(l) {
 
 module.exports = {
     normalizeTalk,
+    normalizeUserRef,
+    parseDrrrCommand,
     formatLogMessage,
     rawLogMessage,
     localizeEventText,

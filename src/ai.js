@@ -5,7 +5,7 @@
 
 const { debouncedSaver } = require('./store');
 const { BanEnforcer, isUserId, isWhitelisted } = require('./banlist');
-const { normalizeAttachmentUrl, findMentionIds } = require('./talk');
+const { normalizeAttachmentUrl, findMentionIds, parseDrrrCommand } = require('./talk');
 const { callProvider } = require('./providers');
 const personal = require('./personal');
 
@@ -85,6 +85,10 @@ class AIBrain {
         this.thought = '等待思考...';
         this.isSendingAI = false;
         this.mySentHistory = [];
+        // 手动/AI 发出的 DRRR 原生命令（/roll、/me、/share 等）的待确认回显。
+        // 这些指令的成功回显不是普通 message，面板也还没有乐观气泡；收到自己的对应事件后由 claimNativeEcho 放行显示。
+        this._pendingNative = [];
+        this.requestLeave = typeof opts.requestLeave === 'function' ? opts.requestLeave : null;
 
         this._askQueue = [];
         this._askRunning = false;
@@ -689,6 +693,15 @@ class AIBrain {
         if (meta.music) entry.music = meta.music;
         if (meta.playlist) entry.playlist = meta.playlist;
         if (meta.toName) entry.toName = String(meta.toName);
+        if (meta.toUser && typeof meta.toUser === 'object') {
+            entry.toUser = {
+                id: String(meta.toUser.id || ''),
+                name: String(meta.toUser.name || ''),
+                icon: String(meta.toUser.icon || ''),
+                tripcode: String(meta.toUser.tripcode || ''),
+                device: String(meta.toUser.device || '')
+            };
+        }
         this.chatLogs.push(entry);
         this.logSaver.mark(this.chatLogs);
         if (typeof this.onChatLogPush === 'function') {
@@ -806,6 +819,7 @@ class AIBrain {
             ts: talk.time,
             to: talk.to || '',
             toName: talk.toName || (talk.to ? String(talk.to) : ''),
+            toUser: talk.toUser || null,
             secret: !!talk.secret,
             loudness: talk.loudness,
             device: talk.device || (fromMeta && fromMeta.device) || '',
@@ -1414,6 +1428,92 @@ class AIBrain {
         };
     }
 
+    /** 清理过期的原生命令待确认记录（例如服务器返回纯文本反馈后不会再有回显） */
+    _prunePendingNative(now = Date.now()) {
+        if (!Array.isArray(this._pendingNative)) this._pendingNative = [];
+        if (this._pendingNative.some(p => now - p.at > 20000)) {
+            this._pendingNative = this._pendingNative.filter(p => now - p.at <= 20000);
+        }
+    }
+
+    _dropPendingNative(id) {
+        if (!Array.isArray(this._pendingNative)) return;
+        this._pendingNative = this._pendingNative.filter(p => p.id !== id);
+    }
+
+    /**
+     * 由 AccountRuntime.processTalk 在收到“自己的回显”时调用。
+     * 只有当前有待确认的原生命令、且回显类型匹配时才放行到面板显示，避免普通发言或音乐面板点歌出现重复气泡。
+     */
+    claimNativeEcho(talk) {
+        if (!talk || !talk.self) return false;
+        this._prunePendingNative();
+        const type = String(talk.type || 'message');
+        const idx = this._pendingNative.findIndex(p => {
+            if (p.kind === 'me') {
+                if (type !== 'me') return false;
+                const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+                return norm(talk.content || talk.rawMessage || talk.message || '') === norm(p.action || '');
+            }
+            if (p.kind === 'roll') return type === 'roll';
+            if (p.kind === 'share') return type === 'music';
+            return type !== 'message' && type !== 'me' && type !== 'roll' && type !== 'music';
+        });
+        if (idx < 0) return false;
+        this._pendingNative.splice(idx, 1);
+        return true;
+    }
+
+    /**
+     * DRRR 原生命令统一发送：不再乐观推送一条“/roll”样子的普通消息，也不再按普通 message 等回显；
+     * 成功时等服务器回包（roll / me / music）后按真实事件显示，失败时返回服务器纯文本反馈。
+     */
+    async _sendNativeCommand(native, text, { verifyTimeoutMs = 2000, maxAttempts = 4 } = {}) {
+        const now = Date.now();
+        const talkId = 'self-cmd-' + now + '-' + Math.random().toString(36).slice(2, 6);
+        this.isSendingAI = true;
+        this.mySentHistory.push(String(text).replace(/\s+/g, ''));
+        if (this.mySentHistory.length > 10) this.mySentHistory.shift();
+        if (native.kind === 'leave') {
+            try {
+                if (typeof this.requestLeave === 'function') await this.requestLeave();
+                else await this.client.leaveRoom();
+                this.logLine('🚪 已执行原生命令 /leave，离开当前房间（不会自动回房）');
+                return {
+                    talkId, mentionIds: [], native: 'leave', confirmed: true, accepted: true,
+                    attempts: 1, left: true, feedback: ''
+                };
+            } catch (e) {
+                this.logLine(`❌ /leave 执行失败: ${e.message}`);
+                throw e;
+            } finally {
+                setTimeout(() => { this.isSendingAI = false; }, 500);
+            }
+        }
+        this._prunePendingNative(now);
+        this._pendingNative.push({ id: talkId, kind: native.kind, raw: text, action: native.action, at: now });
+        try {
+            // 原生动作不使用轻言轻语 loudness / 附件 / mention，保持与网页端指令一致的提交方式
+            const sr = await this.client.sendMessage(text, { reliable: true, verifyTimeoutMs, maxAttempts });
+            const info = (sr && typeof sr === 'object') ? sr : {};
+            const feedback = String(info.feedback || (typeof info.raw === 'string' ? info.raw : '') || '').trim();
+            if (feedback) {
+                this._dropPendingNative(talkId);
+                this.logLine(`ℹ️ 原生命令反馈 ${text.slice(0, 40)} → ${feedback.slice(0, 120)}`);
+            } else {
+                this.logLine(`⌨️ 已发送原生命令 /${native.name}${native.rest ? ' ' + native.rest.trim().slice(0, 40) : ''}` +
+                    `（${info.confirmed === false ? '已提交，未检测到回显' : '已确认'}）`);
+            }
+            return { talkId, mentionIds: [], ...info, native: native.kind, feedback };
+        } catch (e) {
+            this._dropPendingNative(talkId);
+            this.logLine(`❌ 原生命令发送失败 ${text.slice(0, 40)}: ${e.message}`);
+            throw e;
+        } finally {
+            setTimeout(() => { this.isSendingAI = false; }, 500);
+        }
+    }
+
     /**
      * 以当前账号身份发送（记录 + 推送 + 发送；quiet 遵循 轻言轻语；url 为图片/链接附件）。
      * reliable=true：面板手动发言使用——按正文里的 @名字 自动带上 mention，并等待送达确认/自动重发；
@@ -1421,10 +1521,16 @@ class AIBrain {
      */
     async sendAsBot(text, { to = null, toName = '', forceQuiet = null, url = '', reliable = false, verifyTimeoutMs = 2000, maxAttempts = 4 } = {}) {
         text = this._cleanReply(text);
+        const attachUrl = normalizeAttachmentUrl(url);
+        // DRRR 原生命令（/me、/mc、/roll、/leave、/share…）走独立发送/回显路径；
+        // 私聊里、带附件 URL 时不当作聊天室指令（与官方网页行为一致，保持普通消息）。
+        if (!to && !attachUrl) {
+            const native = parseDrrrCommand(text);
+            if (native) return await this._sendNativeCommand(native, text, { verifyTimeoutMs, maxAttempts });
+        }
         const defaultMe = this.cfg && this.cfg.type !== 'chat';
         const meOn = this.cfg.meMode === undefined ? defaultMe : !!this.cfg.meMode;
         const quiet = forceQuiet === null ? meOn : !!forceQuiet;
-        const attachUrl = normalizeAttachmentUrl(url);
         const now = Date.now();
         const talkId = 'self-' + now + '-' + Math.random().toString(36).slice(2, 6);
         const from = this._selfProfile();

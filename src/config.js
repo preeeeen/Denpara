@@ -188,6 +188,7 @@ function defaultBotAccount(id = '') {
         label: '',
         mode: 'online',       // 运行模式：online / half / full / offline（切换时写入 config.json，重启后保持）
         avatarPalette: '',   // 左侧头像配色预设 id（空 = 默认配色「深海」）
+        soundEffects: true,  // 账号级消息提示音开关（配合全局 client.soundEffects 总开关）
         account: defaultAccountInfo(),
         room: defaultRoom(),
         background: defaultBackground(),
@@ -204,6 +205,7 @@ function defaultChatAccount(id = '') {
         label: '',
         mode: 'online',       // 运行模式：online / half / full / offline（切换时写入 config.json，重启后保持）
         avatarPalette: '',   // 左侧头像配色预设 id（空 = 默认配色「深海」）
+        soundEffects: true,  // 账号级消息提示音开关（配合全局 client.soundEffects 总开关）
         account: defaultAccountInfo(),
         room: defaultRoom(),
         background: defaultBackground(),
@@ -215,7 +217,7 @@ function defaultChatAccount(id = '') {
 function defaultRootConfig() {
     return {
         version: 2,
-        client: { pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true },
+        client: { pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false },
         accounts: []
     };
 }
@@ -354,6 +356,7 @@ function normalizeAccountConfig(raw) {
     acc.background = normalizeBackground(rawBg, defaultBackground());
     delete acc.avatarColor;   // 旧版自定义底色字段已废弃，统一改为头像配色预设
     acc.avatarPalette = normalizeAvatarPalette(acc.avatarPalette);
+    acc.soundEffects = acc.soundEffects !== false;   // 旧配置没有该字段时默认开启
     if (!acc.label) acc.label = acc.account.name || (type === 'chat' ? '聊天账号' : 'AI 账号');
     return acc;
 }
