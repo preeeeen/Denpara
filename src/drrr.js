@@ -1,4 +1,4 @@
-﻿// ======================================================
+// ======================================================
 // src/drrr.js —— DRRR API 客户端（无浏览器）
 //   登录 / 大厅 / 进房 / 房间状态 / 发言 / 管理接口封装。
 // ======================================================
@@ -13,7 +13,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const { solvePoWAsync, runPowJob, buildAnswer } = require('./pow');
-const { normalizeAttachmentUrl } = require('./talk');
+const { normalizeAttachmentUrl, parseDrrrCommand } = require('./talk');
 
 const BASE = 'https://drrr.com';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -110,6 +110,7 @@ class DrrrClient {
         this._lastSavedCookie = '';
         this._lastSaveAt = 0;
         this._selfEchoes = [];   // 最近收到的“自己发出的 talk”回显（用于送达确认）
+        this.onRoomMetaChanged = typeof opts.onRoomMetaChanged === 'function' ? opts.onRoomMetaChanged : null; // 房名/简介等修改成功后立即通知运行时
     }
 
     _sessionIdentity() {
@@ -315,6 +316,10 @@ class DrrrClient {
             language: this.language,
             login: 'ENTER'
         });
+        // 登录页 GET 会先发一个匿名 drrr-session-1，因此 Cookie 存在不代表登录成功。
+        // 登录 POST 被拒（例如 HTTP 406：Tripcode 太简单）时必须把服务端原因直接报出，
+        // 不能继续拿匿名 Cookie 去请求 lounge，再把连锁的 401 当成登录失败原因。
+        const beforeSession = this.jar.map.get(SESSION_COOKIE) || '';
         res = await this._fetch(BASE + '/', { method: 'POST', body: form.toString(), redirect: 'manual', timeoutMs: 60000 });
         this.jar.absorb(res);
         const loc = res.headers.get('location') || '';
@@ -323,14 +328,24 @@ class DrrrClient {
             this.log(`↪️ 登录提交 → HTTP ${res.status} ${loc || '(无跳转)'}`);
         } else {
             const body = await this._text(res);
+            let payload = null;
+            try { payload = JSON.parse(body); } catch { }
+            const serverError = payload && typeof payload.error === 'string' ? payload.error.trim().slice(0, 200) : '';
             // 非 3xx：可能 challenge 被拒（返回登录页）或限流页
             if (body.includes('name="nonce"')) {
                 throw new DrrrError('登录被拒：返回了登录页（challenge 可能已过期或校验失败）', 'LOGIN_REJECTED');
             }
-            this.log(`↪️ 登录提交 → HTTP ${res.status}（无跳转）`);
+            if (serverError) {
+                this.log(`↪️ 登录提交被拒 → HTTP ${res.status}：${serverError}`);
+                throw new DrrrError(`登录被拒（HTTP ${res.status}）：${serverError}`, 'LOGIN_REJECTED');
+            }
+            if (res.status < 200 || res.status >= 300) {
+                throw new DrrrError(`登录被拒：登录提交返回 HTTP ${res.status}`, 'LOGIN_REJECTED');
+            }
+            this.log(`↪️ 登录提交 → HTTP ${res.status}（无跳转）${payload && payload.message === 'ok' ? '：ok' : ''}`);
         }
 
-        if (!this.jar.hasSession()) {
+        if (!this.jar.hasSession() || (this.jar.map.get(SESSION_COOKIE) || '') === beforeSession) {
             throw new DrrrError('登录失败：未取得会话 Cookie（drrr-session-1）', 'NO_SESSION');
         }
 
@@ -535,8 +550,10 @@ class DrrrClient {
      */
     async _sentAlready(params) {
         if (!Object.prototype.hasOwnProperty.call(params, 'message')) return false;
-        const want = String(params.message || '').replace(/^\/me\s+/, '').trim();
-        if (!want) return false;
+        const rawText = String(params.message || '');
+        const native = parseDrrrCommand(rawText);
+        const want = rawText.replace(/^\/me\s+/, '').trim();
+        if (!want && !native) return false;
 
         // 给服务器一点时间把 talk 写进房间状态
         await new Promise(r => setTimeout(r, 500));
@@ -554,10 +571,12 @@ class DrrrClient {
             if (!t || !t.from) return false;
             if (myId && t.from.id && t.from.id !== myId) return false;
             if (!myId && t.from.name && t.from.name !== myName) return false;
-            if (String(t.message || '').trim() !== want) return false;
             const raw = Number(t.time) || 0;
             const ms = raw > 1e12 ? raw : raw * 1000;   // DRRR talk.time 是秒级浮点
-            return !ms || (now - ms) >= -5000 && (now - ms) < 60000;
+            const recent = !ms || (now - ms) >= -5000 && (now - ms) < 60000;
+            if (!recent) return false;
+            if (native) return this._nativeEchoMatches(native, t.type || 'message', t.content || '');
+            return String(t.message || '').trim() === want;
         });
     }
 
@@ -685,13 +704,29 @@ class DrrrClient {
 
     _normSendText(s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); }
 
+    /**
+     * 原生命令的“成功回显”长什么样（与普通 message 不同）：
+     *  /me /mc /milkcookies → type:'me'，正文在 content；/roll → type:'roll'；/share → type:'music'。
+     * 其他游戏房指令类型未知，只把它当作非普通 message 事件。
+     */
+    _nativeEchoMatches(native, type, content) {
+        if (!native) return false;
+        const t = String(type || 'message');
+        if (native.kind === 'me') return t === 'me' && this._normSendText(content || '') === this._normSendText(native.action);
+        if (native.kind === 'roll') return t === 'roll';
+        if (native.kind === 'share') return t === 'music';
+        return t !== 'message' && t !== 'me' && t !== 'roll' && t !== 'music';
+    }
+
     /** 统计当前房间里（已收到的回显 + 最近一次房间快照）与本次待发内容相符的自己的消息条数 */
     _sentCount(params) {
         const wantRaw = String(params.message == null ? '' : params.message);
+        const native = parseDrrrCommand(wantRaw);
         const want = this._normSendText(wantRaw);
         const wantMe = /^\/me\s+/i.test(wantRaw) ? this._normSendText(wantRaw.replace(/^\/me\s+/i, '')) : '';
         const wantUrl = normalizeAttachmentUrl(params.url || '');
         const matches = (message, content, url, type) => {
+            if (native) return this._nativeEchoMatches(native, type || 'message', content || '');
             if (type === 'me') {
                 if (!wantMe) return false;
                 return this._normSendText(content || '') === wantMe || this._normSendText(message || '') === wantMe;
@@ -762,6 +797,7 @@ class DrrrClient {
      */
     async _sendMessageReliable(params, { verifyTimeoutMs = 2000, maxAttempts = 4 } = {}) {
         await this.ensureSession();
+        const native = parseDrrrCommand(params.message == null ? '' : params.message);
         const requestId = 'send-' + crypto.randomBytes(8).toString('hex');
         const before = this._sentCount(params);
         const form = new URLSearchParams();
@@ -850,6 +886,18 @@ class DrrrClient {
                 break;
             }
 
+            // 原生命令被服务器拒绝/无可执行对象时，会用纯文本直接反馈原因
+            // （例如 /roll player → “没有可以摇号的用户。”）。这是明确答复，不能当“没回显”去重发。
+            const feedback = (!dataIsContainer && typeof text === 'string') ? text.trim() : '';
+            if (native && feedback) {
+                return { confirmed: true, accepted: true, attempts: attempt, requestId, feedback, native: native.kind };
+            }
+            // /me、/mc、/milkcookies 与游戏房指令：HTTP 2xx 空响应即已被服务器接收；
+            // 其回显只在实时连接里出现（room.talks 不保存 /me），不要再等轮询回显或重发。
+            if (native && native.kind !== 'roll' && native.kind !== 'share') {
+                return { confirmed: true, accepted: true, attempts: attempt, requestId, native: native.kind };
+            }
+
             // 2xx：服务器接受了；等房间回显确认真的上了墙
             accepted = true;
             if (await this._waitForSent(params, before, verifyTimeoutMs)) {
@@ -891,7 +939,8 @@ class DrrrClient {
 
     /**
      * 房主修改房间设置（房名 / 简介 / 人数上限 / 原版房间选项）。
-     * @returns {Promise<{changed: string[], replies: string[]}>}
+     * 每项成功后立即更新内存里的 room 并通知运行时，面板/同房间账号无需等下一轮轮询。
+     * @returns {Promise<{changed: string[], replies: string[], patch: object}>}
      */
     async updateRoom({ name, description, limit, djMode, knockLimit, historyMarker } = {}) {
         await this.ensureSession();
@@ -917,7 +966,21 @@ class DrrrClient {
         if (!ops.length) throw new DrrrError('没有要修改的内容（name/description/limit/djMode/knockLimit/historyMarker 至少填一个）', 'EMPTY_UPDATE');
 
         const changed = [], replies = [];
-        for (const op of ops) {
+        const patch = {};
+        const applyPatch = (p) => {
+            Object.assign(patch, p);
+            const room = this.room;
+            if (room) {
+                if (p.name !== undefined) room.name = p.name;
+                if (p.description !== undefined) room.description = p.description;
+                if (p.limit !== undefined) room.limit = p.limit;
+                if (p.djMode !== undefined) { room.djMode = p.djMode; room.dj_mode = p.djMode; }
+                if (p.knockLimit !== undefined) { room.knockLimit = p.knockLimit; room.knock_limit = p.knockLimit; room.knockLimited = p.knockLimit; }
+            }
+            if (this.onRoomMetaChanged) { try { this.onRoomMetaChanged({ ...p }); } catch { /* 通知失败不影响已确认的修改 */ } }
+        };
+        for (let oi = 0; oi < ops.length; oi++) {
+            const op = ops[oi];
             const field = op.field, value = op.value;
             // 官方限流文案："Slow down, you're posting too fast!"（HTTP 200！）→ 等待重试
             let text = '', ok = false;
@@ -962,9 +1025,15 @@ class DrrrClient {
             }
             changed.push(field);
             replies.push(text.slice(0, 120));
-            if (ops.length > 1) await new Promise(r => setTimeout(r, 5000));   // 连改多项时留足间隔，避免 "Slow down"
+            if (field === 'room_name') applyPatch({ name: nameStr });
+            else if (field === 'room_description') applyPatch({ description: value });
+            else if (field === 'room_limit') applyPatch({ limit: Number(value) });
+            else if (field === 'dj_mode') applyPatch({ djMode: value === 'true' });
+            else if (field === 'knock_limit') applyPatch({ knockLimit: value === 'true' });
+            // 只在两项之间等待；最后一项成功后立即返回，避免白白多等 5 秒
+            if (oi < ops.length - 1) await new Promise(r => setTimeout(r, 5000));   // 连改多项时留足间隔，避免 "Slow down"
         }
-        return { changed, replies };
+        return { changed, replies, patch };
     }
 
     async _mod(action, nameOrId, { retries = 2 } = {}) {

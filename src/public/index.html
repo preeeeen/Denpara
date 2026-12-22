@@ -51,6 +51,8 @@
                     <span class="nplabel"><span class="np-note">♪</span><span class="np-label-text"> 同步听</span></span>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
+                    <span id="npRoomNow" class="np-room-now" hidden><span class="np-room-label">当前房间：</span><span id="npRoomNowTitle" class="np-room-title"></span></span>
+                    <button id="npSwitchViewed" type="button" class="np-switch-viewed" hidden>切换播放</button>
                     <button id="npPlay" disabled><span class="np-ico">▶</span><span class="np-txt">同步听</span></button>
                     <input id="npVol" type="range" min="0" max="1" step="0.01" value="0.3" title="同步听音量（默认 30%，调整后自动记住）">
                     <span id="npVolVal" class="npvol-val" title="当前同步听音量">30%</span>
@@ -77,7 +79,7 @@
                     </div>
                     <div id="composerInputWrap" class="composer-input-wrap">
                         <textarea id="msgInput" rows="1" placeholder="以此账号发言…（Enter 发送，Shift+Enter 换行，↑ 加载上一条）"></textarea>
-                        <button type="button" id="btnMeMode" class="me-mode-btn" style="display:none" title="轻言轻语" aria-label="轻言轻语" aria-pressed="false">轻</button>
+                        <button type="button" id="btnMeMode" class="me-mode-btn" style="display:none" title="发言模式（响 / 轻言轻语 / /me 动作）" aria-label="发言模式">响</button>
                     </div>
                     <button type="button" id="btnMedia" class="media-toggle" title="添加图片或链接 URL" aria-label="添加图片或链接 URL">🔗</button>
                     <button class="primary" id="btnSend">发送</button>
@@ -140,8 +142,9 @@
         <div class="checks">
             <label title="全局同步听：关闭后，所有账号和房间都不进行自动同步播放，仍可在底部同步听栏手动播放"><input type="checkbox" id="m-sync-listen" checked> 同步听（全局）</label>
             <label title="聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌"><input type="checkbox" id="m-autoplay"> 聊天自动点歌</label>
+            <label title="第三方直链优先：开启后先请求 .icu、GD Studio 等第三方直链，失败再回退同曲的官方网易链接，最后才用 QQ；关闭后不请求第三方音源直链，只走官方链接，会员歌可能只能试听"><input type="checkbox" id="m-direct" checked> 第三方直链优先</label>
         </div>
-        <div class="hint">同步听：关闭后所有账号和房间都不进行自动同步播放。聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌。</div>
+        <div class="hint">同步听：关闭后所有账号和房间都不进行自动同步播放。聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌；选歌优先网易云和原唱，网易没有可播版本才用 QQ。第三方直链优先：开启后先走第三方直链，失败再回退官方链接；关闭后只走官方链接，会员歌可能只能试听。</div>
         <button id="btnFm" class="fm-btn off" style="width:100%; padding:9px;">📻 FM漫游</button>
         <div class="hint fm-hint">播完一首自动推相似歌曲；房间里发「/FM漫游」开启、「/FM结束」停止（所有人可用）。</div>
         <div class="music-tabs" role="tablist" aria-label="音乐库">

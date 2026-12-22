@@ -659,7 +659,7 @@
     gap: 8px;
 }
 
-/* 轻言轻语按钮常显时给输入框留出左侧空间（覆盖 island textarea padding） */
+/* 三态发言模式按钮常显时给输入框留出左侧空间（覆盖 island textarea padding） */
 :root[data-theme="island"] .composer .composer-input-wrap.me-on textarea,
 :root[data-theme="island"] .composer .composer-input-wrap.has-me-btn textarea { padding-left: 44px; }
 :root[data-theme="island"] .composer #btnMeMode.me-mode-btn {

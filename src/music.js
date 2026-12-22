@@ -1,4 +1,4 @@
-// 点歌模块：网易优先 → .icu → GD → QQ 兜底；匹配打分，翻唱/live 降权；FM 自动推相似。
+// 点歌模块：网易主选、原唱优先；直链模式先 .icu → GD → 网易官方，最后 QQ 同名同歌手兜底；FM 自动推相似。
 'use strict';
 
 const { toSimplified, variants } = require('./hanconv');
@@ -199,18 +199,28 @@ function queryTitleRelated(query, song) {
 }
 
 // 翻唱识别与查询变体意图
-const COVER_QUERY_RE = /(?:cover|翻唱|翻自|翻版|covered\s+by|原唱|翻录)/i;
 const COVER_TITLE_RE = /(?:cover\s*by|covered\s+by|翻自|翻唱|cover\s*[:：]|原唱\s*[:：]|翻版|(?:^|[\s\-–—])cover(?:\s|$|[)）]))/i;
 const QUERY_VARIANT_CJK_RE = /(?:现场|演唱会|伴奏|纯音乐|翻唱|混音|不插电|小样|片段|试听|版本|版)/;
 const QUERY_VARIANT_ASCII_RE = /\b(?:live|covers?|covered|remix|remaster(?:ed)?|instrumental|acoustic|demo|dj|karaoke|off.?vocal)\b/i;
-const QUERY_COVER_CJK_RE = /(?:翻唱|翻自|翻版|原唱|翻录)/;
+const QUERY_COVER_CJK_RE = /(?:翻唱|翻自|翻版|翻录)/;
+const ORIGINAL_INTENT_RE = /(?:原唱|原版|原曲)/;
+const ORIGINAL_INTENT_WORD_RE = /^(?:原唱(?:版本|版)?|原版|原曲)$/;
 
 // 用户是否主动要了 live/伴奏/纯音乐（用于决定是否排除这类候选）
-const LIVE_VARIANT_RE = /(?:live|现场|演唱会|伴奏|纯音乐|instrumental|karaoke|off.?vocal|acoustic|不插电|翻唱|cover|remix|混音|dj|demo|小样|片段|试听|钢琴版|吉他版|女声版|男声版|粤语版|国语版|英文版|中文版)/i;
-const LIVE_QUERY_RE = /(?:live|现场|演唱会|伴奏|纯音乐|instrumental|karaoke|不插电|翻唱|cover|remix|混音|dj)/i;
+const LIVE_VARIANT_ASCII_RE = /\b(?:live|instrumental|karaoke|off.?vocal|acoustic|unplugged|cover|covered|remix|dj|demo)\b/i;
+const LIVE_VARIANT_CJK_RE = /(?:现场|演唱会|伴奏|纯音乐|不插电|翻唱|翻自|混音|小样|片段|试听|钢琴版|吉他版|女声版|男声版|童声版|粤语版|国语版|英文版|中文版)/;
+
+function stripOriginalIntent(text) {
+    return String(text || '').replace(/(?:原唱(?:版本|版)?|原版|原曲)/g, ' ');
+}
+
+function queryWantsOriginal(query) {
+    return ORIGINAL_INTENT_RE.test(String(query || ''));
+}
 
 function queryWantsVariant(q) {
-    const s = String(q || '');
+    // “原唱/原版/原曲”是想要原版，不是想要翻唱、现场版或某个改编版。
+    const s = stripOriginalIntent(q);
     return QUERY_VARIANT_CJK_RE.test(s) || QUERY_VARIANT_ASCII_RE.test(s);
 }
 
@@ -220,12 +230,14 @@ function isCoverTitle(name) {
 
 // 是否 live/伴奏/纯音乐/翻唱/remix 等变体版本（标题层面判定）
 function isLiveOrAccompaniment(name) {
-    return LIVE_VARIANT_RE.test(String(name || ''));
+    const s = String(name || '');
+    // 英文必须整词匹配，避免 Alive / Discover 里的 live / cover 被误判成版本标记。
+    return LIVE_VARIANT_ASCII_RE.test(s) || LIVE_VARIANT_CJK_RE.test(s);
 }
 
 // 用户是否在查询里主动写了 live/现场/伴奏 等
 function queryWantsLive(query) {
-    return LIVE_QUERY_RE.test(String(query || ''));
+    return queryWantsVariant(query);
 }
 
 function wantsCover(keyword) {
@@ -246,12 +258,19 @@ function titleCore(name) {
 function matchInfo(song, tokens, raw, ctx = {}) {
     const query = cleanKeyword(raw || (Array.isArray(tokens) ? tokens.join(' ') : ''));
     const rawN = normText(query);
-    const metaCover = Number(song && song.originCoverType) === 2;
-    const isOriginal = Number(song && song.originCoverType) === 1;
+    const originId = String((song && song.originSongId) || '');
+    const metaCover = Number(song && song.originCoverType) === 2
+        || !!(originId && originId !== String((song && song.id) || ''));
     const coverTitle = isCoverTitle(song && song.name) || metaCover;
+    // 只有可信的“原唱”元数据才算原唱；标题明写翻唱/来源指向另一首歌时不算。
+    const isOriginal = Number(song && song.originCoverType) === 1 && !coverTitle;
     const queryWantsCover = wantsCover(query);
+    const queryOriginal = queryWantsOriginal(query);
     const liveAcc = isLiveOrAccompaniment(song && song.name);
     const queryLive = queryWantsLive(query);
+    const wantsVariant = queryWantsVariant(query);
+    // 默认点歌就尽量选原唱；明确找翻唱/现场/伴奏等版本，或要求翻唱时，不强行拉回录音室原唱。
+    const preferOriginal = isOriginal && !queryWantsCover && (queryOriginal || !wantsVariant);
     // 用户没点 cover 时，翻唱标题里的「cover by.原歌手」不算进歌名匹配
     const titleForMatch = (coverTitle && !queryWantsCover) ? titleCore(song && song.name) : (song && song.name);
     const fullN = normText(titleForMatch);
@@ -324,6 +343,7 @@ function matchInfo(song, tokens, raw, ctx = {}) {
     const extraTokens = [];
     for (let i = 0; i < tokensN.length; i++) {
         const t = tokensN[i];
+        if (ORIGINAL_INTENT_WORD_RE.test(t)) continue;
         if (isVersionToken(t) || looksLikeVersion(t)) continue;
         const knownArtist = (hintArtistSet && hintArtistSet.has(t))
             || (artistKeySet && artistKeySet.has(t) && !isTitleWord(t, i));
@@ -360,12 +380,11 @@ function matchInfo(song, tokens, raw, ctx = {}) {
     if (artistTokens.length && artistHits === artistTokens.length) bonus += 8;
     if (artistExact) bonus += 10;
     const variant = fullN !== baseN;
-    const wantsVariant = queryWantsVariant(query);
     const coverPenalty = coverTitle && !queryWantsCover ? 60 : 0;
     const coverBonus = coverTitle && queryWantsCover ? 80 : 0;
     const penalty = (variant && !wantsVariant ? 15 : 0) + coverPenalty;
     const livePenalty = liveAcc && !queryLive ? 30 : 0;
-    const originalBonus = isOriginal && !queryWantsCover ? 12 : 0;
+    const originalBonus = preferOriginal ? 30 : 0;
     const popBonus = songPop(song) * 0.08;
     const albumBonus = (song && song.album && normText(song.album) === normText(baseName(song.name))) ? 2 : 0;
 
@@ -381,7 +400,7 @@ function matchInfo(song, tokens, raw, ctx = {}) {
         exactName, requiresArtist, qualified,
         coverTitle, queryWantsCover, coverPenalty, coverBonus,
         liveAcc, queryLive, livePenalty,
-        metaCover, isOriginal,
+        metaCover, isOriginal, queryOriginal, preferOriginal, originalBonus,
         query, rawN, fullN, baseN, artistN
     };
 }
@@ -1097,7 +1116,7 @@ function rankSongs(pool, keyword, opts = {}) {
         Number(b.info.qualified) - Number(a.info.qualified)
         || Number(a.info.liveAcc) - Number(b.info.liveAcc)   // 非 live 排前
         || b.info.score - a.info.score
-        || Number(b.info.isOriginal) - Number(a.info.isOriginal)
+        || Number(b.info.preferOriginal) - Number(a.info.preferOriginal)
         || songPop(b.song) - songPop(a.song)
         || Number(b.info.exactName) - Number(a.info.exactName)
         || a.idx - b.idx
@@ -1478,7 +1497,7 @@ class MusicManager {
         this._onHistory = opts.onHistory || null;
         this.dataDir = opts.dataDir || null;
         this.isSending = false;
-        this.lastRequestTs = 0;
+        this._requestAt = new Map();
         this.lastPlayed = null;
         this.fm = { enabled: false, seed: null, timer: null, failCount: 0, playedHistory: [] };
         this.albumQ = null;
@@ -1502,6 +1521,25 @@ class MusicManager {
         return this.config.music;
     }
 
+    // 点歌冷却按发言人隔离；requestCooldownSec=0 真正关闭冷却（旧版行为）。
+    _allowSongRequest(talk) {
+        const raw = this.cfg.requestCooldownSec;
+        const sec = (raw === undefined || raw === null || raw === '') ? 5 : Number(raw);
+        const waitMs = Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
+        if (!waitMs) return true;
+        const f = (talk && talk.from) || {};
+        const key = String(f.id || f.name || 'unknown');
+        const now = Date.now();
+        if (!(this._requestAt instanceof Map)) this._requestAt = new Map();
+        const last = this._requestAt.get(key) || 0;
+        if (now - last < waitMs) return false;
+        this._requestAt.set(key, now);
+        if (this._requestAt.size > 500) {
+            for (const [k, at] of this._requestAt) if (now - at >= waitMs) this._requestAt.delete(k);
+        }
+        return true;
+    }
+
     get fmStatus() {
         return {
             enabled: this.fm.enabled,
@@ -1510,7 +1548,55 @@ class MusicManager {
         };
     }
 
-    // 解析并点播：网易 outer → .icu → GD → 同歌手 → QQ；每层 np 确认
+    _thirdPartyEnabled() {
+        return this.cfg.directMode !== false;
+    }
+
+    // 关闭第三方直链后只发官方页面/官方匿名地址；仍保留“网易优先、QQ 最后兜底”。
+    async _playOfficialOnly(song, fmTag) {
+        let lastError = '';
+        if (song.source === 'netease' && song.id) {
+            const page = `https://music.163.com/song?id=${encodeURIComponent(String(song.id))}`;
+            const r = await this._playCandidates([{ url: page, tag: '网易页面', song }], fmTag);
+            if (r.ok) return r;
+            lastError = r.error;
+
+            const qqs = await findQqEquivalents(song, QQ_MAX_TRIES);
+            if (!qqs.length) return { ok: false, error: lastError || '官方网易页面未能播放' };
+            const anonCandidates = [];
+            for (const q of qqs) {
+                const url = await resolveQQAnonymous(q.id);
+                if (url) anonCandidates.push({ url, tag: 'QQ-匿名128k', song: Object.assign({}, q, { _tag: fmTag }) });
+            }
+            if (anonCandidates.length) {
+                const ar = await this._playCandidates(anonCandidates, fmTag);
+                if (ar.ok) return ar;
+                lastError = ar.error;
+            }
+            const pr = await this._playCandidates(
+                qqs.map(q => ({ url: qqPageUrl(q.id), tag: 'QQ等价', song: Object.assign({}, q, { _tag: fmTag }) })),
+                fmTag
+            );
+            return pr.ok ? pr : { ok: false, error: lastError || pr.error || '网易页面和 QQ 官方链接均未能播放' };
+        }
+        if (song.source === 'qqmusic' && song.id) {
+            const anon = await resolveQQAnonymous(song.id);
+            if (anon) {
+                const ar = await this._playCandidates([{ url: anon, tag: 'QQ-匿名128k', song }], fmTag);
+                if (ar.ok) return ar;
+                lastError = ar.error;
+            }
+            const pr = await this._playCandidates([{ url: qqPageUrl(song.id), tag: 'QQ页面', song }], fmTag);
+            return pr.ok ? pr : { ok: false, error: lastError || pr.error || 'QQ 官方链接未能播放' };
+        }
+        if (song.shareURL) {
+            return await this._playCandidates([{ url: song.shareURL, tag: '分享页', song }], fmTag);
+        }
+        return { ok: false, error: '没有可用的官方点播链接' };
+    }
+
+    // 解析并点播（directMode=true）：选定网易歌曲后先第三方 .icu → GD 直链，再同曲网易官方外链/页面 → 同歌手 → QQ。
+    // music.directMode=false 时跳过第三方直链，只走官方页面和 QQ 官方兜底；每层都确认 np。
     async play(song) {
         if (this.isSending) return { ok: false, error: '上一首歌还在处理中，稍候' };
         if (!this.client.room) return { ok: false, error: '不在房间里' };
@@ -1518,34 +1604,25 @@ class MusicManager {
         this.isSending = true;
         try {
             const fmTag = song._tag;
+            if (!this._thirdPartyEnabled()) {
+                return await this._playOfficialOnly(song, fmTag);
+            }
 
             if (song.source === 'netease') {
                 let lastError = '';
-                const probe = await probeNetease(song);
-                if (probe.playable) {
-                    const r = await this._playCandidates([
-                        { url: probe.url, tag: '网易外链', song }
-                    ], fmTag);
-                    if (r.ok) return r;
-                    lastError = r.error;
-                } else {
-                    lastError = probe.reason;
-                    this.log(`⏭️ 网易「${song.name} - ${song.artist}」不可匿名播放：${probe.reason}`);
-                }
-
-                // .icu 兜底
+                // directMode=true：先试第三方直链（网易歌曲身份已选定，这里只选更稳的播放地址）。
+                // 第三方都不可用时仍回到同曲的网易官方外链/页面，最后才轮到 QQ。
                 const icu = await resolveIcu(song);
                 if (icu.ok) {
-                    this.log(`🧰 尝试 .icu 兜底：${song.name} - ${song.artist}`);
+                    this.log(`🧰 优先尝试 .icu 直链：${song.name} - ${song.artist}`);
                     const r = await this._playCandidates(icuCandidates(icu, song), fmTag);
                     if (r.ok) return r;
                     lastError = r.error;
-                    this.log(`⚠️ .icu 兜底未生效：${r.error}`);
+                    this.log(`⚠️ .icu 直链未生效：${r.error}`);
                 } else {
                     this.log(`⏭️ .icu 也无播放地址：${icu.reason}`);
                 }
 
-                // GD Studio 直链
                 const gd = await resolveGd(song);
                 if (gd.ok) {
                     this.log(`🧰 尝试 GD Studio 直链：${song.name} - ${song.artist}`);
@@ -1556,6 +1633,23 @@ class MusicManager {
                 } else {
                     this.log(`⏭️ GD 也无播放地址：${gd.reason}`);
                 }
+
+                // 第三方直链未成功后，回退同曲的网易官方匿名外链和官方页面。
+                const probe = await probeNetease(song);
+                if (probe.playable) {
+                    const r = await this._playCandidates([
+                        { url: probe.url, tag: '网易外链', song }
+                    ], fmTag);
+                    if (r.ok) return r;
+                    lastError = r.error;
+                } else {
+                    lastError = lastError || probe.reason;
+                    this.log(`⏭️ 网易「${song.name} - ${song.artist}」不可匿名播放：${probe.reason}`);
+                }
+                const page = `https://music.163.com/song?id=${encodeURIComponent(String(song.id))}`;
+                const pageResult = await this._playCandidates([{ url: page, tag: '网易页面', song }], fmTag);
+                if (pageResult.ok) return pageResult;
+                lastError = lastError || pageResult.error;
 
                 // 同歌手录音室版
                 const alts = await findNeteaseByArtist(song, 3);
@@ -1604,7 +1698,7 @@ class MusicManager {
                 }
                 return {
                     ok: false,
-                    error: lastError || '没有可匿名播放的网易版本，.icu 和 QQ 也没有可用地址'
+                    error: lastError || '没有可播放的网易版本，第三方直链、官方和 QQ 均无可用地址'
                 };
             }
 
@@ -1613,17 +1707,9 @@ class MusicManager {
                 const ne = await findNeteaseByArtist(song, 1);
                 if (ne.length) {
                     const neSong = ne[0];
-                    const probe = await probeNetease(neSong);
-                    if (probe.playable) {
-                        const r = await this._playCandidates([
-                            { url: probe.url, tag: '网易外链', song: neSong }
-                        ], fmTag);
-                        if (r.ok) return r;
-                        lastError = r.error;
-                    }
                     const icu = await resolveIcu(neSong);
                     if (icu.ok) {
-                        this.log(`🧰 QQ 曲目改用网易 .icu 兜底：${neSong.name} - ${neSong.artist}`);
+                        this.log(`🧰 QQ 曲目优先用网易 .icu 直链：${neSong.name} - ${neSong.artist}`);
                         const r = await this._playCandidates(icuCandidates(icu, neSong), fmTag);
                         if (r.ok) return r;
                         lastError = r.error;
@@ -1632,6 +1718,14 @@ class MusicManager {
                     if (gd.ok) {
                         this.log(`🧰 QQ 曲目改用 GD Studio 直链：${neSong.name} - ${neSong.artist}`);
                         const r = await this._playCandidates(gdCandidates(gd, neSong), fmTag);
+                        if (r.ok) return r;
+                        lastError = r.error;
+                    }
+                    const probe = await probeNetease(neSong);
+                    if (probe.playable) {
+                        const r = await this._playCandidates([
+                            { url: probe.url, tag: '网易外链', song: neSong }
+                        ], fmTag);
                         if (r.ok) return r;
                         lastError = r.error;
                     }
@@ -2117,9 +2211,7 @@ class MusicManager {
         if (this.cfg.autoPlay !== false) {
             const am = text.match(/^[\/／]\s*点(?:播)?专辑\s*[:：]?\s*(.+)$/);
             if (am) {
-                const albumCooldown = (Number(this.cfg.requestCooldownSec) || 5) * 1000;
-                if (Date.now() - this.lastRequestTs < albumCooldown) return true;
-                this.lastRequestTs = Date.now();
+                if (!this._allowSongRequest(talk)) return true;
                 this.log(`💿 ${from || '有人'} 点播专辑: ${am[1].trim()}`);
                 const ar = await this.quickPlayAlbum(am[1].trim()).catch(e => ({ ok: false, error: e.message }));
                 if (!ar.ok) {
@@ -2134,9 +2226,7 @@ class MusicManager {
         if (!m) return false;
         const keyword = m[1].trim();
         if (!keyword || keyword === '歌' || keyword === '一首歌' || keyword === '首歌') return false;
-        const cooldown = (Number(this.cfg.requestCooldownSec) || 5) * 1000;
-        if (Date.now() - this.lastRequestTs < cooldown) return true;
-        this.lastRequestTs = Date.now();
+        if (!this._allowSongRequest(talk)) return true;
 
         this.log(`🎵 ${from || '有人'} 点播: ${keyword}`);
         const r = await this.quickPlay(keyword);
@@ -2146,7 +2236,7 @@ class MusicManager {
         return true;
     }
 
-    // 网易云优先：高重合度 → 匿名可播 → QQ 同名同歌手兜底
+    // 网易云主选、原唱优先；选定后直链模式先 .icu/GD，再同曲官方地址，最后 QQ 同名同歌手兜底。
     async quickPlay(keyword) {
         if (this.isSending) return { ok: false, error: '上一首歌还在处理中，稍候' };
         this.isSending = true;
@@ -2177,69 +2267,12 @@ class MusicManager {
 
         await enrichSongs(nePool, { query, wantsCover: wantsCoverQuery });
 
-        let neRanked = rankSongs(nePool, query);
-        let neQualified = neRanked.filter(x => x.info.qualified);
-        let neCandidates = pickNeteaseCandidates(nePool, query, NET_EASE_MAX_TRIES);
-        let ref = (neCandidates[0] && neCandidates[0].song) || null;
-        let aliasFallback = false;
-
-        // 网易别名映射兜底
-        if (!neRanked.some(x => x.info.nameScore >= 0.6) && neRanked.length > 0) {
-            aliasFallback = true;
-            const byOrigin = neRanked.slice().sort((a, b) => (a.idx || 0) - (b.idx || 0));
-            neQualified = byOrigin.slice(0, NET_EASE_MAX_TRIES);
-            neCandidates = neQualified;
-            ref = neCandidates[0].song;
-            this.log(`🧭 歌名与查询无字面重合，改按网易云搜索排序：${neCandidates[0].song.name} - ${neCandidates[0].song.artist}`);
-        }
-
-        // ①-b 用 QQ 搜索做原唱识别（只决定参照，不优先播放 QQ）
-        if (!aliasFallback && !wantsCoverQuery) {
-            const exact = neQualified.filter(x => x.info.nameScore >= 0.99);
-            const artistSet = new Set(exact.map(x => normText(x.song.artist)).filter(Boolean));
-            const queryHasArtist = neQualified.some(x => x.info.requiresArtist);
-            const ambiguous = artistSet.size > 1 || neQualified.length === 0;
-            if (!queryHasArtist || ambiguous) {
-                const qqHintPool = await searchQQ(query, 0, 10);
-                const hintTop = rankSongs(qqHintPool, query)
-                    .find(x => x.info.qualified
-                        && x.info.nameScore >= 0.95
-                        && !x.info.coverTitle
-                        && (queryWantsVariant(query) || !variantTag(x.song.name)));
-                if (hintTop) {
-                    const queryN = normText(query);
-                    const hintArtists = splitArtists(hintTop.song.artist);
-                    const hintArtistInQuery = hintArtists.some(a => a && queryN.includes(a));
-                    this.log(`🧭 用 QQ 识别原唱：${hintTop.song.name} - ${hintTop.song.artist}`);
-                    const matching = neQualified.filter(x => artistContains(hintTop.song, x.song));
-                    if (matching.length) {
-                        neCandidates = matching.slice(0, NET_EASE_MAX_TRIES);
-                        ref = neCandidates[0].song;
-                    } else {
-                        const neByArtist = await findNeteaseByArtist(hintTop.song, NET_EASE_MAX_TRIES);
-                        if (neByArtist.length) {
-                            await enrichSongs(neByArtist, { query: `${hintTop.song.name} ${hintTop.song.artist}`, wantsCover: false });
-                            const known = new Set(nePool.map(s => String(s.id)));
-                            for (const s of neByArtist) {
-                                const id = String(s.id);
-                                if (known.has(id)) continue;
-                                known.add(id);
-                                nePool.push(s);
-                            }
-                            neRanked = rankSongs(nePool, query);
-                            neQualified = neRanked.filter(x => x.info.qualified);
-                            neCandidates = pickNeteaseCandidates(nePool, query, NET_EASE_MAX_TRIES);
-                            ref = (neCandidates[0] && neCandidates[0].song) || null;
-                            if (ref) this.log(`🧭 按原唱目录找到网易版本：${ref.name} - ${ref.artist}`);
-                        } else if (hintArtistInQuery || ambiguous) {
-                            neQualified = [];
-                            neCandidates = [];
-                            ref = null;
-                            this.log(`🧭 网易无「${hintTop.song.name} - ${hintTop.song.artist}」版本，交给 QQ`);
-                        }
-                    }
-                }
-            }
+        // 选歌身份只由网易云决定：QQ 不参与原唱裁决，也不能改写或清空网易候选。
+        // 只有下面整段网易链路全部失败（或网易没有高置信度候选）后，才进入 QQ 兜底。
+        const neCandidates = pickNeteaseCandidates(nePool, query, NET_EASE_MAX_TRIES);
+        const ref = (neCandidates[0] && neCandidates[0].song) || null;
+        if (!neCandidates.length && nePool.length) {
+            this.log('🔎 网易结果与查询匹配不足，不按搜索原始顺序猜歌；转 QQ 兜底');
         }
 
         if (neCandidates.length) {
@@ -2250,26 +2283,23 @@ class MusicManager {
         }
 
         let lastError = '';
+        const thirdParty = this._thirdPartyEnabled();
         for (const cand of neCandidates) {
-            const probe = await probeNetease(cand.song);
-            if (probe.playable) {
-                const r = await this._playCandidates([
-                    { url: probe.url, tag: '网易外链', song: cand.song }
-                ]);
+            if (!thirdParty) {
+                const page = `https://music.163.com/song?id=${encodeURIComponent(String(cand.song.id))}`;
+                const r = await this._playCandidates([{ url: page, tag: '网易页面', song: cand.song }]);
                 if (r.ok) return r;
                 lastError = r.error;
-            } else {
-                lastError = probe.reason;
-                this.log(`⏭️ 网易候选「${cand.song.name} - ${cand.song.artist}」不可匿名播放：${probe.reason}`);
+                continue;
             }
-
+            // directMode=true：选定的网易候选先试第三方直链，失败后再走同曲官方外链/页面。
             const icu = await resolveIcu(cand.song);
             if (icu.ok) {
-                this.log(`🧰 使用 .icu 兜底：${cand.song.name} - ${cand.song.artist}`);
+                this.log(`🧰 优先使用 .icu 直链：${cand.song.name} - ${cand.song.artist}`);
                 const r = await this._playCandidates(icuCandidates(icu, cand.song));
                 if (r.ok) return r;
                 lastError = r.error;
-                this.log(`⚠️ .icu 兜底未生效：${r.error}`);
+                this.log(`⚠️ .icu 直链未生效：${r.error}`);
             } else {
                 this.log(`⏭️ .icu 无播放地址：${icu.reason}`);
                 lastError = icu.reason;
@@ -2285,17 +2315,39 @@ class MusicManager {
             } else if (lastError) {
                 this.log(`⏭️ GD 也无播放地址：${gd.reason}`);
             }
+
+            const probe = await probeNetease(cand.song);
+            if (probe.playable) {
+                const r = await this._playCandidates([
+                    { url: probe.url, tag: '网易外链', song: cand.song }
+                ]);
+                if (r.ok) return r;
+                lastError = r.error;
+            } else {
+                lastError = lastError || probe.reason;
+                this.log(`⏭️ 网易候选「${cand.song.name} - ${cand.song.artist}」不可匿名播放：${probe.reason}`);
+            }
+
+            const page = `https://music.163.com/song?id=${encodeURIComponent(String(cand.song.id))}`;
+            const pageResult = await this._playCandidates([{ url: page, tag: '网易页面', song: cand.song }]);
+            if (pageResult.ok) return pageResult;
+            lastError = lastError || pageResult.error;
         }
 
         // ② QQ 同名同歌手兜底
         if (ref) {
             const qqs = await findQqEquivalents(ref, QQ_MAX_TRIES);
             if (qqs.length) {
-                this.log(`🔁 网易/.icu 都失败，尝试 QQ 同名同歌手版本（${qqs.length} 首）`);
-                // 匿名 128k 优先
+                this.log(`🔁 网易第三方直链与官方地址都失败，尝试 QQ 同名同歌手版本（${qqs.length} 首）`);
+                // 官方匿名 128k 优先（directMode=false 时不请求第三方 QQ 解析）
                 const anonCandidates = [];
                 for (const q of qqs) {
-                    const a = await resolveQQ({ id: q.id, source: 'qqmusic' });
+                    let a = null;
+                    if (thirdParty) a = await resolveQQ({ id: q.id, source: 'qqmusic' });
+                    else {
+                        const officialUrl = await resolveQQAnonymous(q.id);
+                        if (officialUrl) a = { url: officialUrl, tag: 'QQ-匿名128k' };
+                    }
                     if (a && a.url) {
                         anonCandidates.push({ url: a.url, tag: a.tag || 'QQ匿名', song: q });
                     }
@@ -2339,22 +2391,14 @@ class MusicManager {
             .slice(0, QQ_MAX_TRIES);
 
         const qqTop = qqRanked.find(x => x.info.qualified);
-        if (qqTop) {
+        if (thirdParty && qqTop) {
             const neByArtist = await findNeteaseByArtist(qqTop.song, 1);
             if (neByArtist.length) {
                 const neSong = neByArtist[0];
                 this.log(`🧭 按 QQ 线索反查网易：${neSong.name} - ${neSong.artist}`);
-                const probe = await probeNetease(neSong);
-                if (probe.playable) {
-                    const r = await this._playCandidates([
-                        { url: probe.url, tag: '网易外链', song: neSong }
-                    ]);
-                    if (r.ok) return r;
-                    lastError = r.error;
-                }
                 const icu = await resolveIcu(neSong);
                 if (icu.ok) {
-                    this.log(`🧰 使用 .icu 兜底：${neSong.name} - ${neSong.artist}`);
+                    this.log(`🧰 优先使用 .icu 直链：${neSong.name} - ${neSong.artist}`);
                     const r = await this._playCandidates(icuCandidates(icu, neSong));
                     if (r.ok) return r;
                     lastError = r.error;
@@ -2366,6 +2410,14 @@ class MusicManager {
                     if (r.ok) return r;
                     lastError = r.error;
                 }
+                const probe = await probeNetease(neSong);
+                if (probe.playable) {
+                    const r = await this._playCandidates([
+                        { url: probe.url, tag: '网易外链', song: neSong }
+                    ]);
+                    if (r.ok) return r;
+                    lastError = r.error;
+                }
             }
         }
 
@@ -2374,7 +2426,12 @@ class MusicManager {
             // 匿名 128k 优先
             const anonCandidates = [];
             for (const x of qqCandidates) {
-                const a = await resolveQQ({ id: x.song.id, source: 'qqmusic' });
+                let a = null;
+                if (thirdParty) a = await resolveQQ({ id: x.song.id, source: 'qqmusic' });
+                else {
+                    const officialUrl = await resolveQQAnonymous(x.song.id);
+                    if (officialUrl) a = { url: officialUrl, tag: 'QQ-匿名128k' };
+                }
                 if (a && a.url) anonCandidates.push({ url: a.url, tag: a.tag || 'QQ匿名', song: x.song });
             }
             if (anonCandidates.length) {

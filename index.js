@@ -6,6 +6,7 @@
 
 const { AccountManager } = require('./src/accounts');
 const { PanelServer } = require('./src/server');
+const APP_VERSION = require('./package.json').version;
 
 function consoleLine(line) {
     const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -14,7 +15,7 @@ function consoleLine(line) {
 
 async function main() {
     console.log('==========================================================');
-    console.log('  Denpara v2.0 —— 多账号全自动独立挂机');
+    console.log(`  Denpara v${APP_VERSION} —— 多账号全自动独立挂机`);
     console.log('==========================================================');
     console.log('  🌐 网络：DNS 优先 IPv4（规避 IPv6 链路卡死导致的假掉线）');
 

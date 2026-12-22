@@ -1,5 +1,6 @@
 /* 临时聊天记录查看器（模块化，可整块移除）
- * 支持导入聊天记录 JSON 与导出 TXT，只读本地文件，不联网、不持久化。 */
+ * 支持从 Denpara 面板读取已保存的房间聊天记录、搜索/过滤，也保留导入本地 JSON/TXT。
+ * 只读预览，不改动原聊天记录；只在本浏览器 localStorage 记忆上次选择的账号+房间 ID。 */
 (function () {
     'use strict';
 
@@ -7,23 +8,35 @@
     if (ROOT.__DRRR_TEMP_LOG_VIEWER__) return;
 
     const NOTICE_TEXT = '此聊天会话为临时页，关闭或退出后，页面不会保留。';
-    const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host']);
+    const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host', 'roll', 'kick', 'ban', 'unban']);
     const DEVICE_MAP = {
         bot: ['🔧', '机器人'], desktop: ['💻', '电脑'], mobile: ['📱', '手机'], tablet: ['📱', '平板'],
         tv: ['📺', '电视'], console: ['🎮', '游戏机'], glass: ['🥽', '眼镜'], watch: ['⌚', '手表']
     };
     const STYLE_ID = 'tempLogViewerStyle';
     const CHUNK_SIZE = 600;
+    const SELECTION_KEY = 'denpara.tempLogViewer.selection.v1';
     const state = {
         open: false,
         fileName: '',
         roomName: '',
         entries: [],
+        allEntries: [],
         rendered: 0,
         olderEnd: 0,
         loadingOlder: false,
         stickBottom: true,
         renderToken: 0,
+        openToken: 0,
+        roomCatalogToken: 0,
+        roomLoadToken: 0,
+        roomOptions: [],
+        roomCatalogs: [],
+        selectedIndex: -1,
+        loadingRoom: false,
+        search: { keyword: '', sender: '', tc: '', from: '', to: '' },
+        searchTimer: null,
+        source: null,
         els: {},
         bound: false,
         narrowBound: false
@@ -110,6 +123,17 @@
         if (!message && type === 'self-join') message = '加入了房间';
 
         let to = '';
+        let toUser = null;
+        const rawToUser = (it.toUser && typeof it.toUser === 'object') ? it.toUser : ((it.to && typeof it.to === 'object') ? it.to : null);
+        if (rawToUser) {
+            toUser = {
+                id: String(rawToUser.id || ''),
+                name: String(rawToUser.name || rawToUser.nickname || ''),
+                icon: String(rawToUser.icon || ''),
+                tripcode: String(rawToUser.tripcode || rawToUser.tc || '').replace(/^#/, ''),
+                device: String(rawToUser.device || '')
+            };
+        }
         if (it.to && typeof it.to === 'object') to = String(it.to.name || it.to.id || '');
         else if (it.to != null) to = String(it.to);
         const toName = it.toName != null ? String(it.toName) : '';
@@ -124,6 +148,7 @@
             self: !!it.self,
             to,
             toName,
+            toUser,
             secret: !!it.secret,
             loudness: it.loudness,
             device: String(it.device || (from && from.device) || ''),
@@ -276,6 +301,83 @@
         return String(name || '').replace(/\.[a-z0-9]+$/i, '');
     }
 
+    // ---------------- 搜索过滤 / 房间选择记忆（纯函数，便于单测） ----------------
+    function tcKey(v) { return String(v == null ? '' : v).trim().replace(/^#/, '').toLowerCase(); }
+    function normalizeSearchFilters(input) {
+        const f = input || {};
+        return {
+            keyword: String(f.keyword == null ? '' : f.keyword).trim().toLowerCase(),
+            sender: String(f.sender == null ? '' : f.sender).trim().toLowerCase(),
+            tc: tcKey(f.tc),
+            from: normalizeDayKey(f.from),
+            to: normalizeDayKey(f.to)
+        };
+    }
+    function hasActiveSearch(filters) {
+        const f = normalizeSearchFilters(filters);
+        return !!(f.keyword || f.sender || f.tc || f.from || f.to);
+    }
+    function entryMatchesFilters(e, rawFilters) {
+        if (!e) return false;
+        const f = normalizeSearchFilters(rawFilters);
+        if (f.keyword) {
+            const hay = [e.message, e.from && e.from.name, e.from && e.from.id, e.from && e.from.tripcode,
+                e.to, e.toName, e.toUser && e.toUser.name, e.toUser && e.toUser.tripcode]
+                .map(v => String(v == null ? '' : v).toLowerCase());
+            if (!hay.some(v => v.includes(f.keyword))) return false;
+        }
+        if (f.sender && !String((e.from && e.from.name) || '').toLowerCase().includes(f.sender)) return false;
+        if (f.tc) {
+            const tcs = [e.from && e.from.tripcode, e.toUser && e.toUser.tripcode].map(tcKey);
+            if (!tcs.some(v => v.includes(f.tc))) return false;
+        }
+        if (f.from || f.to) {
+            const day = entryDayKey(e);
+            if (!day) return false;
+            if (f.from && day < f.from) return false;
+            if (f.to && day > f.to) return false;
+        }
+        return true;
+    }
+    function filterEntries(entries, rawFilters) {
+        const list = Array.isArray(entries) ? entries : [];
+        const f = normalizeSearchFilters(rawFilters);
+        if (!hasActiveSearch(f)) return list.slice();
+        return list.filter(e => entryMatchesFilters(e, f));
+    }
+    function readSavedSelection() {
+        try {
+            const raw = ROOT.localStorage && ROOT.localStorage.getItem(SELECTION_KEY);
+            if (!raw) return null;
+            const v = JSON.parse(raw);
+            if (!v || typeof v !== 'object' || !v.accountId || !v.roomKey) return null;
+            const byAccount = (v.byAccount && typeof v.byAccount === 'object') ? v.byAccount : {};
+            return { accountId: String(v.accountId), roomKey: String(v.roomKey), byAccount };
+        } catch { return null; }
+    }
+    function writeSavedSelection(accountId, roomKey) {
+        try {
+            const prev = readSavedSelection();
+            const byAccount = { ...((prev && prev.byAccount) || {}) };
+            byAccount[String(accountId)] = String(roomKey);
+            const obj = { accountId: String(accountId), roomKey: String(roomKey), byAccount };
+            ROOT.localStorage.setItem(SELECTION_KEY, JSON.stringify(obj));
+            return obj;
+        } catch { return null; }
+    }
+    function rememberedOptionIndex(options, saved) {
+        const list = Array.isArray(options) ? options : [];
+        if (!saved) return -1;
+        let idx = list.findIndex(o => o.accountId === String(saved.accountId) && o.roomKey === String(saved.roomKey));
+        if (idx < 0 && saved.byAccount) {
+            let cur = '';
+            try { cur = String((typeof S !== 'undefined' && S && S.accountId) || ''); } catch { cur = ''; }
+            const roomKey = cur && saved.byAccount[cur];
+            if (roomKey) idx = list.findIndex(o => o.accountId === cur && o.roomKey === String(roomKey));
+        }
+        return idx;
+    }
+
     // ---------------- 样式（自注入，删除本文件即一并消失） ----------------
     function cssText() {
         return `
@@ -339,6 +441,29 @@ header.temp-log-top {
 }
 .temp-log-inner .talk.date-sep .date-sep-line::after { background: linear-gradient(90deg, var(--line-strong), transparent); }
 .temp-log-empty { padding: 20px; text-align: center; color: var(--dim); font-size: 12px; }
+.temp-log-server { display:flex; flex-direction:column; gap:8px; padding:11px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
+.temp-log-server-title { font-size:12.5px; font-weight:700; color:var(--txt); }
+.temp-log-pick-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.temp-log-pick-row select { flex:1 1 200px; min-width:0; max-width:100%; }
+#tempLogRoomPick, #tempLogRoomSwitch, .temp-log-toolbar input {
+    background:var(--panel-solid); color:var(--txt); border:1px solid var(--line-strong);
+    border-radius:6px; padding:5px 8px; font:inherit; font-size:12px; outline:none;
+}
+#tempLogRoomPick:focus, #tempLogRoomSwitch:focus, .temp-log-toolbar input:focus { border-color:var(--acc2); }
+.temp-log-pick-hint { font-size:11.5px; line-height:1.55; color:var(--dim); }
+.temp-log-or { font-size:11.5px; color:var(--dim); text-align:center; margin:1px 0; }
+.temp-log-toolbar {
+    display:flex; flex-direction:column; gap:6px; padding:8px 16px;
+    border-bottom:1px solid var(--line); flex-shrink:0; background:var(--panel);
+}
+.temp-log-toolbar-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.temp-log-toolbar-row label { display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--dim); white-space:nowrap; }
+.temp-log-toolbar select { flex:1 1 220px; min-width:0; max-width:100%; }
+.temp-log-toolbar input[type="search"], .temp-log-toolbar input[type="text"] { flex:1 1 150px; min-width:0; }
+.temp-log-toolbar input[type="date"] { width:130px; max-width:100%; }
+.temp-log-toolbar button { padding:4px 11px; font-size:11.5px; flex:0 0 auto; }
+.temp-log-search-status { font-size:11.5px; color:var(--dim); min-height:16px; line-height:1.45; }
+.temp-log-search-status.active { color:var(--acc2); }
 :root[data-theme="island"] header.temp-log-top {
     background: var(--island-content); backdrop-filter: none;
     border-bottom: 2px solid var(--island-border);
@@ -377,6 +502,12 @@ header.temp-log-top {
     .temp-log-chatbar .tmp-mode-hint { display: none; }
     .temp-log-dialog { padding: 14px; }
     .temp-log-list { padding: 6px 0 10px; gap: 1px; }
+    .temp-log-toolbar { padding:6px 10px; gap:5px; }
+    .temp-log-toolbar-row { gap:5px; }
+    .temp-log-toolbar select { flex-basis:100%; }
+    .temp-log-toolbar input[type="search"], .temp-log-toolbar input[type="text"] { flex:1 1 130px; }
+    .temp-log-toolbar input[type="date"] { width:120px; }
+    .temp-log-toolbar-row label { font-size:11px; }
 }`;
     }
     function injectStyle() {
@@ -415,9 +546,18 @@ header.temp-log-top {
                 '<div class="temp-log-dtitle">🗒️ 临时聊天记录</div>' +
                 '<div class="temp-log-notice">' + NOTICE_TEXT + '</div>' +
                 '<div class="temp-log-err" id="tempLogErr" style="display:none"></div>' +
+                '<div class="temp-log-server">' +
+                    '<div class="temp-log-server-title">📚 直接预览 Denpara 已保存的聊天记录</div>' +
+                    '<div class="temp-log-pick-row">' +
+                        '<select id="tempLogRoomPick" aria-label="选择要预览的账号和房间"><option value="-1">正在读取已保存的房间…</option></select>' +
+                        '<button type="button" class="primary" id="tempLogLoadRoom" disabled>打开所选记录</button>' +
+                    '</div>' +
+                    '<div class="temp-log-pick-hint" id="tempLogRoomPickHint">按账号/房间列出本机保存的聊天记录；只读预览，不改动原记录。会记住上次选中的房间 ID。</div>' +
+                '</div>' +
+                '<div class="temp-log-or">—— 或者导入电脑里的聊天记录文件 ——</div>' +
                 '<div class="temp-log-actions">' +
                     '<button type="button" id="tempLogCancel">取消</button>' +
-                    '<button type="button" class="primary" id="tempLogImport1">导入记录</button>' +
+                    '<button type="button" id="tempLogImport1">导入本地文件</button>' +
                 '</div>' +
             '</div>' +
             '<div class="temp-log-page" id="tempLogPage" style="display:none">' +
@@ -429,7 +569,7 @@ header.temp-log-top {
                     '</div>' +
                     '<span class="spacer"></span>' +
                     '<div class="top-actions" role="group" aria-label="临时记录操作">' +
-                        '<button type="button" id="tempLogImport2" title="导入记录" aria-label="导入记录"><span class="tb-ico">⤓</span><span class="tb-txt">导入记录</span></button>' +
+                        '<button type="button" id="tempLogImport2" title="导入本地文件" aria-label="导入本地文件"><span class="tb-ico">⤓</span><span class="tb-txt">导入本地文件</span></button>' +
                         '<button type="button" class="primary" id="tempLogClose" title="关闭" aria-label="关闭"><span class="tb-ico">✕</span><span class="tb-txt">关闭</span></button>' +
                     '</div>' +
                 '</header>' +
@@ -438,6 +578,21 @@ header.temp-log-top {
                     '<span class="tmp-meta" id="tempLogMeta">已显示 0 条 · 聊天记录完整保存（不设上限）</span>' +
                     '<span class="spacer"></span>' +
                     '<span class="tmp-mode-hint" id="tempLogModeHint">临时页 · 关闭后不保留</span>' +
+                '</div>' +
+                '<div class="temp-log-toolbar" id="tempLogToolbar">' +
+                    '<div class="temp-log-toolbar-row">' +
+                        '<select id="tempLogRoomSwitch" title="切换已保存的房间记录" aria-label="切换已保存的房间记录"></select>' +
+                        '<button type="button" id="tempLogRefreshRooms">🔄 刷新房间列表</button>' +
+                    '</div>' +
+                    '<div class="temp-log-toolbar-row">' +
+                        '<input type="search" id="tempLogSearchKeyword" placeholder="关键词 / 消息 / 名字 / TC…" aria-label="关键词搜索">' +
+                        '<input type="text" id="tempLogSearchSender" placeholder="发送者名字" aria-label="按发送者名字筛选">' +
+                        '<input type="text" id="tempLogSearchTc" placeholder="TC（不含#）" aria-label="按Tripcode筛选">' +
+                        '<label>时间 <input type="date" id="tempLogSearchFrom" aria-label="起始日期"></label>' +
+                        '<label>→ <input type="date" id="tempLogSearchTo" aria-label="结束日期"></label>' +
+                        '<button type="button" id="tempLogSearchClear">清除条件</button>' +
+                    '</div>' +
+                    '<div class="temp-log-search-status" id="tempLogSearchStatus" role="status"></div>' +
                 '</div>' +
                 '<div class="temp-log-list" id="tempLogList"><div class="temp-log-inner" id="tempLogInner"></div></div>' +
             '</div>' +
@@ -455,7 +610,19 @@ header.temp-log-top {
             loadOlder: mask.querySelector('#tempLogLoadOlder'),
             inner: mask.querySelector('#tempLogInner'),
             list: mask.querySelector('#tempLogList'),
-            fileInput: mask.querySelector('#tempLogFile')
+            fileInput: mask.querySelector('#tempLogFile'),
+            roomPick: mask.querySelector('#tempLogRoomPick'),
+            roomPickHint: mask.querySelector('#tempLogRoomPickHint'),
+            loadRoom: mask.querySelector('#tempLogLoadRoom'),
+            roomSwitch: mask.querySelector('#tempLogRoomSwitch'),
+            refreshRooms: mask.querySelector('#tempLogRefreshRooms'),
+            searchKeyword: mask.querySelector('#tempLogSearchKeyword'),
+            searchSender: mask.querySelector('#tempLogSearchSender'),
+            searchTc: mask.querySelector('#tempLogSearchTc'),
+            searchFrom: mask.querySelector('#tempLogSearchFrom'),
+            searchTo: mask.querySelector('#tempLogSearchTo'),
+            searchClear: mask.querySelector('#tempLogSearchClear'),
+            searchStatus: mask.querySelector('#tempLogSearchStatus')
         };
         state.els = els;
 
@@ -464,6 +631,15 @@ header.temp-log-top {
         mask.querySelector('#tempLogImport2').addEventListener('click', pick);
         mask.querySelector('#tempLogCancel').addEventListener('click', close);
         mask.querySelector('#tempLogClose').addEventListener('click', close);
+        if (els.loadRoom) els.loadRoom.addEventListener('click', onDialogLoadRoom);
+        if (els.roomPick) els.roomPick.addEventListener('change', syncDialogLoadButton);
+        if (els.roomSwitch) els.roomSwitch.addEventListener('change', onRoomSwitchChosen);
+        if (els.refreshRooms) els.refreshRooms.addEventListener('click', () => { refreshRoomCatalog({ keepSelection: true }); });
+        for (const el of [els.searchKeyword, els.searchSender, els.searchTc, els.searchFrom, els.searchTo]) {
+            if (el) el.addEventListener('input', scheduleSearchApply);
+            if (el) el.addEventListener('change', scheduleSearchApply);
+        }
+        if (els.searchClear) els.searchClear.addEventListener('click', clearSearchFilters);
         if (els.loadOlder) els.loadOlder.addEventListener('click', onLoadOlderClick);
         mask.addEventListener('click', (ev) => {
             if (ev.target === mask && !mask.classList.contains('is-page')) close();
@@ -540,9 +716,31 @@ function viewerAtBottom() {
     }
     function updateChatBar() {
         const meta = state.els.meta;
+        const active = hasActiveSearch(state.search);
+        const total = (state.allEntries || state.entries || []).length;
+        const matched = (state.entries || []).length;
         if (meta) {
-            if (isNarrow()) meta.textContent = '显示 ' + state.rendered + ' 条 · 临时查看';
-            else meta.textContent = '已显示 ' + state.rendered + ' 条 · 聊天记录完整保存（不设上限）';
+            if (active) {
+                meta.textContent = isNarrow()
+                    ? ('匹配 ' + matched + '/' + total + ' · 显示 ' + state.rendered)
+                    : ('已筛选：匹配 ' + matched + ' / 总 ' + total + ' 条 · 当前已显示 ' + state.rendered + ' 条（只读预览，原记录未改动）');
+            } else if (isNarrow()) meta.textContent = '显示 ' + state.rendered + ' 条 · 临时查看';
+            else meta.textContent = '已显示 ' + state.rendered + ' 条 · 共 ' + total + ' 条 · 聊天记录完整保存（不设上限）';
+        }
+        const status = state.els.searchStatus;
+        if (status) {
+            if (active) {
+                const bits = [];
+                if (state.search.keyword) bits.push('关键词「' + state.search.keyword + '」');
+                if (state.search.sender) bits.push('发送者「' + state.search.sender + '」');
+                if (state.search.tc) bits.push('TC「' + state.search.tc + '」');
+                if (state.search.from || state.search.to) bits.push('时间 ' + (state.search.from || '最早') + ' → ' + (state.search.to || '最新'));
+                status.textContent = '已筛选：' + matched + ' / ' + total + ' 条 · ' + bits.join(' · ');
+                status.classList.add('active');
+            } else {
+                status.textContent = total ? ('显示全部 ' + total + ' 条（可输入关键词/名字/TC 或选择日期范围筛选）') : '选择房间后即可预览和搜索。';
+                status.classList.remove('active');
+            }
         }
         const btn = state.els.loadOlder;
         if (btn) {
@@ -579,13 +777,19 @@ function viewerAtBottom() {
 
     function clearMemory() {
         state.renderToken++;
+        state.roomLoadToken++;
         state.entries = [];
+        state.allEntries = [];
+        state.source = null;
+        state.selectedIndex = -1;
+        state.loadingRoom = false;
         state.fileName = '';
         state.roomName = '';
         state.rendered = 0;
         state.olderEnd = 0;
         state.loadingOlder = false;
         state.stickBottom = true;
+        resetSearchInputs();
         if (state.els.inner) state.els.inner.innerHTML = '';
         updateChatBar();
         setRoomTitle('未导入');
@@ -598,6 +802,11 @@ function viewerAtBottom() {
         state.fileName = '';
         state.roomName = '';
         state.entries = [];
+        state.allEntries = [];
+        state.source = null;
+        state.selectedIndex = -1;
+        state.loadingRoom = false;
+        state.roomLoadToken++;
         state.rendered = 0;
         state.olderEnd = 0;
         state.loadingOlder = false;
@@ -605,6 +814,7 @@ function viewerAtBottom() {
         state.els.err.style.display = 'none';
         state.els.err.textContent = '';
         state.els.inner.innerHTML = '';
+        resetSearchInputs();
         updateChatBar();
         setRoomTitle('未导入');
         state.els.fileInput.value = '';
@@ -613,6 +823,7 @@ function viewerAtBottom() {
         state.els.mask.classList.add('open');
         state.els.mask.classList.remove('is-page');
         state.els.list.scrollTop = 0;
+        refreshRoomCatalog({ autoLoad: true });
     }
 
     function close() {
@@ -658,10 +869,239 @@ function viewerAtBottom() {
         }).finally(() => { input.value = ''; });
     }
 
-    function showEntries(name, entries, roomName) {
+    // ---------------- 从 Denpara 本地面板读取已保存房间记录 ----------------
+    function viewerFetchJson(url) {
+        const fn = (typeof fetch === 'function') ? fetch : ROOT.fetch;
+        if (typeof fn !== 'function') return Promise.reject(new Error('当前环境不支持 fetch'));
+        return fn(url, { headers: { Accept: 'application/json' }, cache: 'no-store' }).then((r) => {
+            if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status ? r.status : '?'));
+            return r.json();
+        }).then((j) => {
+            if (!j || j.ok === false) throw new Error((j && j.error) || '读取失败');
+            return j;
+        });
+    }
+    function currentPanelAccountId() {
+        try { return String((typeof S !== 'undefined' && S && S.accountId) || ''); } catch { return ''; }
+    }
+    function viewerToast(msg) {
+        try { if (typeof toast === 'function') { toast(msg); return; } } catch { /* 忽略 */ }
+        if (state.els.roomPickHint) state.els.roomPickHint.textContent = String(msg || '');
+    }
+    function roomOptionLabel(o) {
+        const when = o.updatedAt ? new Date(o.updatedAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+        return (o.roomName || o.roomKey) + ' · ' + o.count + ' 条' + (when ? ' · 最近 ' + when : '') + (o.isActive ? ' · 当前房间' : '');
+    }
+    function fillRoomSelect(sel, options, includeLocalPlaceholder, selected) {
+        if (!sel) return;
+        sel.innerHTML = '';
+        if (includeLocalPlaceholder) {
+            const ph = document.createElement('option');
+            ph.value = '-1';
+            ph.textContent = '（本地文件 / 未选择已保存房间）';
+            sel.appendChild(ph);
+        }
+        if (!options.length) {
+            const o = document.createElement('option');
+            o.value = '-1'; o.disabled = true; o.textContent = '还没有可用的已保存聊天记录';
+            sel.appendChild(o); sel.value = '-1'; return;
+        }
+        let curGroup = null, groupEl = null;
+        options.forEach((o, i) => {
+            if (!groupEl || curGroup !== o.accountLabel) {
+                curGroup = o.accountLabel;
+                groupEl = document.createElement('optgroup');
+                groupEl.label = o.accountLabel || o.accountId;
+                sel.appendChild(groupEl);
+            }
+            const opt = document.createElement('option');
+            opt.value = String(i);
+            opt.textContent = roomOptionLabel(o);
+            groupEl.appendChild(opt);
+        });
+        sel.value = (selected != null && selected >= 0 && selected < options.length) ? String(selected) : (includeLocalPlaceholder ? '-1' : '0');
+    }
+    function syncDialogLoadButton() {
+        if (!state.els.loadRoom) return;
+        const idx = Number(state.els.roomPick && state.els.roomPick.value);
+        state.els.loadRoom.disabled = !!state.loadingRoom || !(idx >= 0 && state.roomOptions[idx]);
+        if (state.loadingRoom && state.els.loadRoom) state.els.loadRoom.textContent = '加载中…';
+        else if (state.els.loadRoom) state.els.loadRoom.textContent = '打开所选记录';
+    }
+    function syncRoomSelectors() {
+        const idx = state.selectedIndex;
+        if (state.els.roomPick && state.roomOptions.length) state.els.roomPick.value = idx >= 0 ? String(idx) : '0';
+        if (state.els.roomSwitch) state.els.roomSwitch.value = idx >= 0 ? String(idx) : '-1';
+        syncDialogLoadButton();
+    }
+
+    async function refreshRoomCatalog(opts = {}) {
+        const token = ++state.roomCatalogToken;
+        const openTokenAtStart = state.openToken;
+        if (state.els.roomPick) {
+            state.els.roomPick.innerHTML = '<option value="-1">正在读取已保存的房间…</option>';
+            state.els.roomPick.value = '-1';
+        }
+        syncDialogLoadButton();
+        if (state.els.roomPickHint) state.els.roomPickHint.textContent = '正在读取账号与房间记录索引…';
+        try {
+            const ar = await viewerFetchJson('/api/accounts');
+            const accounts = Array.isArray(ar.accounts) ? ar.accounts : [];
+            const catalogs = await Promise.all(accounts.map(async (acct) => {
+                try {
+                    const rr = await viewerFetchJson('/api/history/rooms?account=' + encodeURIComponent(acct.id));
+                    return { accountId: String(acct.id), accountLabel: String(acct.label || acct.name || acct.id), rooms: Array.isArray(rr.rooms) ? rr.rooms : [], activeRoom: String(rr.activeRoom || ''), error: '' };
+                } catch (e) {
+                    return { accountId: String(acct.id), accountLabel: String(acct.label || acct.name || acct.id), rooms: [], activeRoom: '', error: (e && e.message) || '读取失败' };
+                }
+            }));
+            if (token !== state.roomCatalogToken || !state.open) return;
+            state.roomCatalogs = catalogs;
+            const options = [];
+            for (const c of catalogs) {
+                for (const room of c.rooms) {
+                    const key = String(room.key || room.id || '');
+                    if (!key) continue;
+                    options.push({
+                        accountId: c.accountId, accountLabel: c.accountLabel, roomKey: key,
+                        roomName: String(room.name || room.id || key), count: Number(room.count) || 0,
+                        updatedAt: Number(room.updatedAt) || 0, isActive: c.activeRoom === key
+                    });
+                }
+            }
+            state.roomOptions = options;
+            let idx = -1;
+            if (opts.keepSelection && state.source) idx = options.findIndex(o => o.accountId === state.source.accountId && o.roomKey === state.source.roomKey);
+            if (idx < 0 && (opts.autoLoad || opts.keepSelection)) idx = rememberedOptionIndex(options, readSavedSelection());
+            if (idx < 0 && !opts.keepSelection) {
+                const cur = currentPanelAccountId();
+                idx = options.findIndex(o => o.accountId === cur && o.isActive);
+            }
+            if (idx < 0 && !opts.keepSelection) idx = options.length ? 0 : -1;
+            state.selectedIndex = idx;
+            fillRoomSelect(state.els.roomPick, options, false, idx >= 0 ? idx : 0);
+            fillRoomSelect(state.els.roomSwitch, options, true, idx);
+            if (state.els.roomPickHint) {
+                if (!options.length) state.els.roomPickHint.textContent = '还没有保存的聊天记录。可以继续用下面的「导入本地文件」。';
+                else {
+                    const errs = catalogs.filter(c => c.error);
+                    state.els.roomPickHint.textContent = '共 ' + accounts.length + ' 个账号、' + options.length + ' 个房间记录。点开后默认按「账号 + 房间 ID」记住上次选择；只读预览，不改动原记录。' + (errs.length ? '（' + errs.length + ' 个账号读取失败）' : '');
+                }
+            }
+            syncDialogLoadButton();
+            if (opts.autoLoad && state.openToken === openTokenAtStart) {
+                const savedIdx = rememberedOptionIndex(options, readSavedSelection());
+                if (savedIdx >= 0) await loadRoomOption(options[savedIdx]);
+            }
+        } catch (e) {
+            if (token !== state.roomCatalogToken || !state.open) return;
+            state.roomOptions = [];
+            fillRoomSelect(state.els.roomPick, [], false, -1);
+            fillRoomSelect(state.els.roomSwitch, [], true, -1);
+            if (state.els.roomPickHint) state.els.roomPickHint.textContent = '读取已保存聊天记录列表失败：' + ((e && e.message) || '未知错误') + '。仍可使用本地文件导入。';
+            syncDialogLoadButton();
+        }
+    }
+    async function loadRoomOption(opt) {
+        if (!opt || state.loadingRoom) return;
+        const token = ++state.roomLoadToken;
+        state.loadingRoom = true;
+        syncDialogLoadButton();
+        if (state.els.roomPickHint) state.els.roomPickHint.textContent = '正在读取「' + (opt.roomName || opt.roomKey) + '」的聊天记录…';
+        try {
+            const data = await viewerFetchJson('/api/history/log?account=' + encodeURIComponent(opt.accountId) + '&room=' + encodeURIComponent(opt.roomKey));
+            if (token !== state.roomLoadToken || !state.open) return;
+            const logs = Array.isArray(data.logs) ? data.logs : [];
+            const entries = logs.map(normalizeEntry).filter(Boolean);
+            const roomName = String(data.roomName || opt.roomName || opt.roomKey || '未知房间');
+            const idx = state.roomOptions.findIndex(o => o.accountId === opt.accountId && o.roomKey === opt.roomKey);
+            state.selectedIndex = idx;
+            writeSavedSelection(opt.accountId, opt.roomKey);
+            showEntries((opt.accountLabel ? opt.accountLabel + ' · ' : '') + roomName, entries, roomName, { accountId: opt.accountId, accountLabel: opt.accountLabel || opt.accountId, roomKey: opt.roomKey });
+        } catch (e) {
+            if (token !== state.roomLoadToken) return;
+            const msg = '读取聊天记录失败：' + ((e && e.message) || '未知错误');
+            if (state.els.roomPickHint) state.els.roomPickHint.textContent = msg;
+            viewerToast(msg);
+        } finally {
+            if (token === state.roomLoadToken) {
+                state.loadingRoom = false;
+                syncDialogLoadButton();
+            }
+        }
+    }
+    function onDialogLoadRoom() {
+        const idx = Number(state.els.roomPick && state.els.roomPick.value);
+        const opt = state.roomOptions[idx];
+        if (opt) loadRoomOption(opt);
+    }
+    function onRoomSwitchChosen() {
+        const idx = Number(state.els.roomSwitch && state.els.roomSwitch.value);
+        const opt = state.roomOptions[idx];
+        if (opt) loadRoomOption(opt);
+        else syncRoomSelectors();
+    }
+
+    // ---------------- 搜索 / 过滤 ----------------
+    function readSearchInputs() {
+        return normalizeSearchFilters({
+            keyword: state.els.searchKeyword && state.els.searchKeyword.value,
+            sender: state.els.searchSender && state.els.searchSender.value,
+            tc: state.els.searchTc && state.els.searchTc.value,
+            from: state.els.searchFrom && state.els.searchFrom.value,
+            to: state.els.searchTo && state.els.searchTo.value
+        });
+    }
+    function resetSearchInputs() {
+        if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+        for (const k of ['searchKeyword', 'searchSender', 'searchTc', 'searchFrom', 'searchTo']) {
+            if (state.els[k]) state.els[k].value = '';
+        }
+        state.search = { keyword: '', sender: '', tc: '', from: '', to: '' };
+        if (state.els.searchStatus) { state.els.searchStatus.textContent = ''; state.els.searchStatus.classList.remove('active'); }
+    }
+    function scheduleSearchApply() {
+        if (!state.open) return;
+        if (state.searchTimer) clearTimeout(state.searchTimer);
+        state.searchTimer = setTimeout(() => { state.searchTimer = null; applySearch(); }, 120);
+    }
+    function clearSearchFilters() {
+        resetSearchInputs();
+        applySearch();
+    }
+    function applySearch() {
+        if (!state.open || !state.els.inner) return;
+        if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+        const filters = readSearchInputs();
+        state.search = filters;
+        state.entries = filterEntries(state.allEntries, filters);
+        state.rendered = 0;
+        state.olderEnd = state.entries.length;
+        state.loadingOlder = false;
+        state.stickBottom = true;
+        state.els.inner.innerHTML = '';
+        const token = ++state.renderToken;
+        updateChatBar();
+        renderInitial(state.entries, token);
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+                if (token !== state.renderToken || !state.els || !state.els.list) return;
+                state.els.list.scrollTop = state.els.list.scrollHeight;
+                state.stickBottom = true;
+                updateChatBar();
+            });
+        }
+    }
+
+    function showEntries(name, entries, roomName, source) {
         state.fileName = name;
         state.roomName = roomName || '';
         state.entries = entries;
+        state.allEntries = entries;
+        state.source = source || null;
+        state.selectedIndex = source ? state.roomOptions.findIndex(o => o.accountId === source.accountId && o.roomKey === source.roomKey) : -1;
+        state.openToken++;
+        resetSearchInputs();
         state.rendered = 0;
         state.olderEnd = entries.length;
         state.loadingOlder = false;
@@ -672,8 +1112,9 @@ function viewerAtBottom() {
         state.els.dialog.style.display = 'none';
         state.els.page.style.display = '';
         state.els.mask.classList.add('is-page');
-        if (state.els.profile) state.els.profile.textContent = '🗒️ 临时记录';
+        if (state.els.profile) state.els.profile.textContent = source ? ('🗒️ ' + (source.accountLabel || '已保存记录')) : '🗒️ 本地文件';
         setRoomTitle(roomName || name);
+        syncRoomSelectors();
         state.els.inner.innerHTML = '';
         updateChatBar();
         renderInitial(entries, token);
@@ -731,6 +1172,18 @@ function viewerAtBottom() {
         if (token !== state.renderToken || !state.els.inner) return;
         const inner = state.els.inner;
         const list = state.els.list;
+        if (!entries.length) {
+            const empty = document.createElement('div');
+            empty.className = 'temp-log-empty';
+            empty.textContent = hasActiveSearch(state.search)
+                ? '没有匹配的聊天记录，请调整关键词/名字/TC/时间条件。'
+                : '这个房间还没有可显示的聊天记录。';
+            inner.appendChild(empty);
+            state.olderEnd = 0;
+            state.rendered = 0;
+            updateChatBar();
+            return;
+        }
         const end = entries.length;
         const start = Math.max(0, end - CHUNK_SIZE);
         inner.appendChild(buildChunk(entries, start, end));
@@ -791,7 +1244,9 @@ function viewerAtBottom() {
         const isMe = m.type === 'me';
         const quiet = m.loudness === 3 && !isSystem;
         const dmToLabel = m.toName || m.to || '';
-        const dm = !!(m.secret || m.to || m.toName) && !isSystem;
+        // roll/kick 等的 to 是事件目标，不是私聊对象；只有普通消息/动作带 to 或明确 secret 才是私聊
+        const isChatKind = (m.type === 'message' || m.type === 'me');
+        const dm = !!(m.secret || (isChatKind && (m.to || m.toName))) && !isSystem;
         const timeStr = fmtTime(m.ts, m.time);
         let cls = 'talk';
         if (m.self) cls += ' self';
@@ -866,7 +1321,7 @@ function viewerAtBottom() {
         if (isMe) {
             const act = document.createElement('span');
             act.className = 'qt';
-            act.textContent = '（动作）';
+            act.textContent = 'action';
             who.appendChild(act);
         }
         if (timeStr) {
@@ -895,6 +1350,7 @@ function viewerAtBottom() {
         NOTICE_TEXT,
         open, close,
         parseLogText, parseLogData, parseTextLog, normalizeEntry,
+        filterEntries, normalizeSearchFilters, hasActiveSearch, readSavedSelection,
         isOpen: () => state.open
     };
 

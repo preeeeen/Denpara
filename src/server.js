@@ -7,10 +7,12 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const { normalizeDevice } = require('./drrr');
-const { normalizeAttachmentUrl, extractImageUrl } = require('./talk');
-const { normalizeBackground, normalizeAiList, normalizeStringList } = require('./config');
+const { normalizeAttachmentUrl, extractImageUrl, parseDrrrCommand } = require('./talk');
+const { normalizeBackground, normalizeAiList, normalizeStringList, COMPOSE_MODES, normalizeComposeMode, nextComposeMode } = require('./config');
 const { loadJSONFile, saveJSONFile } = require('./store');
+const { Updater } = require('./updater');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -26,7 +28,15 @@ class PanelServer {
         this.host = opts.host || '127.0.0.1';
         this.manager = opts.manager;
         this.sseClients = new Map();   // res -> accountId (或 '*' 全局)
+        this.soundClients = new Set(); // 全局提示音订阅（所有账号的 talk 事件，轻量只推送提示音所需数据）
         this.server = null;
+        // 在线更新：根目录取 manager 的 rootDir，测试时可以注入 opts.updater 或 opts.updateOptions
+        const rootDir = this.manager.rootDir || path.join(__dirname, '..');
+        this.updater = opts.updater || new Updater(Object.assign({
+            rootDir,
+            dataDir: this.manager.dataDir || path.join(rootDir, 'data')
+        }, opts.updateOptions || {}));
+        this._updateExitScheduled = false;
     }
 
     start() {
@@ -46,6 +56,19 @@ class PanelServer {
         for (const [res, sub] of this.sseClients) {
             if (sub !== accountId && sub !== '*') continue;
             try { res.write(payload); } catch { }
+        }
+        // 提示音单独走全局流：面板需要听到所有已开启提示音账号的新消息/进出事件，
+        // 而普通聊天 UI 仍然只订阅当前查看的账号。
+        if (event === 'talk' && data && this.soundClients.size) {
+            let roomId = '';
+            try {
+                const rt = this.manager && this.manager.runtimes ? this.manager.runtimes.get(accountId) : null;
+                if (rt && typeof rt.colorRoomId === 'function') roomId = String(rt.colorRoomId() || '');
+            } catch { /* 忽略 */ }
+            const soundPayload = `event: sound-talk\ndata: ${JSON.stringify({ accountId, roomId, talk: data })}\n\n`;
+            for (const soundRes of this.soundClients) {
+                try { soundRes.write(soundPayload); } catch { }
+            }
         }
     }
 
@@ -81,6 +104,58 @@ class PanelServer {
             });
             req.on('error', reject);
         });
+    }
+
+    /** 启动独立的重启辅助进程：等待旧进程退出、端口释放后，用新代码重新启动 index.js */
+    _spawnUpdateRestartHelper() {
+        if (this._updateExitScheduled) throw new Error('客户端已经在重启中');
+        const root = this.updater.rootDir;
+        const port = Number(this.port) || 5151;
+        const script = [
+            "'use strict';",
+            "const { spawn } = require('child_process');",
+            "const fs = require('fs'), path = require('path'), net = require('net');",
+            `const pid = ${Number(process.pid)}, root = ${JSON.stringify(root)}, port = ${port};`,
+            "const wait = ms => new Promise(r => setTimeout(r, ms));",
+            "function log(m) { try { fs.mkdirSync(path.join(root, 'data'), { recursive: true }); fs.appendFileSync(path.join(root, 'data', 'update-restart.log'), '[' + new Date().toISOString() + '] ' + m + '\\n'); } catch {} }",
+            "function alive() { try { process.kill(pid, 0); return true; } catch { return false; } }",
+            "function portFree() { return new Promise(resolve => { let done = false; const s = net.connect({ host: '127.0.0.1', port }); const fin = v => { if (done) return; done = true; try { s.destroy(); } catch {} resolve(v); }; s.once('connect', () => fin(false)); s.once('error', () => fin(true)); setTimeout(() => fin(false), 400); }); }",
+            "function launch() {",
+            "    try {",
+            "        fs.mkdirSync(path.join(root, 'data'), { recursive: true });",
+            "        const out = fs.openSync(path.join(root, 'data', 'real-out.log'), 'a');",
+            "        const err = fs.openSync(path.join(root, 'data', 'real-err.log'), 'a');",
+            "        const child = spawn(process.execPath, ['index.js'], { cwd: root, detached: true, windowsHide: true, stdio: ['ignore', out, err] });",
+            "        child.on('error', e => log('启动新版本失败：' + e.message));",
+            "        log('已拉起新版本进程 PID ' + child.pid + '（旧 PID ' + pid + '）');",
+            "        child.unref();",
+            "        try { fs.closeSync(out); fs.closeSync(err); } catch {}",
+            "    } catch (e) { log('重启失败：' + e.message); }",
+            "}",
+            "(async () => {",
+            "    const started = Date.now();",
+            "    while (alive() && Date.now() - started < 30000) await wait(150);",
+            "    await wait(250);",
+            "    for (let i = 0; i < 100; i++) { if (await portFree()) break; await wait(200); }",
+            "    launch();",
+            "    setTimeout(() => process.exit(0), 200);",
+            "})().catch(e => { log('重启辅助进程出错：' + (e && e.message || e)); process.exit(1); });",
+            "setTimeout(() => { log('重启辅助进程超时退出'); process.exit(0); }, 60000);"
+        ].join('\n');
+        const child = spawn(process.execPath, ['-e', script], { cwd: root, detached: true, stdio: 'ignore', windowsHide: true });
+        child.on('error', () => { });
+        child.unref();
+    }
+
+    /** 已经返回响应后，稍等片刻让响应发完，再停止账号（落盘）并退出；由辅助进程拉起新版本 */
+    _exitForUpdate() {
+        if (this._updateExitScheduled) return;
+        this._updateExitScheduled = true;
+        setTimeout(() => {
+            try { this.manager.stopAll(); } catch { }
+            try { if (this.server) this.server.close(); } catch { }
+            process.exit(0);
+        }, 900);
     }
 
     _static(res, file) {
@@ -156,6 +231,18 @@ class PanelServer {
             if (req.method === 'GET' && p === '/favicon.ico') { res.writeHead(204); return res.end(); }
 
             // ---- SSE ----
+            if (req.method === 'GET' && p === '/api/sound-stream') {
+                res.writeHead(200, {
+                    'Content-Type': 'text/event-stream; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    'Connection': 'keep-alive',
+                    'Access-Control-Allow-Origin': '*'
+                });
+                res.write('retry: 3000\n\n');
+                this.soundClients.add(res);
+                req.on('close', () => this.soundClients.delete(res));
+                return;
+            }
             if (req.method === 'GET' && p === '/api/stream') {
                 const rt = this._rt(url);
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
@@ -255,9 +342,57 @@ class PanelServer {
                 const c = this.manager.config.client || (this.manager.config.client = {});
                 if (body.syncListen !== undefined) c.syncListen = !!body.syncListen;
                 if (body.soundEffects !== undefined) c.soundEffects = !!body.soundEffects;
+                if (body.muteKnockSound !== undefined) c.muteKnockSound = !!body.muteKnockSound;
+                if (body.chatQuote !== undefined) c.chatQuote = !!body.chatQuote;
                 this.manager.saveConfig();
                 for (const id of this.manager.runtimes.keys()) this.manager.pushState(id);
-                return this._json(res, 200, { ok: true, client: { syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false } });
+                return this._json(res, 200, { ok: true, client: { syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false, muteKnockSound: c.muteKnockSound === true, chatQuote: c.chatQuote !== false } });
+            }
+
+            // ---- 检查更新 / 下载更新：GitHub 分支版本号 + 敏感信息复制 + 覆盖程序文件 ----
+            if (req.method === 'GET' && p === '/api/update/status') {
+                return this._json(res, 200, { ok: true, ...this.updater.getStatus() });
+            }
+            if (req.method === 'POST' && p === '/api/update/check') {
+                try {
+                    const r = await this.updater.checkForUpdates();
+                    return this._json(res, 200, r);
+                } catch (e) {
+                    return this._json(res, 400, { ok: false, error: (e && e.message) || String(e) });
+                }
+            }
+            if (req.method === 'POST' && p === '/api/update/install') {
+                let frozen = false;
+                try {
+                    const r = await this.updater.installUpdate({
+                        onBeforeActivate: () => {
+                            try { this.manager.stopAll(); } finally { frozen = true; }
+                        }
+                    });
+                    if (!r || !r.ok) return this._json(res, 400, r || { ok: false, error: '更新失败' });
+                    if (!r.updated) return this._json(res, 200, { ...r, restarting: false });
+                    let restarting = false;
+                    let restartError = '';
+                    if (this.updater.restart !== false) {
+                        try {
+                            this._spawnUpdateRestartHelper();
+                            this.updater.markRestarting();
+                            restarting = true;
+                        } catch (e) { restartError = (e && e.message) || String(e); }
+                    }
+                    this._json(res, 200, { ...r, restarting, restartError });
+                    if (restarting) this._exitForUpdate();
+                    return;
+                } catch (e) {
+                    let restarting = false;
+                    if (frozen && this.updater.restart !== false) {
+                        // 账号循环已为落盘而停止；如果后续复制/覆盖失败，旧目录已回滚，重启旧版本恢复运行
+                        try { this._spawnUpdateRestartHelper(); restarting = true; } catch { }
+                    }
+                    this._json(res, 400, { ok: false, error: (e && e.message) || String(e), restarting, state: this.updater.getStatus() });
+                    if (restarting) this._exitForUpdate();
+                    return;
+                }
             }
 
             // ---- 账号列表 / 增删改状态 ----
@@ -306,6 +441,10 @@ class PanelServer {
                     const r = this.manager.setAvatarPalette(String(body.id || ''), body.paletteId);
                     return this._json(res, r.ok ? 200 : 400, r);
                 }
+                if (action === 'sound') {
+                    const r = this.manager.setAccountSoundEffects(String(body.id || ''), !!body.enabled);
+                    return this._json(res, r.ok ? 200 : 400, r);
+                }
                 if (action === 'label') {
                     const cfg = this.manager.getAccountConfig(String(body.id || ''));
                     if (!cfg) return this._json(res, 400, { ok: false, error: '账号不存在' });
@@ -331,6 +470,13 @@ class PanelServer {
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
                 return this._json(res, 200, { ok: true, rooms: rt.listHistoryRooms(), activeRoom: rt.activeRoomKey || '' });
             }
+            if (req.method === 'GET' && p === '/api/history/log') {
+                // 前端聊天记录查看器：只读返回某个房间的全部聊天记录（查看器格式，含名字/TC/时间/颜色），不触发导出下载
+                const rt = this._rt(url);
+                if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                const roomKey = url.searchParams.get('room') || '';
+                return this._json(res, 200, { ok: true, ...rt.exportRich(roomKey) });
+            }
             if (req.method === 'GET' && p === '/api/history') {
                 const rt = this._rt(url);
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
@@ -350,7 +496,7 @@ class PanelServer {
                 if (rt.mode !== 'online' && rt.mode !== 'half') {
                     return this._json(res, 400, { ok: false, error: rt.mode === 'full' ? '账号处于全静默，禁止发送消息' : '账号已下线' });
                 }
-                const text = String(body.text || '').trim();
+                let text = String(body.text || '').trim();
                 let attachmentUrl = normalizeAttachmentUrl(body.url || '');
                 if (!attachmentUrl && text) attachmentUrl = extractImageUrl(text);
                 if (attachmentUrl && !/^https?:\/\//i.test(attachmentUrl)) {
@@ -359,6 +505,14 @@ class PanelServer {
                     else return this._json(res, 400, { ok: false, error: 'URL 需要以 http:// 或 https:// 开头' });
                 }
                 if (!text && !attachmentUrl) return this._json(res, 400, { ok: false, error: '消息为空' });
+                const composeMode = body.mode === undefined || body.mode === null || body.mode === ''
+                    ? '' : String(body.mode).trim().toLowerCase();
+                if (composeMode && !COMPOSE_MODES.includes(composeMode)) {
+                    return this._json(res, 400, { ok: false, error: '未知的发言模式' });
+                }
+                if (composeMode === 'action' && (body.to || attachmentUrl)) {
+                    return this._json(res, 400, { ok: false, error: '动作模式（/me）只能发送公开文字消息，不能私聊或附带链接' });
+                }
                 let to = body.to || null;
                 let toName = String(body.toName || '').trim();
                 if (to) {
@@ -376,20 +530,27 @@ class PanelServer {
                 } else {
                     toName = '';
                 }
+                let outboundText = text;
+                if (composeMode === 'action' && !parseDrrrCommand(outboundText)) {
+                    outboundText = '/me ' + outboundText.replace(/\s+/g, ' ').trim();
+                }
+                const sendOpts = { to, toName, url: attachmentUrl, reliable: true };
+                if (composeMode === 'normal') sendOpts.forceQuiet = false;
+                else if (composeMode === 'quiet') sendOpts.forceQuiet = true;
+                else if (composeMode === 'action') sendOpts.forceQuiet = false;
+                else sendOpts.forceQuiet = body.quiet === undefined ? null : !!body.quiet;
                 // reliable：发完等房间回显确认真的上了墙；限速/网络错误/未确认时自动重发（同一 X-Request-ID 幂等）
-                const sent = await rt.ai.sendAsBot(text, {
-                    to, toName,
-                    forceQuiet: body.quiet === undefined ? null : !!body.quiet,
-                    url: attachmentUrl,
-                    reliable: true
-                });
+                const sent = await rt.ai.sendAsBot(outboundText, sendOpts);
                 return this._json(res, 200, {
                     ok: true, url: attachmentUrl,
                     confirmed: !sent || sent.confirmed !== false,
                     alreadySent: !!(sent && sent.alreadySent),
                     attempts: (sent && Number(sent.attempts)) || 1,
                     talkId: (sent && sent.talkId) || '',
-                    mentionIds: (sent && Array.isArray(sent.mentionIds)) ? sent.mentionIds : []
+                    mentionIds: (sent && Array.isArray(sent.mentionIds)) ? sent.mentionIds : [],
+                    native: (sent && sent.native) || '',
+                    feedback: (sent && sent.feedback) || '',
+                    left: !!(sent && sent.left)
                 });
             }
 
@@ -487,6 +648,19 @@ class PanelServer {
                     this.manager.saveConfig();
                     this.manager.pushState(rt.id);
                     return this._json(res, 200, { ok: true, meMode: cfg.ai.meMode });
+                }
+                if (a === 'composeMode') {
+                    let next;
+                    if (body.mode !== undefined) {
+                        next = String(body.mode || '').trim().toLowerCase();
+                        if (!COMPOSE_MODES.includes(next)) return this._json(res, 400, { ok: false, error: '未知的发言模式' });
+                    } else {
+                        next = nextComposeMode(cfg.ai.composeMode, cfg.ai.meMode === true);
+                    }
+                    cfg.ai.composeMode = next;
+                    this.manager.saveConfig();
+                    this.manager.pushState(rt.id);
+                    return this._json(res, 200, { ok: true, composeMode: next });
                 }
                 if (a === 'clear') {
                     rt.ai.clearMemory();
@@ -995,6 +1169,7 @@ class PanelServer {
                 if (src.interjectAdaptive !== undefined) ai.interjectAdaptive = !!src.interjectAdaptive;
                 if (src.diaryTime !== undefined) ai.diaryTime = String(src.diaryTime || '23:57').trim() || '23:57';
                 if (src.meMode !== undefined) ai.meMode = !!src.meMode;
+                if (src.composeMode !== undefined) ai.composeMode = normalizeComposeMode(src.composeMode, ai.meMode === true);
                 if (src.autoSend !== undefined) ai.autoSend = !!src.autoSend;
                 if (src.enabled !== undefined) ai.enabled = !!src.enabled;
                 if (Array.isArray(src.nicknames)) {
@@ -1021,6 +1196,7 @@ class PanelServer {
                 ai.enabled = false;
                 delete ai.prompts;
                 if (src.meMode !== undefined) ai.meMode = !!src.meMode;
+                if (src.composeMode !== undefined) ai.composeMode = normalizeComposeMode(src.composeMode, ai.meMode === true);
                 if (src.toggles && src.toggles.hourly !== undefined) {
                     ai.toggles = ai.toggles || {};
                     ai.toggles.hourly = !!src.toggles.hourly;

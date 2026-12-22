@@ -1,173 +1,72 @@
-<div align="center">
-  <img src="Denpara.png" width="120" height="120" alt="Denpara" />
-  <h1>Denpara</h1>
-  <p>Denpara是一款同时管理ai与账号的drrr第三方客户端——不开面板也能守护房间。</p>
-  <p>
-    <img alt="Node.js" src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
-    <img alt="Platform" src="https://img.shields.io/badge/Windows-%E5%8F%8C%E5%87%BB%E5%8D%B3%E7%94%A8-0078D6?style=flat-square&logo=windows&logoColor=white" />
-    <img alt="Dependencies" src="https://img.shields.io/badge/npm%20install-%E6%97%A0%E9%9C%80-4B32C3?style=flat-square" />
-    <img alt="WebSocket" src="https://img.shields.io/badge/realtime-WebSocket-010101?style=flat-square&logo=socketdotio&logoColor=white" />
-  </p>
-</div>
+# Denpara 1.1.4
 
----
+> 更新说明 · 2026-12-23
 
-## ⚠️ 注意事项
+本版本集中修复日常使用中最容易遇到的四类问题：**点歌选曲跑偏、同房多账号切换时同步听出现 1～2 秒偏差、中文输入法按 Enter 误发送，以及登录失败提示被覆盖**；同时带来**聊天引用**和更顺手的**三态发言模式**。仍无 npm 运行时依赖、无前端构建，保留 Windows / macOS 启动器与在线更新模块。
 
-- 本项目为第三方 DRRR 客户端，与 DRRR 官方无关。
-- 请遵守 DRRR 社区规则！
-- 发言有官方限速（分段间隔 1.5~2.3 秒），触发限速会自动等待重试。
-- 点歌接口有频率限制，手动连点请间隔 10 秒以上。
-- `config.json`、`data/` 内含账号、API Key、会话 Cookie 与聊天记录，**不要上传或分享**。
+## 点歌：网易主选、原唱优先、QQ 只在最后兜底
 
-## ✨ 功能一览
+- **不再让 QQ 决定网易选哪首。** 删除了“用一条 QQ 搜索结果反推原唱、过滤甚至清空网易候选”的分支；网易没有足够匹配的结果时也不再照搜索原始顺序硬选。聊天点歌的歌曲身份只由网易云候选决定。
+- **QQ 是真的最后兜底。** 只有网易没有高置信度候选，或网易候选的可用音源全部播放失败后，才查找 QQ；有网易参照时，QQ 必须通过同名、同歌手、同版本校验，不会换成别的歌手或版本。
+- **尽量选原唱。** 结合网易 `originCoverType`、`originSongId` 与标题判断：确认的原唱默认加 30 分并优先；确认翻唱扣 60 分；元数据缺失保持“未知”，不再猜成原唱。用户写“原唱 / 原版 / 原曲”会明确偏向原唱；明确找翻唱/现场/伴奏时仍尊重用户意图。
+- **修掉意图误判。** “原唱”不再被理解成“要翻唱”；`Alive`、`Discover` 等英文歌名不再因包含 `live` / `cover` 子串而被当作现场版或翻唱版。
+- **第三方直链优先。** 音乐配置里的 `directMode` 以前只保存不生效，现在真正控制播放地址：开启（默认）时先试 `.icu` 直链 → GD Studio 直链，失败后才回退同曲的网易官方匿名外链 → 官方页面 → 同歌手录音室版，最后才走 QQ；关闭后不再请求第三方音源直链，只走官方网易页面与 QQ 官方链接，会员歌可能只能试听。
+- 音乐抽屉新增 **「第三方直链优先」** 开关并保存到 `config.json`。它只控制播放地址，不改变网易选曲、原唱排序和 QQ 最后兜底；搜索元数据仍可能经过增强接口，并非彻底的“无第三方网络”模式。
+- **点歌冷却按发言人独立计算**：默认 5 秒，点歌与点专辑共用；`music.requestCooldownSec = 0` 现在能真正关闭冷却。此前是所有账号/房间成员共用一个冷却，且 `0` 会回落到 5 秒。
 
-| 功能 | 说明 |
-|---|---|
-| 🤖 多账号并行 | 多账号同时在线，数据与运行状态互不影响。 |
-| 🔄 账号状态 | 在线 / 半静默 / 全静默 / 下线，右键头像切换。 |
-| 🧠 多 AI 大脑 | 每个 bot 可配多个模型与人设，串行回复不串台。 |
-| 🎵 点歌与 FM | 支持点播、专辑连播与 FM 漫游。 |
-| 📝 聊天记录 | 按房间保存不设上限，可多选导出 JSON / TXT。 |
-| 🔁 断线自愈 | WebSocket 优先，1 秒重连，断开房间后自动重进。 |
-| 🪟 后台守护 | 无窗口运行，崩溃自动重启，支持开机自启。 |
+## 同房间多账号切换：同步听不再跳 1～2 秒
 
-## 🚀 快速开始
+- 面板同步听一直复用同一个 `<audio>`。以前从同房间账号 A 切到账号 B 时，即使播的是同一场音乐，也会用 B 的 np 快照重新装载/校时。两个账号的 `np.time` 是秒级快照，常因轮询相差 1～2 秒，重新设置 `currentTime` 就会把连续播放的声音向后拉。
+- 现在同一房间、同一场播放只切换播放归属，保留原音频地址、播放进度、计时锚点与手动暂停状态，不再调用加载或重新播放；同一账号轮询到同曲的新时间快照也不会重新校时。同曲时间容差为 5 秒，真正换歌、重播（超出容差）或旧歌已结束仍会正常切换并对齐进度。
+- 不同房间原有的询问切换、固定播放与手动「切换播放」逻辑不变。只改了面板前端同步听，没有改后端 np 数据。
 
-> 环境要求：**Node.js 22+**。无需 `npm install`，下载后直接运行。
+## 聊天引用：双击引用并换行，复制自动加引用符号
 
-**1. 启动**
+- 保留头像原有行为：**单击头像**仍插入 `@用户名 `，**双击头像**仍进入私聊。
+- **双击普通消息或公开 `/me` 动作消息的气泡**：在输入框当前光标处插入 DRRR Markdown 引用。每条原文行前加 `> `，原消息内部空行写成 `>`，整个引用块末尾自动加一个换行，光标停在新行，可直接输入回复。已有草稿不会覆盖；如果光标前已有未换行文字会先另起一行，光标后的草稿留在引用换行之后。
+- **复制自动加 `>`**：在消息气泡内选中文字复制时，剪贴板中的纯文本会自动按行加 `> `（空行 `>`）并在末尾换行；输入框、日志、跨气泡或气泡外复制不拦截。
+- **私聊安全**：引用私聊消息时保持回复到对应私聊对象（收到的私聊回复发件人、自己发起的私聊回复原收件人）；引用公开消息时会退出私聊模式，避免把内容误发到公开房。引用只填入输入框，仍需自己按 Enter 发送。
+- **面板内显示**：连续行首 `>` 的文本会显示为灰色背景、左侧竖线的引用块，内部保留换行以及链接/图片胶囊；引用符号不再只是生硬的普通正文。发给其他客户端/官方网页的仍是标准 `>` 文本，由 DRRR 显示为引用框。
+- 配置抽屉新增 **「聊天（全局）」→「启用聊天引用（双击消息 / 复制自动加引用符号）」**，字段 `client.chatQuote`，默认开启；旧配置缺该字段自动按开启处理。关闭后双击与复制都恢复浏览器默认行为。
 
-- Windows：双击 `启动器\启动客户端.bat`
-- macOS：双击 `启动器/启动客户端-macOS.command`（首次若被系统拦截，右键 → 打开）
-- 或在项目目录执行：
+## 中文输入法按 Enter 确认英文不再误发
 
-```bash
-node index.js
-```
+- 以前输入框只判断 `ev.isComposing`。在中文输入法的组合/候选状态按 Enter 原本是确认当前英文或候选词，但部分浏览器/输入法不会正确给出该标志，或在 keydown 前就先发 `compositionend`，导致确认键直接触发发送；部分环境还会在确认后额外插入一个换行。
+- 现在为消息输入框与媒体 URL 输入框分别维护显式的 `compositionstart/compositionend/blur` 状态，同时兼容事件里的 `isComposing`、`keyCode/which === 229`，以及 `compositionend` 后的 100ms 确认键保护窗：
+  - 输入法组合中按 Enter：交给输入法确认英文/候选词，**不发送、不拦截默认确认动作**，也不会误选 @ 候选或触发输入历史。
+  - 刚结束组合态后紧跟的确认 Enter：只消费这个按键（不发送，并避免额外的确认后换行）。
+  - 没有输入法组合的普通 Enter：仍然发送；Shift+Enter 仍然换行。
+- 极短提示：确认英文后 **100ms 内刻意连按的第二下 Enter** 也可能被当作同一次确认键忽略，稍等片刻再按即可发送。
 
-**2. 打开面板**
+## 三态发言模式：响 / 轻言轻语 / `/me` 动作
 
-浏览器访问 <http://127.0.0.1:5151>。首次使用也可以直接在面板左下角 `＋` 添加 bot / 聊天账号。
+- 输入框左下角原轻言轻语按钮改为三态循环按钮：**响**（普通消息）→ **轻**（轻言轻语）→ **演**（`/me` 动作消息）→ 回到响。按钮的标题、辅助文字与 `data-mode` 反映当前模式。
+- 新字段 `ai.composeMode`（`normal` / `quiet` / `action`）随账号保存：旧配置缺失时 bot 沿用旧 `ai.meMode` 默认 `quiet`，chat 账号默认 `normal`；`ai.meMode` 继续独立控制 AI 回复、定时播报等自动消息，两者不互相覆盖。
+- `/api/send` 新增可选 `mode`：`normal` / `quiet` 强制普通或小声；`action` 对公开、无附件的普通纯文字自动发送为 `/me <正文>`，走原生可靠发送和真实回显；动作模式拒绝私聊与图片/附件。手动输入的原生命令（如 `/roll`、已写好的 `/me`）原样发送；不带 `mode` 的旧 API 调用保持原行为。
+- `/me` 动作消息在实时聊天和临时记录查看器中的标签显示为 `action`，不再是容易与普通说明混淆的「（动作）」。
 
-**3. 填账号**
+## 登录错误提示修复
 
-编辑 `config.json` 的 `accounts`，或在面板中添加：
+- DRRR 登录页 GET 会先下发匿名 `drrr-session-1`，以前登录 POST 被拒后仍拿这个匿名 Cookie 去请求 lounge，真正的服务端拒绝原因被覆盖成 `lounge HTTP 401`。
+- 现在优先检查登录 POST：4xx/5xx 或 JSON `error` 直接报 `LOGIN_REJECTED` 并保留 HTTP 状态与服务端原文（例如 HTTP 406「您的 Tripcode 太简单了。」）；只有当 POST 成功且服务端签发/轮换了 `drrr-session-1` 才继续验证 profile。未轮换 Cookie 会报 `NO_SESSION`，不再把首页匿名 Cookie 当登录成功。该修复只改善诊断，不会修改或代填账号凭据。
 
-- `account.name`：DRRR 用户名，上限 10 个字符
-- `account.tripcode`：登录 Tripcode，没有就留空
-- `account.device`（可选）：`desktop` / `mobile` / `tablet` / `tv` / `console` / `glass` / `watch` / `bot`
+## 版本与升级
 
-> 旧版单账号配置会在首次启动时自动迁移，并备份为 `config.v1.bak.json`。
+- `package.json` / `package-lock.json` 版本同步为 **`1.1.4`**。
+- 新更新分支 `update/denpara-1.1.4`，tag `v1.1.4`，Release `Denpara 1.1.4`（latest，非 draft / 非 prerelease），不创建待合并 PR。
+- **`main` 保持原始提交 `2dabafa5` 未动；旧分支和旧 Release/tag 全部保留，不删除 1.1.0 / 1.1.1 / 1.1.2 / 1.1.3 及更早版本。**
+- 本地旧版本（带在线更新模块的 1.1.3 及更早版本）重启后点「检查更新」会发现更高的 `update/denpara-1.1.4`（1.1.4）；确认后自动下载脱敏包、保留旧配置/data 并重启到 1.1.4。也可从 Release 下载 `Denpara.1.1.4.zip` 手动解压。更新后请重启客户端并按 `Ctrl+F5` 强制刷新面板缓存。
 
-**4. 配置 bot（可选）**
+## 本次相对 1.1.3 的主要改动文件
 
-- **AI**：配置 → AI 配置 → 模型，填写 API Key、接口地址（OpenAI 兼容）和模型名
-- **主人**：配置 → 名单 → 主人白名单，填写 `masterTripcode`，多个用逗号分隔
-- **房间**：三选一 —— 房间名（模糊匹配）、房间 ID、勾选「自动进入大厅第一个房间」；也可留空后从「大厅」手动进房
+- 后端/配置：`src/music.js`、`src/drrr.js`、`src/config.js`、`src/accounts.js`、`src/server.js`
+- 面板：`src/public/app.js`、`src/public/index.html`、`src/public/style.css`、`src/public/skin-island.css`、`src/public/temp-log-viewer.js`
+- 文档与版本：`README.md`（分支显示本更新说明）、`UPDATE_NOTES.md`、`package.json`、`package-lock.json`、`docs/dev/**`
+- 其余运行入口、macOS / Windows 启动器、`.gitattributes`、`watchdog.js`、`首次使用说明.txt`、守护脚本与静态资源保持 1.1.3 基线并继续包含。
 
-**5. 长期挂机（可选）**
+## 验证与脱敏
 
-| 方式 | 说明 |
-|---|---|
-| `启动器\启动守护.bat` | 每 10 秒检查客户端，崩溃后自动重启并回到上次房间；单实例锁 `127.0.0.1:5160`，日志在 `data/watchdog.log` |
-| `启动器\启动客户端-后台.vbs` | 无窗口后台运行 + 自动守护；用 `启动器\停止客户端-后台.vbs` 停止，日志在 `data/launcher.log` |
-| 计划任务 `Denpara-Background` | 登录后自动后台运行，详见下方命令 |
-
-> macOS 没有 `.bat` / `.vbs`，请使用 `启动器/启动守护-macOS.command`、`启动器/启动客户端-后台-macOS.command`、`启动器/停止客户端-后台-macOS.command`。
-
-```powershell
-schtasks /Run /TN "Denpara-Background"                  # 启动
-schtasks /End /TN "Denpara-Background"                  # 停止
-schtasks /Change /TN "Denpara-Background" /DISABLE      # 取消自启
-schtasks /Delete /TN "Denpara-Background" /F            # 删除
-```
-
-## 📱 手机版（APK）
-
-> ⚠️ **手机版完全不保活。** 切到后台、锁屏或断网后不会自动重连，也不会继续挂机；只适合临时打开面板手动查看和操作。
-
-- 下载：[Denpara-1.0.2.apk](https://github.com/preeeeen/Denpara/releases/download/v1.0.2/Denpara-1.0.2.apk)（约 124 MB）
-- 或前往 [Releases](https://github.com/preeeeen/Denpara/releases) 查看全部版本。
-- 仓库不收录安装包（超过 GitHub 单文件 100 MB 限制），以 Releases 附件形式提供。
-- 需要长期挂机请使用 Windows 版，并配合 `启动器\启动守护.bat` 或后台启动器。
-
-## 🧾 指令速查
-
-> 在房间聊天里直接发送即可。音乐指令需要该账号开启自动点歌（bot 默认开启，聊天账号默认关闭）；主人指令只对配置了 `masterTripcode` 的主人生效。
-
-### 🎵 音乐
-
-| 指令 | 说明 |
-|---|---|
-| `/点播 歌名` | 点一首歌（唯一点歌入口） |
-| `/点播专辑 专辑名` | 按曲目顺序连播整张专辑（最多 30 首） |
-| `/结束专辑` | 停止专辑连播（也认 `/停止专辑`、`/取消专辑`） |
-| `/继续专辑` | 从上次进度继续（也认 `/接着专辑`、`/继续播放专辑`） |
-| `/FM漫游` | 开启 FM 漫游，点种子歌后自动推荐相似歌曲 |
-| `/FM结束` | 停止 FM 漫游（也认 `/FM停止`、`/FM关掉`、`/FM停`） |
-
-### 👑 主人指令
-
-| 指令 | 说明 |
-|---|---|
-| `/开启模型` `/关闭模型` | 开关 AI 回复 |
-| `/开启报时` `/关闭报时` | 开关定时播报 |
-| `/开启欢迎` `/关闭欢迎` | 开关成员进出的欢迎 / 送别 |
-| `/开启插嘴` `/关闭插嘴` | 开关概率插嘴 |
-| `/房主` | 把房主转让给发送指令的主人（必须带 `/`） |
-| `/房名 [名称]` | 查看 / 修改房间名（需 bot 是房主） |
-| `/简介 [内容]` | 查看 / 修改房间简介（需 bot 是房主） |
-| `/人数 [数字]` | 查看 / 修改房间人数上限（需 bot 是房主） |
-| `/封禁 名字` | 加入黑名单；bot 是房主时立即封禁 |
-| `/解封 名字` | 移出黑名单并解封 |
-| `/黑名单` | 查看当前黑名单 |
-
-> 除 `/房主` 外，主人指令带不带 `/` 都可以；`/房名`、`/简介`、`/人数` 不带参数时返回当前值。
-
-## ⚙️ 工作原理
-
-| 环节 | 实现 |
-|---|---|
-| 登录 | GET `/` 解析 `#challenge` → 解 SHA-256 PoW → POST 官方表单 → 会话 Cookie `drrr-session-1` |
-| 进房 | `GET /lounge?api=json` 取 challenge → 解 PoW → POST `/room` |
-| 收消息 | Socket.IO 实时连接（path `/conn/`、auth `{last_time}`）：WebSocket 优先，失败 3 次回退 polling；`new-talk` 推送，`rewind` 补发；HTTP 轮询兜底 |
-| 成员进出 | 轮询 `room.users` 做列表差分 |
-| 发消息 | `POST /room/?ajax=1&api=json`（`message` / `to` 私聊 / `loudness=3` 悄悄话 / `/me` 为动作） |
-| 点歌 | `POST /room/?ajax=1`（`music=music&url=歌曲页面&name=显示名`） |
-| 限速 | 返回等待秒数或 429/503 时自动退避重试 |
-| 保活 | 维持 `/conn/` 长连接；心跳 ping/pong；断线 1s 快速重连；`last_time` 断线补发；被踢 / 会话过期自动重登 + 重进 |
-| 管理 | `kick` / `ban` / `unban` / `new_host` |
-
-## 📁 文件结构
-
-完整目录与模块说明见 [`docs/文件结构.md`](docs/文件结构.md)。
-
-## 📂 数据目录
-
-运行数据默认保存在客户端目录的 `data/` 下，已通过 `.gitignore` 排除，不会进入仓库：
-
-```text
-data/
-├── accounts/<accountId>/
-│   ├── memory.json             AI 记忆
-│   ├── chatlogs/               聊天记录（room-<房间ID>.json + index.json）
-│   ├── extra.json / banlist.json / album-resume.json / colors.json
-│   ├── session.json            登录会话复用（含 Cookie，请勿分享）
-│   ├── music-favorites.json / music-history.json
-│   └── ...
-├── fonts/                      导入字体（index.json + 字体文件）
-├── ai-presets.json             AI 预设
-├── watchdog.log / launcher.log
-```
-
-- 登录成功后把会话 Cookie 与 profile 保存到 `session.json`，并校验用户名、Tripcode 哈希、icon、设备、语言；重启后身份一致直接复用，身份不匹配或文件损坏会自动忽略并重新登录。
-- 迁移到新客户端：复制 `data/`（含 `data/fonts/`）、`config.json`，以及个人版差异文件 `src/personal.js`、`src/public/personal.js` 即可。
-
-## 👥 Contributors
-
-- [kd1uUNLs4o](https://github.com/kd1uUNLs4o)
-
-## 🚧 待施工
-
-- 鸣谢项目
+- 修改的 JS 全部通过 `node --check`；发布包版本、锁文件、文档版本、符号索引与工作区文档副本核对一致。
+- 本次各功能均用假配置/假数据做了离线回归：点歌的意图/原唱排序与网易优先/QQ 最后兜底、第三方直链顺序与官方回退、按发言人冷却；同步听同房切账号及轮询抖动不触碰音频/currentTime；聊天引用格式、双击气泡、草稿插入、私聊上下文、复制加 `>`、关闭开关与引用块渲染；IME 的 Chrome/Firefox/Safari/229 兼容路径、普通 Enter 与 Shift+Enter、媒体 URL 输入框。另有此前开发记录中的三态发言与登录错误离线测试。
+- 发布 zip 只从新分支的脱敏 Git tree 生成：不包含真实 `config.json`、`.env*`、`data/` 运行数据、session、聊天记录、日志、AI 预设、Token 或本机绝对路径；`data/` 仅保留主线的原字体资源。zip 内 `README.md` 为主分支原版，`UPDATE_NOTES.md` 首行为 `# Denpara 1.1.4`。
+- 上述功能测试为离线/桩环境验证；未在真实浏览器、真实输入法或真实账号上逐一人工验收，也未在发布过程中重启正在运行的客户端。

@@ -49,6 +49,20 @@ function normalizeHex(v, fallback = '') {
     const s = String(v || '').trim();
     return HEX_RE.test(s) ? s.toLowerCase() : fallback;
 }
+
+// 对话框左下角的发言模式：大字普通消息 / 轻言轻语（loudness=3） / /me 动作消息。
+// 旧配置没有 composeMode 时沿用 ai.meMode（bot 默认轻言轻语，chat 默认大字）。
+const COMPOSE_MODES = ['normal', 'quiet', 'action'];
+function normalizeComposeMode(value, legacyMeMode = false) {
+    const v = String(value == null ? '' : value).trim().toLowerCase();
+    if (COMPOSE_MODES.includes(v)) return v;
+    return legacyMeMode ? 'quiet' : 'normal';
+}
+function nextComposeMode(value, legacyMeMode = false) {
+    const cur = normalizeComposeMode(value, legacyMeMode);
+    return COMPOSE_MODES[(COMPOSE_MODES.indexOf(cur) + 1) % COMPOSE_MODES.length];
+}
+
 /** 规范化背景设置：兼容旧版 {mode:'default'|'color'|'text'}，新版权限为 colorOn / textOn 叠加 */
 function normalizeBackground(raw, fallback) {
     const src = raw && typeof raw === 'object' ? raw : {};
@@ -110,6 +124,7 @@ function defaultBotAI() {
         interjectAdaptive: true,   // 自适应回复：按最近真人消息活跃度调整主动插嘴概率
         diaryTime: '23:57',       // 每天写「日总结 + AI 日记」的时间（24 小时制 HH:MM）
         meMode: true,
+        composeMode: 'quiet',   // 输入框左下角发言模式；旧配置缺省时跟随 meMode
         autoSend: true,
         enabled: true
     };
@@ -120,6 +135,7 @@ function defaultChatAI() {
     return {
         enabled: false,
         meMode: false,
+        composeMode: 'normal',  // 输入框左下角发言模式（大字 / 轻言轻语 / /me）
         toggles: { hourly: false },
         hourlyIntervalMin: 30,
         hourlyMode: 'fixed',
@@ -188,6 +204,7 @@ function defaultBotAccount(id = '') {
         label: '',
         mode: 'online',       // 运行模式：online / half / full / offline（切换时写入 config.json，重启后保持）
         avatarPalette: '',   // 左侧头像配色预设 id（空 = 默认配色「深海」）
+        soundEffects: true,  // 账号级消息提示音开关（配合全局 client.soundEffects 总开关）
         account: defaultAccountInfo(),
         room: defaultRoom(),
         background: defaultBackground(),
@@ -204,6 +221,7 @@ function defaultChatAccount(id = '') {
         label: '',
         mode: 'online',       // 运行模式：online / half / full / offline（切换时写入 config.json，重启后保持）
         avatarPalette: '',   // 左侧头像配色预设 id（空 = 默认配色「深海」）
+        soundEffects: true,  // 账号级消息提示音开关（配合全局 client.soundEffects 总开关）
         account: defaultAccountInfo(),
         room: defaultRoom(),
         background: defaultBackground(),
@@ -215,7 +233,7 @@ function defaultChatAccount(id = '') {
 function defaultRootConfig() {
     return {
         version: 2,
-        client: { pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true },
+        client: { pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true },
         accounts: []
     };
 }
@@ -286,6 +304,7 @@ function normalizeAccountConfig(raw) {
     // 旧版「单条提示词」统一迁移到播报内容池（prompts.hourly 不再保留）
     const rawAi = src.ai && typeof src.ai === 'object' ? src.ai : {};
     const rawHadPool = Array.isArray(rawAi.hourlyMessages);
+    acc.ai.composeMode = normalizeComposeMode(rawAi.composeMode, acc.ai.meMode === true);
     const legacyHourly = acc.ai.prompts && typeof acc.ai.prompts === 'object'
         ? String(acc.ai.prompts.hourly || '').trim() : '';
     acc.ai.hourlyMessages = normalizeStringList(acc.ai.hourlyMessages);
@@ -354,6 +373,7 @@ function normalizeAccountConfig(raw) {
     acc.background = normalizeBackground(rawBg, defaultBackground());
     delete acc.avatarColor;   // 旧版自定义底色字段已废弃，统一改为头像配色预设
     acc.avatarPalette = normalizeAvatarPalette(acc.avatarPalette);
+    acc.soundEffects = acc.soundEffects !== false;   // 旧配置没有该字段时默认开启
     if (!acc.label) acc.label = acc.account.name || (type === 'chat' ? '聊天账号' : 'AI 账号');
     return acc;
 }
@@ -362,5 +382,6 @@ module.exports = {
     defaultAccountInfo, defaultRoom, defaultMusic, defaultBackground,
     defaultBotAI, defaultChatAI, defaultBotAccount, defaultChatAccount,
     defaultRootConfig, deepMerge, normalizeAccountConfig, normalizeBackground, normalizeHex,
-    normalizeAvatarPalette, isAvatarPaletteId, normalizeAiList, normalizeAiEntry, normalizeStringList
+    normalizeAvatarPalette, isAvatarPaletteId, normalizeAiList, normalizeAiEntry, normalizeStringList,
+    COMPOSE_MODES, normalizeComposeMode, nextComposeMode
 };
