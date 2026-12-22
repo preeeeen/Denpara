@@ -134,6 +134,7 @@ function mapLogEntry(l, idx) {
         rawMessage,
         to: (l && l.to) || '',
         toName: (l && l.toName) || '',
+        toUser: (l && l.toUser && typeof l.toUser === 'object') ? l.toUser : null,
         secret: !!(l && l.secret),
         loudness: l ? l.loudness : undefined,
         device: (l && l.device) || (from && from.device) || '',
@@ -218,7 +219,14 @@ class AccountRuntime {
             language: acc.language,
             device: acc.device,
             log: (line) => this._logLine(line),
-            sessionPath: path.join(this.dataDir, 'session.json')
+            sessionPath: path.join(this.dataDir, 'session.json'),
+            // 房主修改房名/简介等成功后：立即更新本账号与同房间的其他账号，并推送面板
+            onRoomMetaChanged: (patch) => {
+                try {
+                    if (this.manager && typeof this.manager.applyRoomMetaChange === 'function') this.manager.applyRoomMetaChange(this, patch);
+                    else this._applyRoomMetaPatch(patch);
+                } catch { /* 忽略 */ }
+            }
         });
         // 复用上次登录会话（登录 PoW 可省掉）；身份不匹配会自动忽略
         try { this.client.restoreSession(); } catch { /* 忽略损坏文件 */ }
@@ -251,6 +259,7 @@ class AccountRuntime {
             dataDir: this.dataDir,
             saveConfig: () => this.manager.saveConfig(),
             requestStateRefresh: () => this.pushState(),
+            requestLeave: () => this.nativeLeave(),
             emit: (event, data) => this.emit(event, data)
         });
         this.music.log = (line) => this.ai.logLine(line);
@@ -304,8 +313,18 @@ class AccountRuntime {
         this.roomHtmlFailures = 0;
         this.presence = new PresenceDeduper(20000);
         this.lastUsers = null;
+        // 按房间记录每个成员已确认的在场状态（present/absent）：服务器事件通常比成员列表刷新更早，
+        // 列表延迟 20~90 秒才移除/加入时，差分不能再报一次同样的进/出；只有真正反向转换才放行。
+        this._presenceStates = new Map();
+        // 最近见过的房间成员（仅本进程内存）： /roll、被踢等事件的目标若只回传名字，用这里补齐 Tripcode
+        this._knownUsers = new Map();
+        this._knownUserNames = new Map();
+        // /leave 原生命令主动离房后，不自动回房；手动进房/切换模式/重启后恢复
+        this._suppressAutoJoin = false;
         this.lastStateSig = '';
         this.lastNpSig = '';
+        this._roomMetaRev = 0;          // 房间资料（房名/简介/人数等）本地确认版本，用于丢弃并发轮询拿回的旧快照
+        this._lastRoomMetaPatch = {};   // 最近一次本地确认/事件带来的房间资料变化
 
         // ---------- 主循环状态 ----------
         this.joinAttemptedOnce = false;
@@ -479,6 +498,7 @@ class AccountRuntime {
         this.joinBaselineTime = this._newestTalkTime(room);
         this.lastUsers = null;
         this.presence.clear();
+        this._reconcilePresenceStates(room, (room && room.users) || []);
         const talks = (room && room.talks) || [];
         const loaded = this._loadRoomHistory(talks, room, { silent: true, baseline: true });
         for (const t of talks) if (t && t.id) this.rememberTalkId(t.id);
@@ -599,6 +619,79 @@ class AccountRuntime {
 
     pushState() {
         if (this.manager) this.manager.pushState(this.id);
+    }
+
+    /** 把房间资料 patch 写入指定 room 对象（只改内存，不推送）；返回是否有字段变化 */
+    _applyRoomMetaPatchToRoom(room, patch) {
+        if (!room || typeof room !== 'object' || !patch || typeof patch !== 'object') return false;
+        let changed = false;
+        if (patch.name !== undefined) {
+            const v = String(patch.name == null ? '' : patch.name).trim();
+            if (v && room.name !== v) { room.name = v; changed = true; }
+        }
+        if (patch.description !== undefined) {
+            const v = String(patch.description == null ? '' : patch.description);
+            if (String(room.description == null ? '' : room.description) !== v) { room.description = v; changed = true; }
+        }
+        if (patch.limit !== undefined && Number.isFinite(Number(patch.limit))) {
+            const v = Number(patch.limit);
+            if (Number(room.limit) !== v) { room.limit = v; changed = true; }
+        }
+        if (patch.djMode !== undefined) {
+            const v = !!patch.djMode;
+            if (!!room.djMode !== v || !!room.dj_mode !== v) { room.djMode = v; room.dj_mode = v; changed = true; }
+        }
+        if (patch.knockLimit !== undefined) {
+            const v = !!patch.knockLimit;
+            if (!!room.knockLimit !== v || !!room.knock_limit !== v || !!room.knockLimited !== v) {
+                room.knockLimit = v; room.knock_limit = v; room.knockLimited = v; changed = true;
+            }
+        }
+        if (patch.host && typeof patch.host === 'object' && patch.host.id && (!room.host || room.host.id !== patch.host.id)) {
+            room.host = { ...(room.host || {}), ...patch.host };
+            changed = true;
+        }
+        return changed;
+    }
+
+    /**
+     * 房间资料本地已确认（房主修改成功）或收到 room-profile/new-description 事件：
+     * 立即写回内存并推送 state，面板不必等至少 5 秒的下一轮轮询。
+     * 同时递增版本号，pollOnce 会丢弃/重取可能早于本次修改的并发旧快照。
+     */
+    _applyRoomMetaPatch(patch, opts = {}) {
+        const room = (opts && opts.room) || (this.client && this.client.room);
+        if (!room || !patch || typeof patch !== 'object' || !Object.keys(patch).length) return false;
+        const changed = this._applyRoomMetaPatchToRoom(room, patch);
+        this._lastRoomMetaPatch = { ...(this._lastRoomMetaPatch || {}), ...patch };
+        this._roomMetaRev = (this._roomMetaRev || 0) + 1;
+        if (patch.name !== undefined && this.activeRoomKey && this.activeRoomKey === this.roomKey(room) && this.activeRoomName !== (room.name || '')) {
+            try { this._activateRoomBucket(room, { announce: false }); } catch { /* 忽略 */ }
+        }
+        try { this.pushState(); } catch { /* 忽略 */ }
+        return changed;
+    }
+
+    /** 从 room-profile / new-description 原始 talk 提取房间资料变化（兼容 profile 嵌套或平铺字段） */
+    _roomMetaPatchFromTalk(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        const type = raw.type;
+        if (type !== 'room-profile' && type !== 'new-description') return null;
+        const patch = {};
+        if (type === 'new-description') {
+            let desc;
+            if (raw.description !== undefined) desc = raw.description;
+            else if (raw.profile && typeof raw.profile === 'object' && raw.profile.description !== undefined) desc = raw.profile.description;
+            else if (raw.room && typeof raw.room === 'object' && raw.room.description !== undefined) desc = raw.room.description;
+            if (desc !== undefined) patch.description = String(desc == null ? '' : desc);
+            return Object.keys(patch).length ? patch : null;
+        }
+        const p = raw.profile && typeof raw.profile === 'object' ? { ...raw, ...raw.profile } : raw;
+        if (typeof p.name === 'string' && p.name.trim()) patch.name = p.name.trim();
+        if (p.description !== undefined) patch.description = String(p.description == null ? '' : p.description);
+        if (p.limit !== undefined && Number.isFinite(Number(p.limit))) patch.limit = Number(p.limit);
+        if (p.host && typeof p.host === 'object' && p.host.id) patch.host = p.host;
+        return Object.keys(patch).length ? patch : null;
     }
 
     /** 当前真正所在房间的颜色键；不在房间返回 ''（避免把颜色写进 this.id 这种伪房间桶） */
@@ -797,6 +890,9 @@ class AccountRuntime {
                 this.lastUsers = null;
                 this.presence.clear();
                 if (prev === 'offline') this.lastJoinAttempt = 0;
+                // 从下线/全静默重新上线：恢复自动进房（之前的 /leave 抑制只针对本次主动离房）
+                this._suppressAutoJoin = false;
+                if (!this.client.room) this.lastJoinAttempt = 0;
                 this.pollState.failCount = 0;
                 this.pollState.lastError = '';
                 if (this.client.room) this.pollState.status = mode === 'online' ? 'green' : 'gray';
@@ -906,6 +1002,7 @@ class AccountRuntime {
         this.client.sessionValid = false;
         this.joinAttemptedOnce = false;
         this.lastJoinAttempt = 0;
+        this._suppressAutoJoin = false;
         this.needTalkBaseline = true;
         this._wakeLoop();
     }
@@ -920,6 +1017,7 @@ class AccountRuntime {
 
     _afterEnterRoom() {
         if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+        this._suppressAutoJoin = false;
         this.needTalkBaseline = true;
         this.joinBaselineTime = this._newestTalkTime(this.client.room);
         this.lastUsers = null;
@@ -992,6 +1090,7 @@ class AccountRuntime {
     async manualJoin(roomId) {
         if (!roomId) throw new Error('缺少房间 ID');
         const id = String(roomId);
+        this._suppressAutoJoin = false;
         if (this._joinInFlight) {
             if (this._joinInFlightRoomId === id) { await this._joinInFlight; return; }
             throw new Error(`正在进入房间 ${this._joinInFlightRoomId}（PoW 求解中），请稍候再试`);
@@ -1032,6 +1131,18 @@ class AccountRuntime {
         this.pushState();
     }
 
+    /** 由聊天里的 DRRR 原生命令 /leave 触发的主动离房：离房后不自动回房，直到手动进房/切回在线/重启 */
+    async nativeLeave() {
+        this._suppressAutoJoin = true;
+        try {
+            await this.manualLeave();
+        } finally {
+            this.forceRejoin = false;
+        }
+        this.ai.logLine('🚪 已按 /leave 主动离开房间：不会自动回房（可从大厅/目标房间手动重新进房）');
+        return { ok: true, left: true };
+    }
+
     // ---------------- talk 去重 / 处理 ----------------
     rememberTalkId(id) {
         if (!id || this.seenTalkIds.has(id)) return;
@@ -1040,6 +1151,181 @@ class AccountRuntime {
         while (this.seenTalkIdsOrder.length > 1000) {
             const old = this.seenTalkIdsOrder.shift();
             this.seenTalkIds.delete(old);
+        }
+    }
+
+    /** 记住一名成员（合并非空字段；后续空 tripcode 不会覆盖已知 tripcode） */
+    _rememberUser(u) {
+        if (!u) return null;
+        const raw = typeof u === 'string' ? { name: u } : u;
+        if (typeof raw !== 'object') return null;
+        const name = String(raw.name || '').trim();
+        const id = String(raw.id || '').trim();
+        if (!name && !id) return null;
+        const prev = (id && this._knownUsers.get(id)) || (name && this._knownUserNames.get(name.toLowerCase())) || null;
+        const next = {
+            id: id || (prev && prev.id) || '',
+            name: name || (prev && prev.name) || '',
+            icon: String(raw.icon || (prev && prev.icon) || '').trim(),
+            tripcode: String(raw.tripcode || (prev && prev.tripcode) || '').trim(),
+            device: String(raw.device || (prev && prev.device) || '').trim()
+        };
+        if (next.id) this._knownUsers.set(next.id, next);
+        if (next.name) this._knownUserNames.set(next.name.toLowerCase(), next);
+        // 防止长期挂机时缓存无限增长
+        while (this._knownUsers.size > 3000) this._knownUsers.delete(this._knownUsers.keys().next().value);
+        while (this._knownUserNames.size > 3000) this._knownUserNames.delete(this._knownUserNames.keys().next().value);
+        return next;
+    }
+
+    _findKnownUser(ref) {
+        if (!ref) return null;
+        const id = typeof ref === 'object' ? String(ref.id || '').trim() : '';
+        if (id && this._knownUsers.has(id)) return this._knownUsers.get(id);
+        const name = typeof ref === 'string' ? ref.trim() : String(ref.name || '').trim();
+        if (name) return this._knownUserNames.get(name.toLowerCase()) || null;
+        return null;
+    }
+
+    /** 合并一个用户引用的已知信息：保留原始非空字段，缺的用成员缓存补齐 */
+    _mergeKnownUser(ref) {
+        if (!ref) return null;
+        const raw = typeof ref === 'string' ? { name: ref } : ref;
+        if (!raw || typeof raw !== 'object') return null;
+        const name = String(raw.name || '').trim();
+        const id = String(raw.id || '').trim();
+        if (!name && !id) return null;
+        const known = this._findKnownUser(raw) || {};
+        return {
+            id: id || known.id || '',
+            name: name || known.name || '',
+            icon: String(raw.icon || known.icon || '').trim(),
+            tripcode: String(raw.tripcode || raw.tc || known.tripcode || '').trim(),
+            device: String(raw.device || known.device || '').trim()
+        };
+    }
+
+    /** 补齐一条 talk 里系统事件参与者（from / toUser）的信息；已有字段不覆盖 */
+    _enrichTalkUsers(talk, room) {
+        if (!talk) return talk;
+        const users = (room && Array.isArray(room.users)) ? room.users : [];
+        for (const u of users) this._rememberUser(u);
+        if (talk.from && typeof talk.from === 'object') {
+            const merged = this._mergeKnownUser(talk.from);
+            if (merged) {
+                talk.from = { ...talk.from, ...merged, color: talk.from.color || '' };
+                this._rememberUser(talk.from);
+            }
+        }
+        const type = String(talk.type || '');
+        // /roll 的被掷中者、kick/ban/unban 的被操作者放在 toUser；普通私聊的 to 不参与这里
+        if (talk.toUser || type === 'roll' || type === 'kick' || type === 'ban' || type === 'unban') {
+            const ref = talk.toUser || talk.toName || talk.to;
+            const merged = this._mergeKnownUser(ref);
+            if (merged) {
+                talk.toUser = merged;
+                if (!talk.toName) talk.toName = merged.name || '';
+                this._rememberUser(merged);
+            }
+        }
+        return talk;
+    }
+
+    /** 自己发出的原生命令回显（/roll、/me、/share 等）：只在有对应待确认指令时放行到面板并记录 */
+    _acceptOwnNativeEcho(talk, room) {
+        if (!talk) return;
+        try {
+            if (room) this._enrichTalkUsers(talk, room);
+            if (this.ai && typeof this.ai.handleTalk === 'function') {
+                this.ai.handleTalk(talk, room, { recordOnly: true, history: true })
+                    .catch(e => this.ai.logLine(`❌ 原生命令回显记录异常: ${e.message}`));
+            }
+            this.emit('talk', talk);
+        } catch (e) {
+            this._logLine(`❌ 原生命令回显处理异常: ${e && e.message || e}`);
+        }
+    }
+
+    /** 进出事件统一归为 join / leave 两类：timeout、kick、ban 与差分离房都是同一次“离开” */
+    _presenceFamily(type) {
+        const t = String(type || '');
+        if (t === 'join') return 'join';
+        if (t === 'leave' || t === 'timeout' || t === 'kick' || t === 'ban') return 'leave';
+        return '';
+    }
+
+    /** 取进出事件对应的成员：join/leave/timeout 是 from；kick/ban 的被操作者保存在 toUser/toName */
+    _presenceSubject(talk, family) {
+        if (!talk) return null;
+        const type = String(talk.type || '');
+        if (family === 'leave' && (type === 'kick' || type === 'ban')) {
+            if (talk.toUser && (talk.toUser.id || talk.toUser.name)) return talk.toUser;
+            const nm = String(talk.toName || (typeof talk.to === 'string' ? talk.to : '') || '').trim();
+            return nm ? { name: nm, id: '' } : null;
+        }
+        return talk.from && (talk.from.id || talk.from.name) ? talk.from : null;
+    }
+
+    /** 新的一次进出转换已接受：清掉相反方向的旧记录，再标记本方向 */
+    _markPresence(family, subject) {
+        if (!family || !subject) return;
+        this.presence.forget(family === 'join' ? 'leave' : 'join', subject);
+        this.presence.mark(family, subject);
+    }
+
+    _presenceStateMap(room, create = true) {
+        const rid = this.colorRoomId(room) || this.roomKey(room) || '';
+        if (!rid) return null;
+        let map = this._presenceStates.get(rid);
+        if (!map && create) {
+            map = new Map();
+            this._presenceStates.set(rid, map);
+            while (this._presenceStates.size > 50) this._presenceStates.delete(this._presenceStates.keys().next().value);
+        }
+        return map || null;
+    }
+
+    _presenceSubjectKeys(subject) {
+        const out = [];
+        if (!subject) return out;
+        if (subject.id) out.push('id:' + String(subject.id));
+        if (subject.name) out.push('name:' + String(subject.name).trim().toLowerCase());
+        return out;
+    }
+
+    /** 查询某成员在该房间最近一次已确认的状态：'present' | 'absent' | ''（未知） */
+    _getPresenceState(room, subject) {
+        const map = this._presenceStateMap(room, false);
+        if (!map) return '';
+        for (const key of this._presenceSubjectKeys(subject)) {
+            const state = map.get(key);
+            if (state) return state;
+        }
+        return '';
+    }
+
+    _setPresenceState(room, subject, state) {
+        const map = this._presenceStateMap(room, true);
+        if (!map) return;
+        for (const key of this._presenceSubjectKeys(subject)) map.set(key, state);
+        while (map.size > 3000) map.delete(map.keys().next().value);
+    }
+
+    /** 进房/重连建立成员列表基线：当前在列表的人标记在场，之前在场但已不在列表的人标记离场（不发提示） */
+    _reconcilePresenceStates(room, users) {
+        const map = this._presenceStateMap(room, true);
+        if (!map) return;
+        const list = Array.isArray(users) ? users : [];
+        const ids = new Set(), names = new Set();
+        for (const u of list) {
+            if (!u) continue;
+            if (u.id) ids.add(String(u.id));
+            if (u.name) names.add(String(u.name).trim().toLowerCase());
+            this._setPresenceState(room, u, 'present');
+        }
+        for (const key of Array.from(map.keys())) {
+            if (key.startsWith('id:') && !ids.has(key.slice(3))) map.set(key, 'absent');
+            else if (key.startsWith('name:') && !names.has(key.slice(5))) map.set(key, 'absent');
         }
     }
 
@@ -1070,6 +1356,17 @@ class AccountRuntime {
         }
         this.rememberTalkId(t.id);
         const activeRoom = room || this.client.room;
+        // 房间资料事件（房名/简介等）：立即写入当前房间状态并推送面板，同时通知同房间的其他本地账号；
+        // 不再等下一轮 5 秒轮询。room-profile 仍按原有流程展示/记录；自己的 self 事件也先应用资料变化。
+        const roomMetaPatch = this._roomMetaPatchFromTalk(t);
+        if (roomMetaPatch) {
+            try { this._applyRoomMetaPatch(roomMetaPatch, { room: activeRoom }); } catch { /* 忽略 */ }
+            try {
+                if (this.manager && typeof this.manager.applyRoomMetaChange === 'function') {
+                    this.manager.applyRoomMetaChange(this, roomMetaPatch, { skipSource: true });
+                }
+            } catch { /* 忽略 */ }
+        }
         const talk = this.toTalk(t);
         if (talk.type === 'music' && talk.music && typeof talk.music === 'object') {
             this._enrichMusicTalk(talk, activeRoom);
@@ -1081,22 +1378,43 @@ class AccountRuntime {
         if (talk.self) {
             // 自己发出的消息会由服务器回显：交给 DrrrClient 做“手动发言是否真的上了墙”的送达确认
             try { this.client.noteSelfEcho(talk); } catch { /* 忽略 */ }
+            // 自己发出的 DRRR 原生命令（/roll → roll、/me → me、/share → music）：
+            // 有对应待确认指令时按真实事件记录并推送到面板，让发送者看到与其他人一致的效果；
+            // 其他自己的普通消息/音乐面板点歌仍走原有的乐观回显，不重复显示。
+            let claimed = false;
+            try { claimed = !!(this.ai && typeof this.ai.claimNativeEcho === 'function' && this.ai.claimNativeEcho(talk)); } catch { claimed = false; }
+            if (claimed) {
+                this._acceptOwnNativeEcho(talk, activeRoom);
+                return;
+            }
             if (DEBUG_SOCKET) this.ai.logLine('🐞 processTalk 丢弃：self');
             return;                      // 自己的消息发送时已记录/推送
         }
+        // 其他成员的事件：补齐参与者（from / roll·kick 等的 toUser）的 Tripcode 等信息
+        this._enrichTalkUsers(talk, activeRoom);
         // 系统 /me（模板正文，无真实内容）：不展示/推送，也不交给 AI
         if (talk.type === 'me' && talk.systemMe) return;
-        // 成员进出：没有用户信息的系统 talk 交给用户列表差分；有用户信息的做去重
-        if (talk.type === 'join' || talk.type === 'leave' || talk.type === 'timeout') {
-            if (!talk.from || (!talk.from.id && !talk.from.name)) {
+        // 成员进出统一去重：服务器 join/leave/timeout/kick/ban 与成员列表差分产生的 leave 视为同一类事件，
+        // 保证同一次进/出只显示、记录、提示一次（例如 timeout 后差分又报一次 leave，或 kick 后差分再报 leave）。
+        const presenceFamily = this._presenceFamily(talk.type);
+        if (presenceFamily) {
+            // 无用户信息的 join/leave/timeout 服务器系统消息交给成员列表差分处理
+            if ((talk.type === 'join' || talk.type === 'leave' || talk.type === 'timeout')
+                && (!talk.from || (!talk.from.id && !talk.from.name))) {
                 if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：无用户的 ${talk.type} 系统消息（交给差分）`);
                 return;
             }
-            if (this.presence.isDuplicate(talk.type, talk.from)) {
-                if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：重复 ${talk.type} ${talk.from.name}`);
-                return;
+            const subject = this._presenceSubject(talk, presenceFamily);
+            if (subject && (subject.id || subject.name)) {
+                const want = presenceFamily === 'join' ? 'present' : 'absent';
+                const prev = this._getPresenceState(activeRoom, subject);
+                if (prev === want || this.presence.isDuplicate(presenceFamily, subject)) {
+                    if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：重复 ${talk.type}（${presenceFamily}）${subject.name || subject.id}`);
+                    return;
+                }
+                this._setPresenceState(activeRoom, subject, want);
+                this._markPresence(presenceFamily, subject);
             }
-            this.presence.mark(talk.type, talk.from);
         }
         if (talk.from && (talk.from.id || talk.from.name)) {
             const cid = this.colorRoomId(activeRoom);
@@ -1313,7 +1631,22 @@ class AccountRuntime {
     async pollOnce() {
         if (this.mode !== 'online' && this.mode !== 'half') return;
         // no-store：避免中间缓存把 room.talks 缓存住，导致轮询兜底拿到旧消息
-        const data = await this.client.roomJSON(true, { keepRoomOnHtml: true, timeoutMs: 12000 });
+        // 房主刚修改房名/简介（或收到 room-profile/new-description）时，可能恰好有一轮旧快照仍在路上；
+        // 一旦本地版本号在等待期间变化，丢弃这份旧快照并立即重取，避免把新资料覆盖回旧值。
+        let data;
+        let metaRetries = 0;
+        for (;;) {
+            const metaRevAtStart = this._roomMetaRev || 0;
+            data = await this.client.roomJSON(true, { keepRoomOnHtml: true, timeoutMs: 12000 });
+            if ((this._roomMetaRev || 0) === metaRevAtStart) break;
+            if (metaRetries++ < 2) continue;
+            // 极端情况（连续冲突）：把本地已确认的最新资料合并回快照，面板绝不回退到旧房名/简介
+            if (data && data.room && typeof data.room === 'object') {
+                this._applyRoomMetaPatchToRoom(data.room, this._lastRoomMetaPatch || {});
+                this.client.room = data.room;
+            }
+            break;
+        }
         this.pollState.lastPollAt = Date.now();
         this.pollState.failCount = 0;
         this.pollState.lastError = '';
@@ -1359,8 +1692,8 @@ class AccountRuntime {
         if (this.client.profile) {
             this.client.profile.color = this.colorBook.assign(roomId, this.client.profile);
         }
-        for (const u of users) this.colorBook.assign(roomId, u);
-        if (room.host) room.host.color = this.colorBook.assign(roomId, room.host);
+        for (const u of users) { this.colorBook.assign(roomId, u); this._rememberUser(u); }
+        if (room.host) { room.host.color = this.colorBook.assign(roomId, room.host); this._rememberUser(room.host); }
         let joinLeaveEvents = [];
         if (!this.needTalkBaseline && !gating && this.lastUsers) {
             joinLeaveEvents = this.diffUsers(this.lastUsers, users);
@@ -1373,6 +1706,7 @@ class AccountRuntime {
         // 首次进入房间 / 重新进房：直接把房间内已有消息载入聊天记录与面板（只记录，不触发 AI / 指令）
         if (this.needTalkBaseline) {
             this.needTalkBaseline = false;
+            this._reconcilePresenceStates(room, users);
             const loaded = this._loadRoomHistory(talks, room);
             for (const t of talks) if (t && t.id) this.rememberTalkId(t.id);
             if (loaded) {
@@ -1389,11 +1723,15 @@ class AccountRuntime {
             // 差分出的 join/leave（若服务端 join/leave talk 已处理过，这里会去重跳过）
             for (const ev of joinLeaveEvents) {
                 if (this.mode !== 'online' && this.mode !== 'half') break;
-                if (this.presence.isDuplicate(ev.kind, ev.user)) {
-                    if (DEBUG_SOCKET) this.ai.logLine(`🐞 差分事件丢弃：重复 ${ev.kind} ${ev.user.name}`);
+                const evFamily = this._presenceFamily(ev.kind);
+                if (!evFamily) continue;
+                const want = evFamily === 'join' ? 'present' : 'absent';
+                if (this._getPresenceState(room, ev.user) === want) {
+                    if (DEBUG_SOCKET) this.ai.logLine(`🐞 差分事件丢弃：重复 ${ev.kind}（${evFamily}）${ev.user.name}`);
                     continue;
                 }
-                this.presence.mark(ev.kind, ev.user);
+                this._setPresenceState(room, ev.user, want);
+                this._markPresence(evFamily, ev.user);
                 const talk = {
                     id: 'diff-' + ev.kind + '-' + ev.user.id + '-' + Date.now(),
                     type: ev.kind,
@@ -1409,6 +1747,7 @@ class AccountRuntime {
                     time: Date.now(),
                     self: false
                 };
+                this.rememberTalkId(talk.id);
                 this.emit('talk', talk);
                 this.ai.handleTalk(talk, room, { recordOnly: this.mode === 'half' }).catch(e => this.ai.logLine(`❌ 事件处理异常：${e.message}`));
             }
@@ -1500,6 +1839,7 @@ class AccountRuntime {
 
     async _ensureInRoom() {
         if (this.client.currentRoom) return true;
+        if (this._suppressAutoJoin) return false;   // 已通过 /leave 主动离房，等待手动进房或重启
         if (this._joinInFlight) return false;   // 手动/自动进房正在求解 PoW，不重复发起
         // 恢复会话后先问一下服务器：可能仍然在房间里（避免白白重新解进房 PoW）
         if (this.client.sessionValid && this.client.jar.hasSession()
@@ -1567,6 +1907,8 @@ class AccountRuntime {
             await this._ensureInRoom();
         }
         if (!this._isActive()) return;
+        // 通过 /leave 主动离房后保持待在大厅，不做无意义且可能触发 520 的房间轮询
+        if (this._suppressAutoJoin && !this.client.currentRoom) return;
         // 3) 轮询一次
         await this.pollOnce();
     }
@@ -1636,6 +1978,16 @@ class AccountRuntime {
                     entry.color = fallback;
                 }
             }
+        }
+        // 兼容本次更新前已落盘的旧记录：当时 roll/kick/ban/unban 只保存了目标名字 toName，
+        // 若该成员仍在本进程成员缓存里（例如刚进房就查看历史），补上结构化的 toUser 供点击看 TC。
+        if (!entry.toUser && entry.toName && ['roll', 'kick', 'ban', 'unban'].includes(entry.type)) {
+            const known = this._findKnownUser({ name: entry.toName });
+            if (known) entry.toUser = { ...known };
+        }
+        if (entry.from && !entry.from.tripcode && entry.from.name && entry.from.name !== '系统') {
+            const known = this._findKnownUser(entry.from);
+            if (known && known.tripcode) entry.from = { ...entry.from, tripcode: known.tripcode };
         }
         return entry;
     }
@@ -1945,6 +2297,7 @@ class AccountRuntime {
             historyCount: (this.ai.chatLogs || []).length,
             background: normalizeBackground(this.cfg.background),
             avatarPalette: normalizeAvatarPalette(this.cfg.avatarPalette),
+            soundEffects: this.cfg.soundEffects !== false,
             unread: this.unread || 0,
             thought: this.ai.thought
         };
@@ -2064,6 +2417,31 @@ class AccountManager {
         if (this.panel) this.panel.broadcastAll('accounts', this.listAccounts());
     }
 
+    /**
+     * 某个账号确认了房名/简介/人数等变化后：立即更新本账号及同一房间的所有其他本地账号并推送 state。
+     * （以前只有下一轮 ≥5 秒轮询/各自 socket 事件才更新，造成“同步很慢”）。
+     * @param {AccountRuntime} source
+     * @param {object} patch {name?,description?,limit?,djMode?,knockLimit?,host?}
+     * @param {{skipSource?:boolean}} [opts] 由事件进入时源账号已自行应用，只需通知同房间其他账号
+     */
+    applyRoomMetaChange(source, patch, opts = {}) {
+        if (!patch || typeof patch !== 'object' || !Object.keys(patch).length) return;
+        const srcRoom = source && source.client ? source.client.room : null;
+        const rid = source && srcRoom ? String(source.colorRoomId(srcRoom) || '') : '';
+        if (!opts.skipSource && source && typeof source._applyRoomMetaPatch === 'function') {
+            try { source._applyRoomMetaPatch(patch); } catch { /* 忽略 */ }
+        }
+        if (!rid) return;
+        for (const rt of this.runtimes.values()) {
+            if (!rt || rt === source || !rt.client || !rt.client.room) continue;
+            if (String(rt.colorRoomId(rt.client.room) || '') !== rid) continue;
+            if (typeof rt._applyRoomMetaPatch !== 'function') continue;
+            try { rt._applyRoomMetaPatch(patch); } catch { /* 忽略 */ }
+        }
+        // 左侧账号列表/面板缓存的 roomName 也立即刷新，不必等下一次 np/成员变化才广播 accounts
+        try { this.accountsChanged(); } catch { /* 忽略 */ }
+    }
+
     listAccounts() {
         return this.config.accounts.map(a => {
             const rt = this.runtimes.get(a.id);
@@ -2084,6 +2462,7 @@ class AccountManager {
                 unread: rt ? (rt.unread || 0) : 0,
                 background: bg,
                 avatarPalette: normalizeAvatarPalette(a.avatarPalette),
+                soundEffects: a.soundEffects !== false,
                 np: npRaw,
                 status: rt ? rt.pollState.status : 'gray'
             };
@@ -2138,6 +2517,17 @@ class AccountManager {
         this.accountsChanged();
         this.pushState(cfg.id);
         return { ok: true, avatarPalette: cfg.avatarPalette, accounts: this.listAccounts() };
+    }
+
+    /** 设置单个账号的消息提示音开关（配合全局 client.soundEffects 总开关；立即写 config.json） */
+    setAccountSoundEffects(id, enabled) {
+        const cfg = this.getAccountConfig(String(id || ''));
+        if (!cfg) return { ok: false, error: '账号不存在' };
+        cfg.soundEffects = !!enabled;
+        this.saveConfig();
+        this.accountsChanged();
+        this.pushState(cfg.id);
+        return { ok: true, soundEffects: cfg.soundEffects, accounts: this.listAccounts() };
     }
 
     /** 同房间多账号 np 校准：同房各账号轮询时间不同会短暂出现新旧歌曲不一致，

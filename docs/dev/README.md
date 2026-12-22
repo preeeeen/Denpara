@@ -1,0 +1,47 @@
+# Denpara 开发文档包
+
+这是一套给**人类开发者和其他 AI 会话**使用的项目文档，目标是：不用每次通读整个 Denpara，也能知道该读哪个文件、改哪几个函数、哪些契约不能破坏、怎样安全验证。
+
+本包随 Denpara 项目放在 `docs/dev/`；维护者的 Windows 工作区另有一份独立副本，并额外带一份本机专用的 `LOCAL-WORKSPACE.md`（不放进项目仓库，也不包含任何密钥）。
+
+## 其他会话怎么用（3 步）
+
+1. 先读 [`AGENTS.md`](AGENTS.md)（全局规则 + 项目地图 + 任务路由 + 跨模块检查清单）。
+2. 根据任务只读一张相关功能卡，例如改日结/日记读 [`features/memory.md`](features/memory.md)，改更新读 [`features/updater.md`](features/updater.md)。
+3. 再按卡片里的符号名打开目标源码的**相关片段**（用 grep / 行范围读取），改完按 [`how-to/testing.md`](how-to/testing.md) 验证，并更新 [`history/CHANGELOG.md`](history/CHANGELOG.md)。
+
+给会话的提示词模板和更多例子见 [`how-to/with-ai-session.md`](how-to/with-ai-session.md)。
+
+## 目录
+
+| 文件 | 什么时候读 |
+|---|---|
+| [`AGENTS.md`](AGENTS.md) | 每次开始工作时先读（总入口/规则/路由/不变量） |
+| [`SYMBOL_MAP.md`](SYMBOL_MAP.md) | 需要快速定位类/方法/路由的行号时；自动生成，不手改 |
+| `LOCAL-WORKSPACE.md` | **仅工作区独立文档包有**：本机路径、运行中客户端、内部发布说明位置；项目内版本不包含此文件 |
+| [`features/memory.md`](features/memory.md) | 日结/日记/侧写/摘要/记忆落盘 |
+| [`features/ai-chat.md`](features/ai-chat.md) | AI 触发/回复/多 AI/提示词/发送 |
+| [`features/accounts-runtime.md`](features/accounts-runtime.md) | 账号生命周期/登录/进房/轮询/Socket/聊天记录/导出/快照 |
+| [`features/room-metadata-sync.md`](features/room-metadata-sync.md) | 房主改房名/简介/人数后的即时同步与轮询竞态 |
+| [`features/music.md`](features/music.md) | 点歌/搜索/播放兜底/FM/专辑/音乐数据/同步听面板 |
+| [`features/schedules-guards-lists.md`](features/schedules-guards-lists.md) | 定时播报/欢迎送别插嘴/安保/主人/白名单/封禁 |
+| [`features/config-storage.md`](features/config-storage.md) | 配置默认值与保存链路、`config.json` / `data/` 持久化 |
+| [`features/server-api.md`](features/server-api.md) | `/api/*` 路由/SSE/静态资源/面板请求契约 |
+| [`features/updater.md`](features/updater.md) | 检查更新/下载安装/敏感信息复制/自动重启 |
+| [`features/frontend-panel.md`](features/frontend-panel.md) | `app.js`/`index.html`/`style.css` 面板交互与状态 |
+| [`features/drrr-protocol.md`](features/drrr-protocol.md) | DRRR HTTP/Socket.IO/PoW/原生命令细节 |
+| [`how-to/with-ai-session.md`](how-to/with-ai-session.md) | 怎么给其他 AI 会话下任务最省 token |
+| [`how-to/testing.md`](how-to/testing.md) | 无真实数据的安全测试方法 |
+| [`how-to/release.md`](how-to/release.md) | 版本号、更新分支、Release、脱敏打包通用清单 |
+| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.1.1 / 1.1.0） |
+| `reference/模块拆分清单.md` | 2026-12-20 关于日结/日记/侧写模块化的评估报告（基于较旧 `drrr客户端-0.0.3`，参考用） |
+| `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑） |
+
+## 维护规则
+
+- **AGENTS.md 是入口**：先改/确认它；任务路由表新增模块时同时加卡片和索引。
+- **功能卡只写稳定契约**：职责边界、入口符号、依赖/被谁调用、拥有的数据、配置字段、验证点、坑。不要复制整段实现，不写会过期的绝对行号。
+- **行号交给 `SYMBOL_MAP.md`**：代码变动后重新生成；不要把行号硬编码进功能卡。
+- **两份同步**：项目 `docs/dev/` 与工作区 `Denpara-开发文档/` 的通用文档保持相同；`LOCAL-WORKSPACE.md` 只在工作区外部版存在。更新时以项目 `docs/dev/` 为主，再把通用文件复制到工作区，保留外部版 `LOCAL-WORKSPACE.md`。
+- **不写敏感信息/本机绝对路径到项目版**：Tripcode、API Key、Cookie、真实房间/账号、Token 文件位置与内容、本机盘符路径都不要进项目 `docs/dev/`。
+- 文档和代码冲突时以源码为准，并当场把卡片改准确。

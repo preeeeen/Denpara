@@ -7,7 +7,7 @@
     if (ROOT.__DRRR_TEMP_LOG_VIEWER__) return;
 
     const NOTICE_TEXT = '此聊天会话为临时页，关闭或退出后，页面不会保留。';
-    const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host']);
+    const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host', 'roll', 'kick', 'ban', 'unban']);
     const DEVICE_MAP = {
         bot: ['🔧', '机器人'], desktop: ['💻', '电脑'], mobile: ['📱', '手机'], tablet: ['📱', '平板'],
         tv: ['📺', '电视'], console: ['🎮', '游戏机'], glass: ['🥽', '眼镜'], watch: ['⌚', '手表']
@@ -110,6 +110,17 @@
         if (!message && type === 'self-join') message = '加入了房间';
 
         let to = '';
+        let toUser = null;
+        const rawToUser = (it.toUser && typeof it.toUser === 'object') ? it.toUser : ((it.to && typeof it.to === 'object') ? it.to : null);
+        if (rawToUser) {
+            toUser = {
+                id: String(rawToUser.id || ''),
+                name: String(rawToUser.name || rawToUser.nickname || ''),
+                icon: String(rawToUser.icon || ''),
+                tripcode: String(rawToUser.tripcode || rawToUser.tc || '').replace(/^#/, ''),
+                device: String(rawToUser.device || '')
+            };
+        }
         if (it.to && typeof it.to === 'object') to = String(it.to.name || it.to.id || '');
         else if (it.to != null) to = String(it.to);
         const toName = it.toName != null ? String(it.toName) : '';
@@ -124,6 +135,7 @@
             self: !!it.self,
             to,
             toName,
+            toUser,
             secret: !!it.secret,
             loudness: it.loudness,
             device: String(it.device || (from && from.device) || ''),
@@ -791,7 +803,9 @@ function viewerAtBottom() {
         const isMe = m.type === 'me';
         const quiet = m.loudness === 3 && !isSystem;
         const dmToLabel = m.toName || m.to || '';
-        const dm = !!(m.secret || m.to || m.toName) && !isSystem;
+        // roll/kick 等的 to 是事件目标，不是私聊对象；只有普通消息/动作带 to 或明确 secret 才是私聊
+        const isChatKind = (m.type === 'message' || m.type === 'me');
+        const dm = !!(m.secret || (isChatKind && (m.to || m.toName))) && !isSystem;
         const timeStr = fmtTime(m.ts, m.time);
         let cls = 'talk';
         if (m.self) cls += ' self';

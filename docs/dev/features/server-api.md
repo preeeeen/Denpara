@@ -1,0 +1,55 @@
+# 功能卡：HTTP API / SSE / 静态资源（`src/server.js`）
+
+## 职责边界
+- `PanelServer`：本地 HTTP 服务（默认 `127.0.0.1:5151`），提供面板静态资源、JSON API、SSE 推送、字体/导出/更新等接口；不做业务状态管理（调用 `manager/runtimes/updater`）。
+- 构造：`new PanelServer({ port, host, manager, updater?, updateOptions? })`；`start()` 启动 `http.createServer`；`this.updater = opts.updater || new Updater({rootDir: manager.rootDir||..., dataDir: manager.dataDir||..., ...opts.updateOptions})`。
+- 工具：`_json(res,code,obj)`（`application/json; charset=utf-8`, no-store）、`async _body(req)`（JSON body）、`_rt(url,body)`（按 `body.accountId`/`?account=` 取账号，缺省第一个）、`_static(res,file)`（`PUBLIC_DIR=src/public`，MIME 含 html/js/css/fonts/images/audio）。
+
+## 全部路由（按 `_route` 顺序；路径/字段是兼容契约）
+| 方法 | 路径 | 作用/说明 |
+|---|---|---|
+| GET | `/`、`/public/*`、`/favicon.ico` | 面板静态资源 |
+| GET | `/api/sound-stream` | 全局提示音 SSE（`soundClients`；`broadcast` 将 `talk` 事件转为 `event: sound-talk` `{accountId,roomId,talk}` 发给所有订阅） |
+| GET | `/api/stream?account=` | 单账号 SSE：初始 `state`/`logback`/`logbackTalks`；按订阅账号转发 `state/talk/talk-status/log/thought/room/history/...` 事件；`broadcastAll` 广播 `accounts` 等到全部 SSE |
+| GET | `/api/fonts` | 返回 `{ok,fonts,dir:'data/fonts'}`（`_loadFontsManifest`） |
+| GET | `/api/fonts/file?name=` | 返回字体二进制（路径必须位于 data/fonts 内） |
+| POST | `/api/fonts` | `{action:'add',name,ext,family,data(base64),size}` / `{action:'delete',name}`；写 `data/fonts` 清单/文件，20MB 限制 |
+| POST | `/api/client/config` | `{syncListen?,soundEffects?}` 全局开关，写 config、广播 state，返回 `{ok,client}` |
+| GET | `/api/update/status` | 更新器状态：`currentVersion,repo,state,message,busy/checking/installing,error,lastCheck,lastUpdate` |
+| POST | `/api/update/check` | 检查 GitHub 分支版本；返回 `{ok,currentVersion,latestVersion,updateAvailable,branch,commit,packageVersion,repo,checkedAt,checkedBranches,branches[]}` |
+| POST | `/api/update/install` | 下载/校验/替换/复制；成功 `{ok:true,updated:true,restartRequired:true,fromVersion,toVersion,packageVersion,branch,commit,copied,backupDir,restarting,restartError}`；已最新 `{ok:true,updated:false,upToDate:true}` |
+| GET | `/api/accounts` | 账号列表（`manager.listAccounts()`） |
+| POST | `/api/accounts` | `action:'add'|'remove'|'mode'|'read'|'reorder'|'background'|'avatar'|'sound'|'label'`（参数见各分支） |
+| GET | `/api/state?account=` | 账号快照 `rt.snapshot()` |
+| GET | `/api/history/rooms?account=` | 聊天记录房间索引（`listHistoryRooms()`） |
+| GET | `/api/history?account=&room=&limit=&beforeTs=&before=` | 分页历史 `{ok,...rt.getHistory(...)}`（默认 limit 100） |
+| POST | `/api/send` | `{accountId?,text,url?,to?,toName?,quiet?}`；取 `rt.ai.sendAsBot(...,{reliable:true})`，返回 `confirmed/alreadySent/attempts/talkId/mentionIds/native/feedback/left` 等 |
+| GET/POST | `/api/ai/presets` | GET 预设摘要；POST `action:'save'|'apply'|'delete'`（均需账号上下文；`_preparePresetAi`/`_applySave`） |
+| POST | `/api/ai` | `action:'save'`（`payload`→`_applySave`）/`enable`/`disable`/`autoSend`/`meMode`/`clear`/`summary`/`diaryCheck`/`relogin` |
+| POST | `/api/mod` | `{action:'kick'|'ban'|'unban'|'host', name, accountId}`（踢/封前检查白名单） |
+| GET | `/api/lounge?account=` | 大厅房间列表（`rt.client.loungeJSON`，规范化每房间 `roomId/name/description/limit/total/...`；401/403 会话失效处理） |
+| POST | `/api/room` | `action:'create'|'leave'|'join'|'update'`（create → `client.createRoom`+`_afterEnterRoom`；update → `client.updateRoom`（见 `room-metadata-sync.md`）） |
+| GET/POST | `/api/banlist` | GET `b.snapshot()`；POST `action:'add'|'remove'|'set'`（set 接收文本） |
+| GET | `/api/music/search?keyword=&offset=` | 调 `music.searchSongsPage(keyword,offset,20)` 返回 `{ok:true,songs}`（缺 keyword 返回 400） |
+| POST | `/api/music/play` | `{accountId?,song}` 调 `rt.music.play(song)` |
+| POST | `/api/music/fav` | `{accountId?,song,action?}`：`action:'remove'` 移除，否则收藏；返回 `{ok:true,...r}` |
+| POST | `/api/music/fm` | `{accountId?,on}` 启停 FM（`rt.music.startFm/stopFm` 等） |
+| POST | `/api/music/config` | `{accountId?,autoPlay?,directMode?,requestCooldownSec?}` 写 `cfg.music` 并保存 |
+| GET | `/api/export?account=&format=txt|json&room=` | 导出聊天记录：默认 txt；`format=json` 用 `exportRich(roomKey)`（给临时查看器导入）；响应附件下载 |
+| POST | `/api/view` | `{kind:'profiles'|'daily'|'diaries', accountId}` → `{ok,text}`（读 `rt.ai._mem/dailyLogs/aiDiaries`） |
+| — | 其他 | `res.writeHead(404); res.end('not found')`；外层 catch 返回 `{ok:false,error}`，状态码 `e.statusCode||500` |
+
+> 具体校验/字段以 `src/server.js _route` 当前源码为准；卡片只列稳定入口，不要把内部临时响应键删掉。`apiGet/post` 在 `src/public/app.js` 顶部。
+
+## 重点方法
+- SSE 订阅：`broadcast(accountId,event,data)`（单账号 SSE + 全局 `soundClients` 的 `talk→sound-talk` 转换）；`broadcastAll(event,data)`；`isWatched(accountId)`。
+- 静态：`_static`、`_fontsDir/_fontsManifestFile/_loadFontsManifest/_saveFontsManifest/_fontListPublic/_fontFamilyId`。
+- 预设/配置：`_presetsFile`、`_loadAiPresets`、`_saveAiPresets`、`_presetSummary`（不返回 Key）、`_preparePresetAi`（清洗/保留掩码 Key）、`_applySave(rt,pl)`（保存账号/AI/功能/白名单/音乐/背景/客户端项，返回 needRelogin）。
+- 更新重启：`_spawnUpdateRestartHelper()`（用 `node -e` 启动独立助手等旧 PID 退出/端口释放后以原目录 `index.js` 启动；写 `data/update-restart.log`）、`_exitForUpdate()`（停止账号后 exit；测试 `updateOptions.restart:false` 禁用）。详细见 `updater.md`。
+
+## 修改路由的检查点
+- 新路由顺序注意放在静态/404 之前；所有 POST 先 `const body = await this._body(req)`；需要账号时用 `this._rt(url, body)` 并检查 404；返回 error 用 `_json` 并别泄露内部栈/密钥。
+- 新 SSE 事件：后端发 `event: <name>\ndata: <json>\n\n`，前端对应 `es.addEventListener('<name>',...)`；只发单个账号订阅者用 `broadcast`，所有订阅用 `broadcastAll`。
+- 修改 `/api/send` 参数/返回会破坏手动发言可靠确认（`app.js pumpSendQueue`/`onTalkStatus`）、测试和可能的第三方调用；保持 `confirmed/alreadySent/attempts/talkId/mentionIds/native/feedback/left`。
+- 修改 `_applySave` 后检查 `saveConfig()` 的原子写与 `accountsChanged()/pushState(rt.id)`；敏感 Key 空值/掩码保持原值。
+- 验证：`node --check src/server.js`；可在临时副本用 `new PanelServer({port:唯一端口,host:'127.0.0.1',manager:假manager})` + `fetch` 做路由冒烟（参考 `how-to/testing.md`）。

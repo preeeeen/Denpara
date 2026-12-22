@@ -1,173 +1,44 @@
-<div align="center">
-  <img src="Denpara.png" width="120" height="120" alt="Denpara" />
-  <h1>Denpara</h1>
-  <p>Denpara是一款同时管理ai与账号的drrr第三方客户端——不开面板也能守护房间。</p>
-  <p>
-    <img alt="Node.js" src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
-    <img alt="Platform" src="https://img.shields.io/badge/Windows-%E5%8F%8C%E5%87%BB%E5%8D%B3%E7%94%A8-0078D6?style=flat-square&logo=windows&logoColor=white" />
-    <img alt="Dependencies" src="https://img.shields.io/badge/npm%20install-%E6%97%A0%E9%9C%80-4B32C3?style=flat-square" />
-    <img alt="WebSocket" src="https://img.shields.io/badge/realtime-WebSocket-010101?style=flat-square&logo=socketdotio&logoColor=white" />
-  </p>
-</div>
+# Denpara 1.1.1
 
----
+> 更新说明 · 2026-12-22
 
-## ⚠️ 注意事项
+本版本新增**在线检查更新 / 下载安装 / 自动重启**，修复**房主修改房间名和简介后同步很慢**的问题，并随包附带一套面向开发者与 AI 编程会话的**开发文档包**。`package.json` / `package-lock.json` 版本号更新为 `1.1.1`。
 
-- 本项目为第三方 DRRR 客户端，与 DRRR 官方无关。
-- 请遵守 DRRR 社区规则！
-- 发言有官方限速（分段间隔 1.5~2.3 秒），触发限速会自动等待重试。
-- 点歌接口有频率限制，手动连点请间隔 10 秒以上。
-- `config.json`、`data/` 内含账号、API Key、会话 Cookie 与聊天记录，**不要上传或分享**。
+## 新增：在线检查更新与自更新
 
-## ✨ 功能一览
+- 面板「⚙ 配置 → 最底部『检查更新』」：显示当前版本、GitHub 来源；「🔄 检查更新」查询可用版本，发现更新后出现「⬇️ 下载并更新 vX.Y.Z」，确认后才下载安装。
+- **只检查版本号严格更高的分支**：查询 `preeeeen/Denpara` 全部分支，版本取分支名里的 SemVer（如 `update/denpara-1.2.0`、`v1.2.0-rc.1`）与分支 `package.json.version` 的较高者；只有 `> 当前版本` 才入选，并选最高版本。`main`（1.0.0）、旧版本分支、与当前同版本的分支都不会被选中（`1.10.0 > 1.2.0` 按数值比较）。当前 1.1.1 能发现后续更高版本分支（如 1.2.0）。
+- **下载与校验**：按检查到的 commit SHA 从 GitHub 下载归档（ZIP 纯 JS 安全解压，拒绝路径穿越、绝对路径、符号链接、加密条目、异常体积/Zip64）；校验 `package.json` 版本与检查一致、关键文件齐全、新版本全部 `.js` 通过 `node --check` 后才替换。远程 `raw.githubusercontent.com` 不可用时自动回退 GitHub API contents 读取版本。
+- **旧版本敏感信息全部复制到新版本并逐文件校验**：根 `config.json` 等 `config*.json` 备份与 `.env*`；整个 `data/`（各账号 `session.json` 登录会话、`memory.json`、`chatlogs/`、`banlist.json`、`colors.json`、`album-resume.json`、`music-favorites.json`、`music-history.json`，全局 `data/ai-presets.json`、字体、日志等；仅排除更新器自身 `data/updates/`）；`src/personal.js`、`src/public/personal.js`；`config.json` 中 `provider.type=custom` 引用的目录内自定义模型模块。冻结账号并落盘后再做一次最终一致性复制，逐文件 SHA-256 校验（活动日志 best-effort）。
+- **安全替换与自动重启**：旧程序文件先备份到 `data/updates/backup-<from>-to-<to>-<时间>/`（只保留最近 3 份、不重复存敏感数据），新版本只替换程序文件；新版本自带默认 `data` 只补齐旧版缺失文件；记录写入 `data/updates/last-update.json`（仅版本/分支/提交/哈希/数量，不含密钥）。替换后独立辅助进程等待旧进程退出与端口释放，在原目录拉起新版本；面板轮询到新版本号后自动刷新。失败时回滚旧程序并尝试恢复旧版本；自动重启失败会提示手动重启。
+- **新增 API**：`GET /api/update/status`、`POST /api/update/check`、`POST /api/update/install`。前端配置抽屉新增「检查更新」模块（bot/chat 账号都有），状态/错误与进度直接显示。
 
-| 功能 | 说明 |
-|---|---|
-| 🤖 多账号并行 | 多账号同时在线，数据与运行状态互不影响。 |
-| 🔄 账号状态 | 在线 / 半静默 / 全静默 / 下线，右键头像切换。 |
-| 🧠 多 AI 大脑 | 每个 bot 可配多个模型与人设，串行回复不串台。 |
-| 🎵 点歌与 FM | 支持点播、专辑连播与 FM 漫游。 |
-| 📝 聊天记录 | 按房间保存不设上限，可多选导出 JSON / TXT。 |
-| 🔁 断线自愈 | WebSocket 优先，1 秒重连，断开房间后自动重进。 |
-| 🪟 后台守护 | 无窗口运行，崩溃自动重启，支持开机自启。 |
+## 修复：房主修改房间名/简介后同步很慢
 
-## 🚀 快速开始
+- 根因：`DrrrClient.updateRoom()` 成功后没有立即写回内存里的 `room`；前端乐观更新后，1.5 秒后的自动刷新又拿到旧快照把新名称/简介盖回旧值，只能等下一轮 ≥5 秒轮询；`room-profile` / `new-description` 事件也未即时应用；多项同时修改时最后一项成功后还会白等 5 秒。
+- 修复：`updateRoom()` 每项成功后立即更新 `this.room` 并通知运行时；`AccountManager.applyRoomMetaChange()` 立即更新本账号与**同一房间的其他本地账号**并推送面板状态（不同房间不受影响）；`processTalk()` 收到 `new-description` / `room-profile` 事件立即应用；`pollOnce()` 用房间资料版本号丢弃并发旧快照（必要时立即重取/合并本地最新资料，绝不把新房名/简介回退成旧值）；多项修改只在项之间等待，最后一项后立即返回。
+- 效果：修改后面板和同进程同房间账号立即同步，AI 主人指令 `/房名 /简介 /人数` 同样即时；外部网页修改仍能在下一轮正常轮询到。
 
-> 环境要求：**Node.js 22+**。无需 `npm install`，下载后直接运行。
+## 新增：开发文档包（面向二次开发与其他 AI 会话）
 
-**1. 启动**
+- 项目根 `AGENTS.md` 为入口，`docs/dev/` 包含：全局规则、项目地图、任务路由、跨模块改动检查清单、11 张功能接口卡（`features/`）、AI 协作/安全测试/发布指南（`how-to/`）、更新记录（`history/CHANGELOG.md`）、模块化评估参考报告与自动生成的符号索引（`SYMBOL_MAP.md`、`tools/refresh-symbol-map.js`）。
+- 目的：其他会话/开发者按任务只读对应功能卡与目标函数，减少通读整个仓库；规则要求行为/接口改动后同步更新功能卡、CHANGELOG 和符号索引。没有引入任何 npm 运行时依赖或构建步骤。
 
-- Windows：双击 `启动器\启动客户端.bat`
-- macOS：双击 `启动器/启动客户端-macOS.command`（首次若被系统拦截，右键 → 打开）
-- 或在项目目录执行：
+## 版本与升级说明
 
-```bash
-node index.js
-```
+- 本地 `package.json`、`package-lock.json` 版本为 `1.1.1`。
+- 本地已经运行 1.1.0 且包含在线检查更新代码的副本：**先重启一次客户端**加载更新的后端，再在配置抽屉点「检查更新」，即可发现 `update/denpara-1.1.1`（1.1.1 > 1.1.0）并按确认下载安装；旧 `config.json`、`data/`、personal 文件、自定义模型模块会自动保留到新版本，完成后自动重启到 1.1.1。
+- 1.1.1 保留完整在线更新模块与敏感信息复制清单，后续可继续从更高版本分支自更新。
 
-**2. 打开面板**
+## 本次改动文件（相对 main，共 38 个）
 
-浏览器访问 <http://127.0.0.1:5151>。首次使用也可以直接在面板左下角 `＋` 添加 bot / 聊天账号。
+- 源码 / 入口 / 版本（15）：`package.json`、`package-lock.json`、`index.js`、`src/accounts.js`、`src/ai.js`、`src/config.js`、`src/drrr.js`、`src/presence.js`、`src/server.js`、`src/talk.js`、`src/updater.js`、`src/public/app.js`、`src/public/index.html`、`src/public/style.css`、`src/public/temp-log-viewer.js`
+- 说明：`README.md`（分支页面显示本更新说明）、`UPDATE_NOTES.md`
+- 开发文档（21）：`AGENTS.md`、`docs/dev/` 下的 20 个文件（含参考报告与符号索引生成工具）
 
-**3. 填账号**
+## 验证与脱敏
 
-编辑 `config.json` 的 `accounts`，或在面板中添加：
-
-- `account.name`：DRRR 用户名，上限 10 个字符
-- `account.tripcode`：登录 Tripcode，没有就留空
-- `account.device`（可选）：`desktop` / `mobile` / `tablet` / `tv` / `console` / `glass` / `watch` / `bot`
-
-> 旧版单账号配置会在首次启动时自动迁移，并备份为 `config.v1.bak.json`。
-
-**4. 配置 bot（可选）**
-
-- **AI**：配置 → AI 配置 → 模型，填写 API Key、接口地址（OpenAI 兼容）和模型名
-- **主人**：配置 → 名单 → 主人白名单，填写 `masterTripcode`，多个用逗号分隔
-- **房间**：三选一 —— 房间名（模糊匹配）、房间 ID、勾选「自动进入大厅第一个房间」；也可留空后从「大厅」手动进房
-
-**5. 长期挂机（可选）**
-
-| 方式 | 说明 |
-|---|---|
-| `启动器\启动守护.bat` | 每 10 秒检查客户端，崩溃后自动重启并回到上次房间；单实例锁 `127.0.0.1:5160`，日志在 `data/watchdog.log` |
-| `启动器\启动客户端-后台.vbs` | 无窗口后台运行 + 自动守护；用 `启动器\停止客户端-后台.vbs` 停止，日志在 `data/launcher.log` |
-| 计划任务 `Denpara-Background` | 登录后自动后台运行，详见下方命令 |
-
-> macOS 没有 `.bat` / `.vbs`，请使用 `启动器/启动守护-macOS.command`、`启动器/启动客户端-后台-macOS.command`、`启动器/停止客户端-后台-macOS.command`。
-
-```powershell
-schtasks /Run /TN "Denpara-Background"                  # 启动
-schtasks /End /TN "Denpara-Background"                  # 停止
-schtasks /Change /TN "Denpara-Background" /DISABLE      # 取消自启
-schtasks /Delete /TN "Denpara-Background" /F            # 删除
-```
-
-## 📱 手机版（APK）
-
-> ⚠️ **手机版完全不保活。** 切到后台、锁屏或断网后不会自动重连，也不会继续挂机；只适合临时打开面板手动查看和操作。
-
-- 下载：[Denpara-1.0.2.apk](https://github.com/preeeeen/Denpara/releases/download/v1.0.2/Denpara-1.0.2.apk)（约 124 MB）
-- 或前往 [Releases](https://github.com/preeeeen/Denpara/releases) 查看全部版本。
-- 仓库不收录安装包（超过 GitHub 单文件 100 MB 限制），以 Releases 附件形式提供。
-- 需要长期挂机请使用 Windows 版，并配合 `启动器\启动守护.bat` 或后台启动器。
-
-## 🧾 指令速查
-
-> 在房间聊天里直接发送即可。音乐指令需要该账号开启自动点歌（bot 默认开启，聊天账号默认关闭）；主人指令只对配置了 `masterTripcode` 的主人生效。
-
-### 🎵 音乐
-
-| 指令 | 说明 |
-|---|---|
-| `/点播 歌名` | 点一首歌（唯一点歌入口） |
-| `/点播专辑 专辑名` | 按曲目顺序连播整张专辑（最多 30 首） |
-| `/结束专辑` | 停止专辑连播（也认 `/停止专辑`、`/取消专辑`） |
-| `/继续专辑` | 从上次进度继续（也认 `/接着专辑`、`/继续播放专辑`） |
-| `/FM漫游` | 开启 FM 漫游，点种子歌后自动推荐相似歌曲 |
-| `/FM结束` | 停止 FM 漫游（也认 `/FM停止`、`/FM关掉`、`/FM停`） |
-
-### 👑 主人指令
-
-| 指令 | 说明 |
-|---|---|
-| `/开启模型` `/关闭模型` | 开关 AI 回复 |
-| `/开启报时` `/关闭报时` | 开关定时播报 |
-| `/开启欢迎` `/关闭欢迎` | 开关成员进出的欢迎 / 送别 |
-| `/开启插嘴` `/关闭插嘴` | 开关概率插嘴 |
-| `/房主` | 把房主转让给发送指令的主人（必须带 `/`） |
-| `/房名 [名称]` | 查看 / 修改房间名（需 bot 是房主） |
-| `/简介 [内容]` | 查看 / 修改房间简介（需 bot 是房主） |
-| `/人数 [数字]` | 查看 / 修改房间人数上限（需 bot 是房主） |
-| `/封禁 名字` | 加入黑名单；bot 是房主时立即封禁 |
-| `/解封 名字` | 移出黑名单并解封 |
-| `/黑名单` | 查看当前黑名单 |
-
-> 除 `/房主` 外，主人指令带不带 `/` 都可以；`/房名`、`/简介`、`/人数` 不带参数时返回当前值。
-
-## ⚙️ 工作原理
-
-| 环节 | 实现 |
-|---|---|
-| 登录 | GET `/` 解析 `#challenge` → 解 SHA-256 PoW → POST 官方表单 → 会话 Cookie `drrr-session-1` |
-| 进房 | `GET /lounge?api=json` 取 challenge → 解 PoW → POST `/room` |
-| 收消息 | Socket.IO 实时连接（path `/conn/`、auth `{last_time}`）：WebSocket 优先，失败 3 次回退 polling；`new-talk` 推送，`rewind` 补发；HTTP 轮询兜底 |
-| 成员进出 | 轮询 `room.users` 做列表差分 |
-| 发消息 | `POST /room/?ajax=1&api=json`（`message` / `to` 私聊 / `loudness=3` 悄悄话 / `/me` 为动作） |
-| 点歌 | `POST /room/?ajax=1`（`music=music&url=歌曲页面&name=显示名`） |
-| 限速 | 返回等待秒数或 429/503 时自动退避重试 |
-| 保活 | 维持 `/conn/` 长连接；心跳 ping/pong；断线 1s 快速重连；`last_time` 断线补发；被踢 / 会话过期自动重登 + 重进 |
-| 管理 | `kick` / `ban` / `unban` / `new_host` |
-
-## 📁 文件结构
-
-完整目录与模块说明见 [`docs/文件结构.md`](docs/文件结构.md)。
-
-## 📂 数据目录
-
-运行数据默认保存在客户端目录的 `data/` 下，已通过 `.gitignore` 排除，不会进入仓库：
-
-```text
-data/
-├── accounts/<accountId>/
-│   ├── memory.json             AI 记忆
-│   ├── chatlogs/               聊天记录（room-<房间ID>.json + index.json）
-│   ├── extra.json / banlist.json / album-resume.json / colors.json
-│   ├── session.json            登录会话复用（含 Cookie，请勿分享）
-│   ├── music-favorites.json / music-history.json
-│   └── ...
-├── fonts/                      导入字体（index.json + 字体文件）
-├── ai-presets.json             AI 预设
-├── watchdog.log / launcher.log
-```
-
-- 登录成功后把会话 Cookie 与 profile 保存到 `session.json`，并校验用户名、Tripcode 哈希、icon、设备、语言；重启后身份一致直接复用，身份不匹配或文件损坏会自动忽略并重新登录。
-- 迁移到新客户端：复制 `data/`（含 `data/fonts/`）、`config.json`，以及个人版差异文件 `src/personal.js`、`src/public/personal.js` 即可。
-
-## 👥 Contributors
-
-- [kd1uUNLs4o](https://github.com/kd1uUNLs4o)
-
-## 🚧 待施工
-
-- 鸣谢项目
+- `node --check`：修改的 JS 全部通过。
+- 在线更新：单元测试（版本比较/分支选择/ZIP 安全/敏感复制逐字节一致/备份与记录/失败回滚/并发检查与分页）31 项、前端 jsdom 测试 12 组（无 JS 异常）、临时副本端到端（模拟 GitHub → 下载安装 → 旧 PID 退出 → 新版本同端口自动重启 → 版本/数据校验）9 步全部通过；真实 GitHub 归档只读下载/解压/语法校验通过。
+- 房间资料同步：临时测试 14 组通过（改房名/简介/清空、同房间即时同步、不同房间隔离、轮询旧快照不回退、正常轮询仍接受外部修改）；一次性临时游客 + 临时房间探针确认服务器接受 `room_name` / `room_description` 修改。
+- 发布 zip 为脱敏构建：不包含真实 `config.json`、`config.*.bak.json`、`.env*`、`data/` 运行数据、session、聊天记录、日志、AI 预设、Token 或本机绝对路径；`data/` 仅保留原有字体资源。
