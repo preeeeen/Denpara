@@ -15,7 +15,7 @@
 - [ ] 更新 `docs/dev/history/CHANGELOG.md` 和需要时更新对应功能卡、`README.md`、`首次使用说明.txt`。
 - [ ] 工作区改动没有真实 `config.json`、`.env*`、`data/`、`data/accounts/`、`session.json`、`chatlogs/`、`data/ai-presets.json`、`data/logs/`、`*.log`、`ai-presets.json`、`colors.json`、`watchdog-room.json`、API Key/Cookie/Tripcode/Token。
 - [ ] 源码/文档扫描高置信度密钥模式（`ghp_...`、`github_pat_...`、`sk-...`、`AIza...`、私钥、带密码 URL 等）。
-- [ ] `docs/dev/reference/` 里的旧报告只作参考，不包含真实数据。
+- [ ] 内部参考材料不打包进发布 zip。
 
 ## 更新分支 / Release
 

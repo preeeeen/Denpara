@@ -33,8 +33,7 @@
 | [`how-to/with-ai-session.md`](how-to/with-ai-session.md) | 怎么给其他 AI 会话下任务最省 token |
 | [`how-to/testing.md`](how-to/testing.md) | 无真实数据的安全测试方法 |
 | [`how-to/release.md`](how-to/release.md) | 版本号、更新分支、Release、脱敏打包通用清单 |
-| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
-| `reference/模块拆分清单.md` | 2026-12-20 关于日结/日记/侧写模块化的评估报告（基于较旧 `drrr客户端-0.0.3`，参考用） |
+| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
 | `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑） |
 
 ## 维护规则
