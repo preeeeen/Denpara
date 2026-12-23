@@ -4,8 +4,25 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Denpara</title>
+<script>
+/* 首屏防主题闪烁：样式表渲染前就按浏览器记住的选择打上 data-theme，
+   否则会先按默认主题（aurora）画一帧，app.js 加载后再跳到用户主题。
+   这里的 id 列表须与 app.js 的 THEMES 保持一致；读不到或不在列表内时回退默认。 */
+(function () {
+    var ids = ['aurora', 'ocean', 'forest', 'sunset', 'amber', 'dawn', 'island', 'dither', 'naive', 'y2k'];
+    var id = 'aurora';
+    try {
+        var saved = localStorage.getItem('drrr-panel-theme');
+        if (saved && ids.indexOf(saved) !== -1) id = saved;
+    } catch (e) { /* 无痕模式等读写受限时用默认主题 */ }
+    document.documentElement.setAttribute('data-theme', id);
+})();
+</script>
 <link rel="stylesheet" href="/public/style.css">
 <link rel="stylesheet" href="/public/skin-island.css">
+<link rel="stylesheet" href="/public/skin-dither.css">
+<link rel="stylesheet" href="/public/skin-naive.css">
+<link rel="stylesheet" href="/public/skin-y2k.css">
 </head>
 <body>
 <div id="app">

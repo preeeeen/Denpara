@@ -154,7 +154,10 @@ const THEMES = [
     { id: 'sunset', name: '落日琥珀', desc: '暖橙晚霞', colors: ['#fb923c', '#f43f5e', '#fbbf24'], bg: '#120b08' },
     { id: 'amber', name: '暖茶古籍', desc: '琥珀 · 酒红 · 鼠尾草', colors: ['#d6a24a', '#a8563a', '#8fa98f'], bg: '#0f0c09' },
     { id: 'dawn', name: '晨雾暖茶', desc: '浅色 · 纸感阅读', colors: ['#a2472b', '#b07a2c', '#2f7b86'], bg: '#f4efe6' },
-    { id: 'island', name: '动物岛', desc: '暖奶油 · 薄荷绿 · 圆润立体', colors: ['#19c8b9', '#f7cd67', '#f8a6b2'], bg: '#f8f8f0' }
+    { id: 'island', name: '动物岛', desc: '暖奶油 · 薄荷绿 · 圆润立体', colors: ['#19c8b9', '#f7cd67', '#f8a6b2'], bg: '#f8f8f0' },
+    { id: 'dither', name: '灰阶像素', desc: '黑白灰 · 抖动渐变 · 像素硬边', colors: ['#f2f2f2', '#8c8c8c', '#1a1a1a'], bg: '#0a0a0a' },
+    { id: 'naive', name: '稚拙涂鸦', desc: '奶油纸 · 蜡笔色 · 手绘线条', colors: ['#e8543f', '#ffcf3f', '#3f7fd8'], bg: '#fff7e9' },
+    { id: 'y2k', name: 'Y2K 千禧未来', desc: '金属铬 · 电光蓝 · 像素星与果冻键', colors: ['#00BFFF', '#FF4FCB', '#A6FF00'], bg: '#111827' }
 ];
 const SYSTEM_FONTS = [
     { name: '默认（系统无衬线）', stack: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif' },

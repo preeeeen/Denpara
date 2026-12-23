@@ -1,9 +1,61 @@
 # Denpara 更新记录
 
 > 记录面向开发者/维护者。更细的历史交接与逐次测试见维护者工作区的内部交接文档（不随仓库分发）。
-> 版本以 `package.json` 为准；当前 `package.json` 版本 **1.1.4**。
+> 版本以 `package.json` 为准；当前 `package.json` 版本 **1.1.5**。
+
+## 1.1.5（2026-12-23）
+
+### 2026-12-23 版本 1.1.5：修复主题闪烁 + 三套新皮肤
+
+- 修复了主题皮肤进入时的闪烁问题（`index.html` 内联首屏打 `data-theme`）。
+- 增加了三套主题皮肤：灰阶像素（`dither`）、稚拙涂鸦（`naive`）、Y2K 千禧未来（`y2k`）。
+- `previews/` 皮肤界面预览截图（8 张 PNG）随仓库发布，`README.md` 新增「皮肤界面预览」栏。
+- `package.json` / `package-lock.json` 版本升至 1.1.5。
 
 ## 1.1.4（2026-12-23 已发布）
+
+### 2026-12-23 修复：进入面板时主题先闪一下默认主题再跳到已选皮肤
+
+- 现象：浏览器记住的是 `dither` / `naive` 等非默认主题时，打开或刷新面板会先按默认主题（`aurora`）绘制一帧，等 `app.js` 执行 `applyTheme` 后才跳成用户主题。
+- 原因：`<html>` 初始没有 `data-theme`，`style.css` 的 `:root` 基础变量就是默认主题；`app.js` 在 `</body>` 前才加载，首帧渲染时还读不到 localStorage。
+- 修复：`src/public/index.html` 的 `<head>` 中、所有样式表之前加一段内联脚本，读 `localStorage['drrr-panel-theme']` 并在首帧前写入 `data-theme`（带白名单校验，不在 10 个已知 id 内或 localStorage 不可用时回退 `aurora`）。`app.js` 一行未改，`applyTheme` 之后仍按 `savedThemeId()` 校准/同步主题卡选中态。
+- 注意：内联脚本里的 id 白名单与 `app.js` 的 `THEMES` 保持一致；以后新增/删除主题两处一起改。
+- 验证：`node --check src/public/app.js` 通过；浏览器里分别以 `naive`、`dither` 为已保存主题重载，HTML 解析后 `data-theme` 即为所选主题（内联脚本在样式表与 `app.js` 之前执行），面板无控制台报错；把 localStorage 改成已删除的 `splatoon` 时回退 `aurora`，随后 `applyTheme` 也归一到 `aurora`；主题抽屉 10 张卡片正常。
+
+### 2026-12-23 新皮肤「Y2K 千禧未来 / Millennium Chrome」（theme id: y2k）
+
+- 新增独立皮肤文件 `src/public/skin-y2k.css`（约 1730 行）：以 Y2K 千禧未来主义 / Chrome Futurism 为视觉语言——Chrome Silver `#C6CBD2`、Ice White `#E8F7FF`、Deep Space `#111827`、Electric Blue `#00BFFF`、Millennium Pink `#FF4FCB`、Acid Lime `#A6FF00`；拉丝枪灰铬标题栏、金属/全息渐变细线、果冻按键（顶部高光 + 按压回弹 + 悬停反光扫过）、半透明塑料气泡、LCD 点阵同步听与 LED 状态灯、像素星野与像素星芒、角落像素星闪烁；全部规则限定 `:root[data-theme="y2k"]`（仅 `@font-face` / `@keyframes y2k-*` 为顶层），不启用时零命中。
+- 复用该设计体系的动效（非只换配色）：顶栏全息细线与底部跑马灯（`y2k-pan` / `y2k-marquee`，`marquee.svg` 无缝滚动，左侧账号栏竖线同步全息流光）、账号头像环铬金属流光与四态色（在线酸橙 / 半在线电光蓝 / 满员千禧粉 / 离线枪灰）、LED 状态灯脉冲（`y2k-led`）、新消息键上下浮动（`y2k-bob`）、历史加载像素星旋转脉冲（`y2k-star-pulse`）、弹窗与对话框窗格弹入（`y2k-win-in`）、像素星野闪烁（`y2k-twinkle`）；`prefers-reduced-motion` 下全部关闭。
+- 图标更换为本地 SVG 遮罩（`src/public/skin-y2k/`，离线可用）：顶栏 音乐→音符、大厅→地球、导出→下载托盘、配置→齿轮；思考/日志与侧栏箭头→折叠尖括号；输入区链接键→链环；账号栏 `+`→加号、外观 `🎨`→调色板；新消息键加像素星角标；同步听播放键、消息文字、头像原配色保持可读。
+- 字体：`skin-y2k/` 内置 Google Fonts OFL 字体（Orbitron 可变 woff2 用于英文展示标签、Share Tech Mono 用于 LCD 读数、Press Start 2P 备用像素徽章）与三份 OFL 许可文本，仅由本皮肤 `@font-face` 引用，中文回退到用户界面字体 / 系统字体，不依赖网络。
+- 覆盖范围：账号栏（四态头像环 + 未读/类型徽章）、顶栏（拉丝铬 + 全息线 + 跑马灯 + LED 状态点 + 房间名 LCD 胶囊）、按钮/主按钮/开关态、聊天区（半透明气泡 + 尾角、自己的电光蓝果冻气泡、私聊粉紫全息气泡、引用块、系统行/命令回显、日期虚线、房间切换铬金属胶囊、自加入酸橙虚线、历史加载星标、链接/URL 胶囊/图片）、用户名卡片、同步听 LCD 面板与音量条、思考日志托盘、输入区（私聊胶囊、附件栏、发言模式键、链接键、发送键、输入框聚焦环）、表单控件（输入框/下拉/复选/滑块/文件/胶囊）、右侧房间栏与铬金属边缘拉手、抽屉（XP 风格拉丝铬标题栏 + 红色果冻关闭键）与配置卡片/AI 卡片/音乐列表/大厅/更新状态、模态窗格/内部对话框/右键菜单/@ 候选/Toast/语言菜单、主题选择器（y2k 缩略图为像素星 + 电光蓝→千禧粉→酸橙渐变）；`THEMES` 为 11 套主题。
+- 插件式接入：`src/public/index.html` 在 `skin-splatoon.css` 后追加一行 `<link rel="stylesheet" href="/public/skin-y2k.css">`；`src/public/app.js` 仅在 `THEMES` 末尾追加 `y2k` 一项；未改后端、API、配置、其它皮肤或 `applyTheme`/`renderThemePicker`。移除时删 CSS + `skin-y2k/` 目录 + 该 `<link>` + 该行即可。
+- 验证：`node --check src/public/app.js` 通过；脚本检查 CSS 花括号配平、全部规则均带 `:root[data-theme="y2k"]` 作用域（含 `@media` 内）、14 个 `url()` 资源与图标/字体文件均存在、无未引用装饰文件；临时只读预览页（复制静态文件 + 假数据 + 唯一端口 47321，不读真实 config/data）Edge 无头截图核对：桌面主界面、配置抽屉、内部对话框、窄屏及切回 `splatoon` 对照（y2k 规则零命中）均正常，无控制台报错。
+
+### 2026-12-23 新皮肤「Splatoon 墨战 / Ink Turf」（theme id: splatoon）
+
+- 新增独立皮肤文件 `src/public/skin-splatoon.css`：参考 Splatoon UI（https://github.com/YoungSx/splatoon-ui · https://ui.s8p.io）的视觉语言——霓虹黄 `#eaff3d`、墨水蓝 `#603bff`、薄荷绿 `#6af7ce`、深海紫 `#af50ff`、混沌黑 `#0d0d0d`、沙纸白 `#f5f0e8`；粗黑描边、非对称贴纸圆角、涂地斜纹 + 网点底纹、角落墨点漂浮装饰；全部规则限定 `:root[data-theme="splatoon"]`（含 `@keyframes sp-*`），不启用时零命中。
+- 复用该设计体系的现有动效（非只换配色）：按钮液态墨水填充（`button::before` 由底部涌上 + 回弹缓动）、按下弹压、在线状态点脉冲、新消息按钮摆动、弹窗墨点展开（`sp-splat-in`）、历史加载的鱿鱼游泳（`sp-swim`，用 `squid.svg` 替换原旋转圈）、角落墨点漂浮（`sp-float`）、顶栏墨滴滴落（`sp-drip`）、侧栏与主题缩略图墨点/波浪装饰；`prefers-reduced-motion` 下全部关闭。
+- 图标更换为本地 SVG 遮罩（`src/public/skin-splatoon/`，不依赖网络/字体）：顶栏 音乐→音符、大厅→地球、导出→下载托盘、配置→齿轮；同步听播放键→播放三角；思考/日志与侧栏箭头→折叠尖括号（随 `aria-expanded` 旋转）；输入区链接键→链环；账号栏 `+`→加号、外观 `🎨`→墨滴；新消息按钮加墨点贴纸角标；私聊/房间切换/自己的消息气泡保持文字可读。共 12 个 SVG。
+- 覆盖范围：账号栏（四态头像环改墨点形 + 弹跳，头像原配色保留）、顶栏（黄线 + 斜纹警示带）、按钮/主按钮、聊天区（气泡、引用、私聊霓虹黄黑字、系统行、日期、房间切换贴纸、自加入、历史加载）、用户名卡片、同步听/日志、输入区与表单、右侧房间栏、抽屉/配置卡片/AI 卡片/音乐列表/大厅、模态/内部对话框/右键菜单/Toast、主题选择器（splatoon 缩略图为渐变 + 墨点）；`THEMES` 为 10 套主题。
+- 插件式接入：`src/public/index.html` 在 `skin-naive.css` 后追加一行 `<link>`；`src/public/app.js` 仅在 `THEMES` 末尾追加 `splatoon` 一项；未改后端、API、配置或其它皮肤。移除时删 CSS + `skin-splatoon/` 目录 + 该 `<link>` + 该行即可。
+- 验证：`node --check src/public/app.js` 通过；CSS 花括号配平、全部规则均带 `:root[data-theme="splatoon"]` 作用域、12 个 `url()` 资源均存在；临时只读预览页（不读真实 config/data）在浏览器内渲染核对：顶栏图标已替换、头像环比、气泡/私聊/系统行/房间切换/历史加载、主题卡片与模态均正常，无控制台错误。
+
+### 2026-12-23 新皮肤「稚拙涂鸦 / Naive Folk」（theme id: naive）
+
+- 新增独立皮肤文件 `src/public/skin-naive.css`：奶油纸底 + 墨线描边 + 蜡笔色（红/黄/蓝/绿/粉/紫）＋ 手绘不规则圆角（非对称 `border-radius` 模拟手绘框）＋ 硬投影，偏向 Naive Folk Art / 原始插画的儿童感、波普感；全部规则限定 `:root[data-theme="naive"]`，不启用时零命中。
+- 手绘线条素材取自 dddoodle 素材包（CC BY 4.0，https://fffuel.co/dddoodle/），复制到 `src/public/skin-naive/`（4 个 SVG，含 `README.txt` 记录来源、许可与原文件名对应），仅作为 CSS `mask-image` / `background-image` 装饰：太阳与云朵是背景水印，波浪线是侧栏标题下划线，小星星贴在新消息按钮上，主题缩略图用太阳＋彩虹条纹。
+- 覆盖范围：账号栏（四态改色边/灰阶描边，头像保留原色）、顶栏、贴纸感按钮、聊天区（**所有消息都带手绘气泡**：他人浅黄 `#fff6c6`、自己浅绿 `#dcf3d0`，私聊仍为粉色 `#ffdfe8`，均带墨线描边与手绘小尾巴；系统行为黄色便签、房间切换为倾斜贴纸、日期为蜡笔虚线）、同步听/日志、输入区与表单、右侧房间栏、抽屉/配置卡片/AI 卡片/音乐列表/大厅、模态（黄色头带）/内部对话框/菜单/Toast、主题选择器；`THEMES` 为 9 套主题。
+- 插件式接入：`src/public/index.html` 在 `skin-dither.css` 后追加一行 `<link>`；`src/public/app.js` 仅在 `THEMES` 末尾追加 `naive` 一项。移除时删 CSS + `skin-naive/` 目录 + 该 `<link>` + 该行即可。
+- 修复同类问题：皮肤里通用 `button` 规则会给系统消息里的可点击用户名带上硬投影，已对 `.talk.system .sysline .sys-user` 单独复位。
+- 验证：`node --check src/public/app.js` 通过；CSS 花括号配平 221/221；`/public/skin-naive.css` 与 4 个 SVG 均经本地面板 HTTP 200（`image/svg+xml`）；浏览器内切到 `naive` 后 `data-theme="naive"`、样式表加载、主题选择器 9 张卡片且本主题缩略图为太阳涂鸦，抽屉/房间栏/聊天区截图核对无异常；切回 `ocean` 确认皮肤规则零命中。
+
+### 2026-12-23 新皮肤「灰阶像素 / Dither」（theme id: dither）
+
+- 新增独立皮肤文件 `src/public/skin-dither.css`：黑白灰单色 + 像素硬边（0 圆角、2px 描边、硬投影、按下位移）+ 抖动渐变（body::before/::after 细/粗棋盘格 `repeating-conic-gradient` 配径向/线性 `mask`，纯 CSS 无图片/字体/外链）；全部规则限定在 `:root[data-theme="dither"]`，不启用时零命中。
+- 覆盖范围：账号栏/状态环（四态改灰阶图案）、顶栏、像素按钮与主按钮、聊天区（气泡/引用/私聊反白/系统行/日期/房间切换/用户名卡片/图片）、同步听/日志、输入区与表单、右侧房间栏、抽屉/配置模块/AI 卡片/音乐列表/大厅、模态/内部对话框/菜单/Toast/主题选择器；用户昵称自定义颜色用 `filter: grayscale(1)` 统一灰阶，**头像保留原始配色**（仅去掉圆角、加像素描边，不降灰阶）；主题选择器里 dither 缩略图用真实抖动纹理（`!important` 覆盖内联 swatch 背景）。
+- 插件式接入：`src/public/index.html` 在 `skin-island.css` 后追加一行 `<link>`；`src/public/app.js` 仅在 `THEMES` 末尾追加 `dither` 一项（未改其他主题与 `applyTheme` 逻辑）。移除时删 CSS 文件 + 该 `<link>` + 该行即可。
+- 验证：`node --check src/public/app.js` 通过；CSS 花括号配平（197/197）；`/public/skin-dither.css` 与 `/` 经本地面板 HTTP 200 可访问，桌面浏览器内切到 `dither` 后 `data-theme="dither"`、样式表加载、无控制台错误，主题选择器出现 8 张卡片且本主题缩略图为抖动棋盘格。
 
 - 修复登录失败被误报成 `lounge HTTP 401`：DRRR 登录页 GET 会先下发匿名 `drrr-session-1`，原 `_loginRound` 在登录 POST 被拒后仍拿这个匿名 Cookie 请求 lounge，把真正的服务端拒绝原因覆盖成 `登录后验证失败：lounge HTTP 401`。
 - 现在 `_loginRound` 优先检查登录 POST：4xx/5xx 直接抛 `LOGIN_REJECTED`；JSON 响应带 `error` 时把 HTTP 状态和服务端原文写进错误与日志（例如 HTTP 406「您的 Tripcode 太简单了。」），且不记录响应里的 token/authorization。仅当 POST 未被拒（2xx，或原兼容的 3xx 跳转）且服务端签发/轮换了 `drrr-session-1` 才进入 lounge profile 验证；首页匿名 Cookie 不再被当作登录成功。

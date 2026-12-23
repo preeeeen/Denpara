@@ -1,7 +1,8 @@
 # 功能卡：面板前端（`src/public/`）
 
 ## 文件与结构
-- `index.html`（静态壳/全部 DOM id；按顺序加载 `avatar-palettes.js`、`personal.js`、`app.js`，末尾 `temp-log-viewer.js`）；`style.css`（主题变量、布局、所有界面）；`skin-island.css`（动物岛皮肤，`:root[data-theme="island"]` 作用域）；`app.js`（约 6560 行纯 JS，无模块/无构建）；`sounds/*.wav`、`fonts/*`。
+- `index.html`（静态壳/全部 DOM id；按顺序加载 `avatar-palettes.js`、`personal.js`、`app.js`，末尾 `temp-log-viewer.js`）；`style.css`（主题变量、布局、所有界面）；`skin-island.css`（动物岛皮肤，`:root[data-theme="island"]` 作用域）；`skin-dither.css`（灰阶像素/Dither 皮肤，`:root[data-theme="dither"]` 作用域）；`skin-naive.css`（稚拙涂鸦 / Naive Folk 皮肤，`:root[data-theme="naive"]` 作用域，手绘 SVG 在 `skin-naive/`）；`skin-y2k.css`（Y2K 千禧未来 / Millennium Chrome 皮肤，`:root[data-theme="y2k"]` 作用域，本地 SVG 遮罩、像素装饰与 OFL 字体[Orbitron / Share Tech Mono / Press Start 2P] 在 `skin-y2k/`）；`app.js`（约 6560 行纯 JS，无模块/无构建）；`sounds/*.wav`、`fonts/*`。
+- 首屏防主题闪烁：`index.html` 的 `<head>` 里、所有样式表之前有一段内联脚本，读 `localStorage['drrr-panel-theme']` 并在首帧渲染前给 `<html>` 打上 `data-theme`（值与白名单须与 `app.js` 的 `THEMES` 同步，读不到或不在列表内回退 `aurora`）；`app.js` 的 `applyTheme` 之后仍按 `savedThemeId()` 再校准一次。新增/删除主题时两处 id 列表要一起改，否则该主题启动瞬间会先闪回默认主题。
 - 运行方式：浏览器访问 `http://127.0.0.1:<panelPort>/`；静态由 `server._static` 提供，所有数据经 `fetch('/api/...')` + EventSource SSE。
 
 ## 全局状态与入口（`app.js`）
@@ -27,7 +28,7 @@
 - 音乐抽屉/同步听：`openMusicDrawer`、`renderMusicDrawerFromState`、`musicSearch`/`renderMusicSongs`、`playSong`、`toggleMusicFavorite`、`bindNpBar`、`npInfo`、`npSameTrack`、`npEnded`、`npProbeDuration`、`npIsAlive`、`npSongChoiceGet/Set`、`npAdoptCurrentSong`、`updateNpBar`、`npSwitchToViewedSong`、`npPlayViewedNow`、`setNpRoomNowUi`；localStorage 键 `drrr-np-volume`、`drrr-np-consent`、`drrr-np-song-choices`（`NP_SONG_CHOICES_KEY`）。
 - **同步听同房连续性不变量**：全页只有一个 `<audio id="npAudio">`；同房间不同账号看到的是同一场播放。`np.time` 是秒级快照，不同账号可能相差 1～2 秒，因此 `updateNpBar` 在同一房间切账号或本账号轮询到同曲新时间快照时，若 `npActive.info` 有 URL、未结束且 `npSameTrack(active, viewed)`（同 URL 或同歌名且 `start` 相差 ≤ `NP_SAME_TRACK_SKEW_SEC=5` 秒），**只把 `npActive.accountId` 改为当前账号并保留原 `npActive.info` 锚点**，禁止重新 `loadNpAudio`、`syncNpPlay`、`audio.play()` 或写 `currentTime`；用户手动暂停的 `npWantedPlay=false` 也保持不变。只有真正换歌/重播（时间差超出容差）或旧曲已结束，才采用 `viewed` 并校时。不要为了“看起来更同步”收紧 `npTick` 的 seek 阈值或每次切账号重设 `currentTime`，否则秒级时间量化会把连续音频反复拉回 1～2 秒。
 - 大厅/房间：`openLoungeModal`、`openCreateRoomModal`、`loadLounge`/`renderLoungeRooms`、`openRoomInfo`、`openSideDrawer`、`switchView`。
-- 外观/主题/字体：`THEMES`（6+island）、`applyTheme`、`renderThemePicker`、`bindAppearance`、`loadImportedFonts`（`data/fonts/index.json` + IndexedDB `drrr-ai-fonts` 旧迁移）、`SYSTEM_FONTS`/`DEFAULT_FONT`；localStorage 键见常量 `*_KEY`。
+- 外观/主题/字体：`THEMES`（10 套：aurora/ocean/forest/sunset/amber/dawn/island/dither/naive/y2k；`index.html` 内联防闪脚本里有同一份 id 白名单）、`applyTheme`、`renderThemePicker`、`bindAppearance`、`loadImportedFonts`（`data/fonts/index.json` + IndexedDB `drrr-ai-fonts` 旧迁移）、`SYSTEM_FONTS`/`DEFAULT_FONT`；localStorage 键见常量 `*_KEY`。
 - 更新：`UPDATE_UI`、`loadUpdateStatusIntoDrawer`、`renderUpdateUi`、`onCheckUpdateClick`、`onInstallUpdateClick`、`waitForUpdateRestart`、`bindUpdateControls`（见 `updater.md`）。
 - 数据查看/导出：`showView(kind,title)`（POST `/api/view` → `openTextModal`）、`exportLog`；`btnSummary/btnProfiles/btnDaily/btnDiaries`。
 
