@@ -52,6 +52,7 @@ const descriptions = {
     'src/ai.js': 'AIBrain：消息处理 / AI 对话 / 发送 / 记忆日结 / 指令 / 定时播报',
     'src/providers.js': '多 AI Provider 适配（openai/anthropic/gemini/webhook/custom）',
     'src/music.js': 'MusicManager：搜索/点歌/直链兜底/FM/专辑/播放确认',
+    'src/music-library.js': '收藏/历史音乐库条目规范化/迁移/去重纯函数（歌名+歌手身份、可选 ID 提示与 lastUrl 缓存）',
     'src/banlist.js': 'BanList 黑名单 + BanEnforcer 安保',
     'src/presence.js': 'PresenceDeduper 成员在场去重辅助',
     'src/colors.js': '名字颜色映射与持久化',

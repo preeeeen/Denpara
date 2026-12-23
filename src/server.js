@@ -938,6 +938,14 @@ class PanelServer {
                 const body = await this._body(req);
                 const rt = this._rt(url, body);
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                // 收藏/历史重播：只信任歌名(+歌手)，由后端先探测旧地址缓存（directMode 开启时）再按 ID / 歌名重新找源。
+                if (body.fromLibrary === true) {
+                    if (!body.song || typeof body.song !== 'object' || !String(body.song.name || '').trim()) {
+                        return this._json(res, 400, { ok: false, error: '缺少歌曲信息' });
+                    }
+                    const r = await rt.replayMusic(body.song);
+                    return this._json(res, r.ok ? 200 : 400, r);
+                }
                 if (!body.song || (!body.song.id && !body.song.shareURL)) return this._json(res, 400, { ok: false, error: '缺少歌曲信息' });
                 const r = await rt.music.play(body.song);
                 return this._json(res, r.ok ? 200 : 400, r);

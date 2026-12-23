@@ -66,6 +66,7 @@
 
                 <div id="npBar" aria-label="音乐同步听">
                     <span class="nplabel"><span class="np-note">♪</span><span class="np-label-text"> 同步听</span></span>
+                    <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐">🔓 锁定当前房间</button>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
                     <span id="npRoomNow" class="np-room-now" hidden><span class="np-room-label">当前房间：</span><span id="npRoomNowTitle" class="np-room-title"></span></span>
@@ -185,6 +186,7 @@
             <div class="hint" id="musicHistoryHint">还没有播放记录。</div>
             <div id="musicHistoryList" class="music-lib"></div>
         </div>
+        <div class="hint" id="musicLibraryHint" style="margin-top:8px;">收藏和历史只保存歌名与歌手，重新点播时会重新找源并确认播放；会先尝试上次仍可用的播放地址，失效后再搜索。搜歌可能找不回完全同一个版本，不在网易/QQ 曲库里的外部直链音频也可能无法重播。</div>
     </div>
 </div>
 
@@ -263,6 +265,18 @@
 <!-- 右键菜单 / 弹出菜单 -->
 <div id="ctxMenu" class="ctx-menu" style="display:none;"></div>
 <div id="mentionPopup" class="mention-popup" role="listbox" aria-label="@ 房间成员" style="display:none;"></div>
+<div id="npLockPopover" class="np-lock-popover" role="dialog" aria-modal="false" aria-labelledby="npLockPopoverTitle" hidden>
+    <div class="np-lock-pop-head">
+        <span id="npLockPopoverTitle">🔒 已锁定房间</span>
+        <button id="npLockPopoverClose" type="button" class="np-lock-pop-close" aria-label="关闭房间锁定信息" title="关闭">×</button>
+    </div>
+    <div id="npLockPopoverName" class="np-lock-pop-name"></div>
+    <div id="npLockPopoverStatus" class="np-lock-pop-status" role="status"></div>
+    <div class="np-lock-pop-actions">
+        <button id="npLockPopoverUnlock" type="button" class="np-lock-pop-unlock">解除锁定</button>
+        <span class="np-lock-pop-note">解除后保持当前播放，不会自动改听</span>
+    </div>
+</div>
 <div id="toast" class="toast" style="display:none;"></div>
 
 <!-- 客户端内部对话框（替代浏览器原生 confirm / prompt） -->
