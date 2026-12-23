@@ -27,7 +27,7 @@
 | `src/banlist.js`、`src/presence.js`、`src/colors.js`、`src/hanconv.js` | 黑名单/安保、成员在场状态机、名字颜色、简繁转换 | 见各自导出 |
 | `src/server.js` | 本地 HTTP/SSE 服务、全部 `/api/*` 路由、配置保存、静态资源 | `PanelServer`、`_route`、`_applySave` |
 | `src/updater.js` | 在线更新：GitHub 分支版本检查、ZIP 解压、敏感信息复制、程序替换 | `Updater`、`copySensitiveInfo`、`extractZipBuffer`、`compareVersions` |
-| `src/public/index.html`、`app.js`、`style.css`、`skin-island.css`、`temp-log-viewer.js`、`avatar-palettes.js`、`sounds/`、`fonts/` | 无构建的纯静态面板与资源 | `S`、`init`、`connectStream`、`onState`、`openConfig` |
+| `src/public/index.html`、`app.js`、`style.css`、`skin-island.css`、`temp-log-viewer.js`、`avatar-palettes.js`、`bot-commands.js`、`bot-events.js`、`sounds/`、`fonts/` | 无构建的纯静态面板与资源 | `S`、`init`、`connectStream`、`onState`、`openConfig`、`BotCommands`、`BotEvents` |
 | `src/public/personal.js`、`src/personal.js` | 个人化文案/默认值 | 不写死私人值 |
 | `data/`（运行时） | 每账号数据 + 全局预设/字体/日志 | 文档只写目录结构，不写真实值 |
 
@@ -38,10 +38,13 @@
 | 日结、日记、侧写、摘要、记忆落盘、漏写补写 | [`features/memory.md`](features/memory.md) | `src/ai.js` 的 `_triggerBackgroundUpdates`、`_summarizeIfNeeded`、`hasDiary`、`_replaceDated`、`_chatLogDates`、`_buildDayTranscript`、`triggerDailySummary`、`checkMissingDiaries*`、`checkDailySummary`；`src/accounts.js` 构造与轮询；`server.js /api/view`、`/api/ai` |
 | AI 回复、触发条件、提示词、多 AI、主对话、发送消息 | [`features/ai-chat.md`](features/ai-chat.md) | `AIBrain.handleTalk`、`_aiReplyAllowed`、`_canReplyNow`、`askAPI`、`_chatOnce`、`_buildPrompt`、`sendAsBot`、`sendSplitMessage` |
 | 账号状态、登录、进房、轮询、断线重连、Socket 事件、聊天记录分桶、导出、快照 | [`features/accounts-runtime.md`](features/accounts-runtime.md) | `AccountRuntime`、`pollOnce`、`processTalk`、`handleSocketTalk/Rewind/Control`、`snapshot`、`getHistory`、`AccountManager` |
-| 聊天记录前端选择/预览/搜索（🗒️ 查看器） | [`features/frontend-panel.md`](features/frontend-panel.md)、[`features/server-api.md`](features/server-api.md) | `__DRRR_TEMP_LOG_VIEWER__`、`refreshRoomCatalog`、`loadRoomOption`、`normalizeSearchFilters`、`filterEntries`、`/api/history/log` |
-| 房主改房名/简介/人数后本地与同房间账号即时同步 | [`features/room-metadata-sync.md`](features/room-metadata-sync.md) | `DrrrClient.updateRoom` → `onRoomMetaChanged` → `AccountManager.applyRoomMetaChange` → `AccountRuntime._applyRoomMetaPatch` → `pollOnce` 竞态保护 |
+| 聊天记录前端选择/预览/搜索（🗒️ 查看器；点击自动打开当前账号当前房间记录） | [`features/frontend-panel.md`](features/frontend-panel.md)、[`features/server-api.md`](features/server-api.md) | `__DRRR_TEMP_LOG_VIEWER__`、`pickInitialRoomIndex`、`refreshRoomCatalog`、`loadRoomOption`、`normalizeSearchFilters`、`filterEntries`、`/api/history/log` |
+| 房主改房名/简介/人数后本地与同房间账号即时同步；改房间信息/踢人/封禁/解封/转让房主遇 Cloudflare 520 的有限重试与回读确认 | [`features/room-metadata-sync.md`](features/room-metadata-sync.md)、[`features/drrr-protocol.md`](features/drrr-protocol.md) | `DrrrClient.updateRoom` → `onRoomMetaChanged` → `AccountManager.applyRoomMetaChange` → `AccountRuntime._applyRoomMetaPatch` → `pollOnce` 竞态保护；`_roomJSONRetry`/`_isTransientRoomError`/`_roomUpdateApplied`/`_postRoom(verifyApplied)`/`_mod`/`_modVerifyApplied` |
 | 点歌、搜索、播放兜底、FM、专辑、音乐收藏/历史、同步听面板 | [`features/music.md`](features/music.md) | `MusicManager`（`play`、`quickPlay`、`handleChat`、`startFm`、`resumeAlbum`）、`accounts.js` 音乐数据、`server.js /api/music/*`、`app.js` npbar/音乐抽屉 |
-| 定时播报、欢迎/送别/插嘴、屏蔽词/安保、主人/客人、保护白名单、封禁 | [`features/schedules-guards-lists.md`](features/schedules-guards-lists.md) | `checkHourlyBroadcast`、`buildFeatureBars`、`handleTalk` 中主人/安保/欢迎分支、`banlist.js`、`BanEnforcer`、`whitelist` |
+| 定时播报、欢迎/送别/插嘴、屏蔽词/安保、主人/客人、保护白名单、封禁 | [`features/schedules-guards-lists.md`](features/schedules-guards-lists.md) | `checkHourlyBroadcast`、`buildAiBehaviorBars`/`buildBotConfigSection`/`buildFeatureBars`、`handleTalk` 中主人/安保/欢迎分支、`banlist.js`、`BanEnforcer`、`whitelist` |
+| Bot 自定义指令触发词、成功回复（20 条：14 主人 + 6 点歌，点歌默认留白；`/点播` 成功回复可用 `{user}/{song}/{artist}`）、逐指令失败回复开关（22 条，默认关闭留白；关闭静默，开启自定义/空白回退原失败提示）与独立指令白名单 | [`features/bot-commands.md`](features/bot-commands.md)、[`features/music.md`](features/music.md) | `src/public/bot-commands.js`（`validateCommandAliases`、`matchCommand`、`validateCommandReplies`/`sanitizeCommandReplies`/`renderCommandReply(template,user,vars?)`、`validateCommandFailureReplies`/`sanitizeCommandFailureReplies`/`defaultCommandFailureReplies`、`validateCommandWhitelist`/`sanitizeCommandWhitelist`/`isCommandAllowed`）、`_applySave`、`_handleMasterCommand`/`_sendCommandResult`/`_sendCommandFailure`、`MusicManager.handleChat`/`_commandReplyText`/`_sendCustomCommandReply`/`_sendCommandFailure`/`startFm`/`stopFm`/`stopAlbum`、`buildBotCommandsFields`/`readCommandFailureRepliesPayload`/`buildCommandWhitelistSection` |
+| Bot 自定义事件（声明式 事件→正则条件→安全动作规则；无 eval/脚本执行） | [`features/bot-custom-events.md`](features/bot-custom-events.md) | `src/public/bot-events.js`（`EVENTS`/`ACTIONS`、`validateCustomEvents`/`sanitizeCustomEvents`、`eventKeyForTalk`、`matchesCustomEventRule`、`renderEventTemplate`）、`AIBrain._runCustomEvents`/`_executeCustomEventAction`、`buildCustomEventsFields`/`buildCustomEventRuleHtml`/`collectCustomEventsFromForm`/`bindCustomEvents`/`renderCustomEventRules` |
+| Bot 预设（独立于 AI 预设的 Bot 配置存档 / 应用；含触发词、回复、指令白名单、自定义事件） | [`features/server-api.md`](features/server-api.md)、[`features/frontend-panel.md`](features/frontend-panel.md)、[`features/bot-commands.md`](features/bot-commands.md)、[`features/bot-custom-events.md`](features/bot-custom-events.md) | `server.js /api/bot/presets`（`_prepareBotPreset`/`_loadBotPresets`/`_saveBotPresets`/`_botPresetSummary`）、`app.js` 的 `collectBotPresetFromForm`/`bindBotPresets`/`loadBotPresetsIntoDrawer`/`renderBotPresetList`/`buildBotPresetSection` |
 | 新增/修改配置字段、持久化、默认值、保存回填、迁移 | [`features/config-storage.md`](features/config-storage.md) | `config.js` → `server.js _applySave` → `accounts.js snapshot` → `app.js buildConfigHtml/saveConfigModule` → `README.md` |
 | 新增/修改 HTTP API、SSE、静态资源、面板请求 | [`features/server-api.md`](features/server-api.md) | `src/server.js _route`、`app.js apiGet/post/connectStream/connectSoundStream` |
 | 在线检查更新、下载安装、敏感文件保留、自动重启 | [`features/updater.md`](features/updater.md) | `src/updater.js`、`server.js /api/update/*`、`app.js UPDATE_UI/*` |
@@ -71,7 +74,7 @@
 
 - `AccountRuntime` 构造时把同一份 `this.memory`、`this.dailyLogs`、`this.aiDiaries`、`this.chatLogs` 引用交给 `AIBrain`/`MusicManager`。**不要改成拷贝**；`ai.chatLogs` 在切房时用 `setChatLogTarget` 替换内容目标，`accounts.activeRoomKey/activeRoomName` 同步更新。
 - `memory.json` 由 `memorySaver` 防抖（5s）落盘，`stopSavers()`/`saveMemoryNow()` 负责 flush；`extra.json` 由 `markExtraDirty()` 同步写；会话 `session.json` 原子写且需身份匹配。
-- `config.json` 保存用 `manager.saveConfig()`（经 `store.saveJSONFile` 临时文件+rename 原子写）；账号运行数据按账号目录隔离，全局 `data/ai-presets.json` 与客户端全局项（`client.*`）除外。
+- `config.json` 保存用 `manager.saveConfig()`（经 `store.saveJSONFile` 临时文件+rename 原子写）；账号运行数据按账号目录隔离，全局 `data/ai-presets.json`、`data/bot-presets.json` 与客户端全局项（`client.*`）除外。
 - 任何同步 `pushState()` 都只发快照；面板不应被要求等待下一轮轮询才能看到本地确认的变化。
 - `Accounts/History` 旧记录兼容（旧 `chatlogs.json`、旧 `from/to` 字段）要保留。
 
@@ -80,6 +83,8 @@
 - 房主修改成功后：`DrrrClient.updateRoom` 立即更新 `this.room` 并调用 `onRoomMetaChanged(patch)` → `AccountRuntime` 构造时注入 `manager.applyRoomMetaChange(this, patch)` → 更新本账号 + 同房间其他本地运行时，`pushState()` + `accountsChanged()`。
 - 收到 `new-description` / `room-profile` 事件：`processTalk` 在 self 丢弃前由 `_roomMetaPatchFromTalk` 提取并应用，`applyRoomMetaChange(...,{skipSource:true})` 通知同房间其他账号。
 - `pollOnce()` 用 `_roomMetaRev` 丢弃并发旧快照（最多重取 2 次，再合并 `_lastRoomMetaPatch`），不要让 5s 轮询把新房名/简介盖回旧值。详细见 [`features/room-metadata-sync.md`](features/room-metadata-sync.md)。
+- Cloudflare 520 补修（2026-12-23）：`updateRoom` 预检与 `findUser` 走 `_roomJSONRetry`（网络/HTML/429/5xx 按 1.5s/3s/5s 有限退避，401/403/404 快速失败）；`updateRoom` 的 POST 与 `_mod`/`unbanUser` 管理 POST 在 5xx/网络异常后先回读确认是否已生效（`_roomUpdateApplied`/`_modVerifyApplied`），已生效按成功返回不重复 POST，未生效才退避重试，耗尽仍报原错误。普通发言不启用管理动作的 5xx 重试，保留 `_sentAlready` 防复读。
+- 转让房主即时同步（2026-12-23）：`DrrrClient.handover` 成功后 `_applyLocalHostAfterHandover` 立即写回 `this.room.host` 并回调 `onRoomMetaChanged({host})`（`room.users` → 缺失回读一次 → 32 位 ID 占位），`AccountManager.applyRoomMetaChange` 同步本账号与同房间本地账号；`_roomMetaPatchFromTalk` 识别实时 `new-host`（`raw.from` 为新房主）并走同一 host patch 链路。不要只更新聊天文案而不改 `room.host`。
 
 ### 3.5 在线更新模块
 
@@ -94,6 +99,8 @@
 - `_loadRoomHistory` 新历史必须通过 `mergeHistoryEntriesIntoChatLogs` 按 `ts` 合并到当前 `self-join` 标记之前的普通消息段，**不能直接 append 到末尾**；合并后还必须调用 `normalizeChatLogHistoryOrder`，让同一房间多个历史 `self-join` 标记前的迟到旧历史继续回溯到真正对应的时间段（否则会堆在最后两个标记之间）；`self-join`/`room-switch` 是分段锚点不参与时间排序；多个 rewind 分片/迟到的 rewind 同样处理，后者有新条目时发送 `history` SSE。旧落盘乱序由 `_loadRoomLogs` 加载时 `normalizeChatLogHistoryOrder` 修复（60s 容差）。
 - 进房历史必须保留可见的房间动态：`join / leave / timeout / new-host / knock` 不要放回 `HISTORY_SKIP_TYPES`（1.1.2 的初版曾漏掉进出记录，同名重发版已修）；`join/leave/timeout/new-host` 的空 `message` 由 `AIBrain.handleTalk` 按 `from.name` 补文案，`HISTORY_FALLBACK_TEXT_TYPES` 保证上游不丢弃。`user-profile / room-profile / player / alive / game_default / censor` 仍跳过；历史记录用 `recordOnly`，不触发 AI/欢迎/安保。
 - 实时成员动态被接受后，`processTalk` 必须调用 `_syncRoomUsersFromPresence(activeRoom,family,subject)` 即时更新 `room.users`/`room.total` 并 `pushState()`；不要只改 presence 状态等下一轮 `roomJSON`（聊天已显示离开、侧栏还留着成员）。`join` 补入、`leave/timeout/kick/ban` 移除（id 优先、缺 id 按名字不区分大小写），重复事件保持幂等。
+- 自己的系统事件（2026-12-23）：`processTalk` 不能无条件丢弃 `talk.self`；`SELF_VISIBLE_EVENT_TYPES`（`new-host/leave/timeout/kick/ban/unban/knock`）中 from=self 的事件要显示在**自己的账号聊天**并记录（`ai.handleTalk(...,{recordOnly:true,history:true})`，不触发 AI/指令/音乐），同时走 presence 同步（自己作为房主踢/封别人时目标成员立即从 `room.users` 移除）。面板手动离房 `manualLeave` 用 `_pushLocalSelfNotice('leave',...)` 补本地系统提示，`_selfLeaveNoticeAt` 与服务器自身 leave/timeout 回显 4 秒内去重。普通 message/`/me` 等 self 回显仍按 `noteSelfEcho`/`claimNativeEcho` 规则处理，避免重复气泡。
+- 自己消息重复记录去重（2026-12-23）：DRRR 重登/重进房间后可能换 user id，历史/rewind 里旧 id 的自己的消息不再被 `normalizeTalk` 标成 self，会被当别人重新写入并与本地乐观记录 `self-<ts>-xxxx` / `self-me-<ts>-xxxx` 重复（两条 ts 不同是发送时刻 vs 服务器回显时刻）。`dedupeOptimisticEchoes(logs)` 按 `from.id+type+message` 和 `[opt.ts-5s, opt.ts+120s]` 窗口只删 non-self 的回显副本、保留乐观记录；`_loadRoomLogs` 启动清理并写回、`_ensureRoomBucket` 懒加载清理、`exportRich` 导出前兜底。运行时 `_knownSelfIds` 收集自身历史 id，`processTalk`/`_loadRoomHistory` 用 `_isOptimisticEchoDuplicate(talk, logs)` 静默跳过旧自身 id 回显（不 emit/不落盘/不计未读/不触发 AI）。不要按正文或时间简单全局去重（会误删用户连续发送的相同消息或其他用户消息）。
 - 相关测试要点见 `features/accounts-runtime.md` / `features/frontend-panel.md` 和 `history/CHANGELOG.md` 1.1.2。
 
 ## 4. 改完之后的验证与维护

@@ -25,6 +25,8 @@
 | [`features/room-metadata-sync.md`](features/room-metadata-sync.md) | 房主改房名/简介/人数后的即时同步与轮询竞态 |
 | [`features/music.md`](features/music.md) | 点歌/搜索/播放兜底/FM/专辑/音乐数据/同步听面板 |
 | [`features/schedules-guards-lists.md`](features/schedules-guards-lists.md) | 定时播报/欢迎送别插嘴/安保/主人/白名单/封禁 |
+| [`features/bot-commands.md`](features/bot-commands.md) | Bot 自定义指令触发词、20 条成功回复（点歌默认留白）、22 条逐指令失败回复开关（默认关闭留白）、独立指令白名单、独立 Bot 预设 |
+| [`features/bot-custom-events.md`](features/bot-custom-events.md) | Bot 自定义事件：声明式事件/条件/动作规则、运行与循环抑制、面板编辑 |
 | [`features/config-storage.md`](features/config-storage.md) | 配置默认值与保存链路、`config.json` / `data/` 持久化 |
 | [`features/server-api.md`](features/server-api.md) | `/api/*` 路由/SSE/静态资源/面板请求契约 |
 | [`features/updater.md`](features/updater.md) | 检查更新/下载安装/敏感信息复制/自动重启 |
@@ -33,7 +35,7 @@
 | [`how-to/with-ai-session.md`](how-to/with-ai-session.md) | 怎么给其他 AI 会话下任务最省 token |
 | [`how-to/testing.md`](how-to/testing.md) | 无真实数据的安全测试方法 |
 | [`how-to/release.md`](how-to/release.md) | 版本号、更新分支、Release、脱敏打包通用清单 |
-| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
+| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
 | `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑） |
 
 ## 维护规则

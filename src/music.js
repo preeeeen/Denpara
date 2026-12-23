@@ -2,6 +2,7 @@
 'use strict';
 
 const { toSimplified, variants } = require('./hanconv');
+const BotCommands = require('./public/bot-commands.js');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -1516,6 +1517,81 @@ class MusicManager {
         try { await this.client.sendMe(text); } catch { }
     }
 
+    /** 取渲染后的点歌指令自定义自动回复；不可回复、留空或渲染后为空返回 '' */
+    _commandReplyText(commandId, talk, vars = null) {
+        if (!BotCommands.isReplyable(commandId)) return '';
+        const ai = this.config && this.config.ai;
+        const replies = ai && ai.commandReplies;
+        if (!replies || typeof replies !== 'object' || Array.isArray(replies)) return '';
+        const tpl = replies[commandId];
+        if (typeof tpl !== 'string') return '';
+        const trimmed = tpl.trim();
+        if (!trimmed) return '';
+        const userName = String((talk && talk.from && talk.from.name) || '');
+        return BotCommands.renderCommandReply(trimmed, userName, vars).trim();
+    }
+
+    /** 发送点歌指令自定义回复：普通公开消息，遵守 ai.meMode（未注入 sendAsBot 时直接按 meMode 发送） */
+    async _sendCustomCommandReply(commandId, talk, vars = null) {
+        const custom = this._commandReplyText(commandId, talk, vars);
+        if (!custom) return false;
+        try {
+            if (typeof this._sendAsBot === 'function') {
+                await this._sendAsBot(custom);
+            } else {
+                const ai = (this.config && this.config.ai) || {};
+                await this.client.sendMessage(custom, { quiet: ai.meMode !== false });
+            }
+        } catch (e) {
+            this.log(`⚠️ 自定义点歌指令回复发送失败: ${e.message}`);
+        }
+        return true;
+    }
+
+    /** 取渲染后的自定义失败回复；未开启或模板留空返回 '' */
+    _commandFailureReplyText(commandId, talk) {
+        if (!BotCommands.isFailureReplyable(commandId)) return '';
+        const ai = this.config && this.config.ai;
+        const all = ai && ai.commandFailureReplies;
+        const item = all && typeof all === 'object' && !Array.isArray(all) ? all[commandId] : null;
+        if (!item || typeof item !== 'object' || item.enabled !== true || typeof item.text !== 'string') return '';
+        const trimmed = item.text.trim();
+        if (!trimmed) return '';
+        const userName = String((talk && talk.from && talk.from.name) || '');
+        return BotCommands.renderCommandReply(trimmed, userName).trim();
+    }
+
+    /**
+     * 点歌指令失败回复（逐指令开关）：
+     * - 未开启：完全不回复（含原来会发的错误提示）
+     * - 开启且模板非空：用普通公开消息替代原错误提示，遵守 ai.meMode
+     * - 开启但模板留空：回退原 fallbackText（原错误提示）；fallbackText 为空时保持静默
+     * @returns {Promise<boolean>} 是否实际发送了任意失败回复
+     */
+    async _sendCommandFailure(commandId, talk, fallbackText) {
+        const ai = (this.config && this.config.ai) || {};
+        const all = ai.commandFailureReplies;
+        const item = all && typeof all === 'object' && !Array.isArray(all) ? all[commandId] : null;
+        if (!item || typeof item !== 'object' || item.enabled !== true) return false;
+        const custom = this._commandFailureReplyText(commandId, talk);
+        if (custom) {
+            try {
+                if (typeof this._sendAsBot === 'function') {
+                    await this._sendAsBot(custom);
+                } else {
+                    await this.client.sendMessage(custom, { quiet: ai.meMode !== false });
+                }
+            } catch (e) {
+                this.log(`⚠️ 自定义点歌失败回复发送失败: ${e.message}`);
+            }
+            return true;
+        }
+        const fb = String(fallbackText == null ? '' : fallbackText);
+        if (!fb) return false;
+        try { await this.client.sendMessage(fb, { quiet: true }); } catch { }
+        return true;
+    }
+
     get cfg() {
         if (!this.config.music) this.config.music = { autoPlay: true, directMode: true, requestCooldownSec: 5 };
         return this.config.music;
@@ -1796,7 +1872,7 @@ class MusicManager {
                 if (this._onShared) {
                     try { this._onShared(actual); } catch { }
                 }
-                return { ok: true, name: displayName };
+                return { ok: true, name: displayName, title: String(song.name || ''), artist: String(song.artist || '') };
             }
             if (bad) continue;
             const st = this._lastConfirmStats || { ok: 0, fail: 0 };
@@ -1934,7 +2010,7 @@ class MusicManager {
         }
     }
 
-    async startFm(byName) {
+    async startFm(byName, opts = {}) {
         if (this.albumQ) await this.stopAlbum(null, 'FM 漫游接管');
         this.fm.enabled = true;
         this.fm.playedHistory = [];
@@ -1944,12 +2020,15 @@ class MusicManager {
             ? `📻 FM漫游已开启（${byName ? '发起者：' + byName : ''}）！当前种子：「${this.fm.seed.name}」，播完自动推相似歌曲~ 发「/FM结束」停止`
             : `📻 FM漫游已开启（${byName ? '发起者：' + byName : ''}）！请点一首歌作为种子，播完自动推相似歌曲~ 发「/FM结束」停止`;
         this.log(`📻 FM 漫游已开启${byName ? '（' + byName + '）' : ''}`);
-        try { await this._notify(intro); } catch { }
+        // 自定义点歌指令回复替代默认开启通知；面板按钮/自动流程不传 opts，仍发原 /me 通知
+        if (!(opts && opts.suppressReply)) {
+            try { await this._notify(intro); } catch { }
+        }
         if (this.fm.seed && this.fm.seed.duration > 0) this._schedule(this.fm.seed.duration * 1000);
         this.emit('state');
     }
 
-    async stopFm(byName, reason) {
+    async stopFm(byName, reason, opts = {}) {
         const wasRunning = this.fm.enabled;
         if (this.fm.timer) { clearTimeout(this.fm.timer); this.fm.timer = null; }
         this.fm.enabled = false;
@@ -1959,9 +2038,12 @@ class MusicManager {
         if (wasRunning) {
             const msg = byName ? `📻 FM漫游已结束（${byName} 停止）` : `📻 FM漫游已结束${reason ? '（' + reason + '）' : ''}`;
             this.log('📻 FM 已停止' + (reason ? '：' + reason : ''));
-            try { await this._notify(msg); } catch { }
+            if (!(opts && opts.suppressReply)) {
+                try { await this._notify(msg); } catch { }
+            }
         }
         this.emit('state');
+        return wasRunning;
     }
 
     // ================= 专辑连播 =================
@@ -2065,7 +2147,7 @@ class MusicManager {
     }
 
     // 停止专辑连播
-    async stopAlbum(from, reason) {
+    async stopAlbum(from, reason, opts = {}) {
         if (!this.albumQ) return false;
         const name = this.albumQ.name;
         const finished = reason === '全部播完';
@@ -2073,7 +2155,9 @@ class MusicManager {
         this._stopAlbumTimer();
         if (finished) this._clearAlbumState();
         this.log(`💿 专辑连播停止：《${name}》${reason ? `（${reason}）` : ''}`);
-        this._notify(`⏹️ 专辑连播《${name}》已停止${reason ? `（${reason}）` : ''}${finished ? '' : '，发 /继续专辑 可接着播'}`).catch(() => { });
+        if (!(opts && opts.suppressReply)) {
+            this._notify(`⏹️ 专辑连播《${name}》已停止${reason ? `（${reason}）` : ''}${finished ? '' : '，发 /继续专辑 可接着播'}`).catch(() => { });
+        }
         return true;
     }
 
@@ -2187,53 +2271,112 @@ class MusicManager {
         const text = String(talk.message || '').trim();
         if (!text) return false;
         const from = talk.from ? talk.from.name : '';
+        // 触发词解析（旧默认宽松写法 + 账号自定义别名）由共享模块完成；
+        // 某条指令配置自定义别名后，该指令的旧默认写法全部停用。
+        const commandAliases = (this.config && this.config.ai && this.config.ai.commandAliases) || {};
+        const hit = BotCommands.matchCommand(text, commandAliases, 'music');
+        if (!hit) return false;
+        // Bot 指令白名单（独立于保护白名单）：开启后只执行名单内成员的点歌指令；未开启时保持公开。
+        const commandWhitelist = this.config && this.config.ai && this.config.ai.commandWhitelist;
+        if (!BotCommands.isCommandAllowed(talk, commandWhitelist)) {
+            this.log(`🚫 指令白名单已开启，忽略 ${from || '未知用户'} 的点歌指令（${hit.id}）`);
+            return true;
+        }
 
-        if (/^[\/／]\s*[Ff][Mm]\s*(结束|停止|关掉|停)/.test(text)) {
-            await this.stopFm(from);
+        if (hit.id === 'fm-stop') {
+            const custom = this._commandReplyText('fm-stop', talk);
+            try {
+                const stopped = await this.stopFm(from, undefined, { suppressReply: !!custom });
+                if (stopped) {
+                    if (custom) await this._sendCustomCommandReply('fm-stop', talk);
+                } else {
+                    // FM 本来就没在运行：算失败/无实际动作，按失败的独立开关决定是否回复
+                    await this._sendCommandFailure('fm-stop', talk, '');
+                }
+            } catch (e) {
+                this.log(`⚠️ 点歌指令执行失败（fm-stop）：${String(e.message).slice(0, 120)}`);
+                await this._sendCommandFailure('fm-stop', talk, '');
+            }
             return true;
         }
-        if (/^[\/／]\s*[Ff][Mm]\s*漫游/.test(text)) {
-            await this.startFm(from);
+        if (hit.id === 'fm-start') {
+            const custom = this._commandReplyText('fm-start', talk);
+            try {
+                await this.startFm(from, { suppressReply: !!custom });
+                if (custom) await this._sendCustomCommandReply('fm-start', talk);
+            } catch (e) {
+                this.log(`⚠️ 点歌指令执行失败（fm-start）：${String(e.message).slice(0, 120)}`);
+                await this._sendCommandFailure('fm-start', talk, '');
+            }
             return true;
         }
 
-        if (/^[\/／]\s*(结束|停止|取消)专辑\s*$/.test(text)) {
-            await this.stopAlbum(from);
+        if (hit.id === 'album-stop') {
+            const custom = this._commandReplyText('album-stop', talk);
+            try {
+                const stopped = await this.stopAlbum(from, undefined, { suppressReply: !!custom });
+                if (stopped) {
+                    if (custom) await this._sendCustomCommandReply('album-stop', talk);
+                } else {
+                    // 没有正在播放的专辑可停：算失败/无实际动作，按失败开关决定是否回复
+                    await this._sendCommandFailure('album-stop', talk, '');
+                }
+            } catch (e) {
+                this.log(`⚠️ 点歌指令执行失败（album-stop）：${String(e.message).slice(0, 120)}`);
+                await this._sendCommandFailure('album-stop', talk, '');
+            }
             return true;
         }
-        if (/^[\/／]\s*(继续|接着)(播放)?专辑\s*$/.test(text)) {
+        if (hit.id === 'album-resume') {
             const rr = await this.resumeAlbum(from).catch(e => ({ ok: false, error: e.message }));
             if (!rr.ok) {
-                try { await this.client.sendMessage(`❌ ${from ? '@' + from + ' ' : ''}继续专辑失败：${rr.error}`, { quiet: true }); } catch { }
+                await this._sendCommandFailure('album-resume', talk, `❌ ${from ? '@' + from + ' ' : ''}继续专辑失败：${rr.error}`);
+            } else {
+                await this._sendCustomCommandReply('album-resume', talk);
             }
             return true;
         }
-        if (this.cfg.autoPlay !== false) {
-            const am = text.match(/^[\/／]\s*点(?:播)?专辑\s*[:：]?\s*(.+)$/);
-            if (am) {
-                if (!this._allowSongRequest(talk)) return true;
-                this.log(`💿 ${from || '有人'} 点播专辑: ${am[1].trim()}`);
-                const ar = await this.quickPlayAlbum(am[1].trim()).catch(e => ({ ok: false, error: e.message }));
-                if (!ar.ok) {
-                    try { await this.client.sendMessage(`❌ ${from ? '@' + from + ' ' : ''}专辑连播失败：${ar.error}`, { quiet: true }); } catch { }
-                }
+        if (hit.id === 'album') {
+            if (this.cfg.autoPlay === false) return false;
+            const keyword = String(hit.arg || '').trim();
+            if (!keyword) return false;
+            if (!this._allowSongRequest(talk)) {
+                await this._sendCommandFailure('album', talk, '');
                 return true;
             }
+            this.log(`💿 ${from || '有人'} 点播专辑: ${keyword}`);
+            const ar = await this.quickPlayAlbum(keyword).catch(e => ({ ok: false, error: e.message }));
+            if (!ar.ok) {
+                await this._sendCommandFailure('album', talk, `❌ ${from ? '@' + from + ' ' : ''}专辑连播失败：${ar.error}`);
+            } else {
+                await this._sendCustomCommandReply('album', talk);
+            }
+            return true;
         }
 
-        if (this.cfg.autoPlay === false) return false;
-        const m = text.match(REQUEST_TRIGGERS);
-        if (!m) return false;
-        const keyword = m[1].trim();
-        if (!keyword || keyword === '歌' || keyword === '一首歌' || keyword === '首歌') return false;
-        if (!this._allowSongRequest(talk)) return true;
+        if (hit.id === 'song') {
+            if (this.cfg.autoPlay === false) return false;
+            const keyword = String(hit.arg || '').trim();
+            if (!keyword || keyword === '歌' || keyword === '一首歌' || keyword === '首歌') return false;
+            if (!this._allowSongRequest(talk)) {
+                await this._sendCommandFailure('song', talk, '');
+                return true;
+            }
 
-        this.log(`🎵 ${from || '有人'} 点播: ${keyword}`);
-        const r = await this.quickPlay(keyword);
-        if (!r.ok) {
-            try { await this.client.sendMessage(`❌ ${from ? '@' + from + ' ' : ''}点播失败：${r.error}`, { quiet: true }); } catch { }
+            this.log(`🎵 ${from || '有人'} 点播: ${keyword}`);
+            const r = await this.quickPlay(keyword);
+            if (!r.ok) {
+                await this._sendCommandFailure('song', talk, `❌ ${from ? '@' + from + ' ' : ''}点播失败：${r.error}`);
+            } else {
+                // 点歌成功回复支持 {song}=歌名、{artist}=歌手（取实际播放版本；旧调用/测试桩只返回 name 时回退 name）
+                await this._sendCustomCommandReply('song', talk, {
+                    song: String(r.title != null && r.title !== '' ? r.title : (r.name || '')).trim(),
+                    artist: String(r.artist || '').trim()
+                });
+            }
+            return true;
         }
-        return true;
+        return false;
     }
 
     // 网易云主选、原唱优先；选定后直链模式先 .icu/GD，再同曲官方地址，最后 QQ 同名同歌手兜底。

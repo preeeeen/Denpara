@@ -55,6 +55,15 @@ function isTransientNetworkError(e) {
     return ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
 }
 
+/** 可重试的瞬时 HTTP 状态：429/408 与 5xx（含 Cloudflare 520）；401/403/404 等业务错误不重试 */
+function isTransientHttpStatus(status) {
+    const s = Number(status);
+    return s === 408 || s === 425 || s === 429 || (s >= 500 && s <= 599);
+}
+
+// 房间状态读取 / 房主管理动作遇到瞬时故障（Cloudflare 520 等）时的有限退避间隔（毫秒）
+const ROOM_TRANSIENT_RETRY_DELAYS_MS = [1500, 3000, 5000];
+
 class DrrrError extends Error {
     constructor(message, code, detail) {
         super(message);
@@ -199,6 +208,8 @@ class DrrrClient {
     }
 
     async _text(res) { try { return await res.text(); } catch { return ''; } }
+
+    _sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); }
 
     // ---------- 登录 ----------
     _parseHomeChallenge(html) {
@@ -526,7 +537,11 @@ class DrrrClient {
         });
         this.jar.absorb(res);
         const text = await this._text(res);
-        if (res.status !== 200) throw new DrrrError(`room HTTP ${res.status}`, 'ROOM_HTTP');
+        if (res.status !== 200) {
+            const err = new DrrrError(`room HTTP ${res.status}`, 'ROOM_HTTP');
+            err.status = res.status;
+            throw err;
+        }
         let data;
         try { data = JSON.parse(text); } catch {
             // 返回 HTML 说明会话或房间状态异常（例如被踢回大厅）；
@@ -541,6 +556,41 @@ class DrrrClient {
         }
         this.room = (data && data.room) || null;
         return data;
+    }
+
+    /** roomJSON 抛出的错误是否属于可重试的瞬时故障（网络 / 429 / 5xx / 临时 HTML 页）；401/403/404 等不重试 */
+    _isTransientRoomError(e) {
+        if (!e) return false;
+        if (isTransientNetworkError(e)) return true;
+        if (e.code === 'ROOM_HTML') return true;
+        if (e.code === 'ROOM_HTTP') {
+            const status = Number(e.status || ((String(e.message || '').match(/HTTP\s+(\d{3})/i) || [])[1]));
+            return isTransientHttpStatus(status);
+        }
+        return false;
+    }
+
+    /**
+     * 带有限退避重试的 roomJSON：Cloudflare 偶发 520/5xx、网络抖动或临时 HTML 页时重试，
+     * 非瞬时错误（401/403/404 等）立即抛出。重试期间始终保留 this.room，
+     * 只有最终仍是 HTML 且调用方未要求保留时才清空它。
+     */
+    async _roomJSONRetry(flush = false, { keepRoomOnHtml = false, timeoutMs = 30000, retryDelaysMs = ROOM_TRANSIENT_RETRY_DELAYS_MS } = {}) {
+        const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+        let lastErr = null;
+        for (let attempt = 0; attempt <= delays.length; attempt++) {
+            try {
+                return await this.roomJSON(flush, { keepRoomOnHtml: true, timeoutMs });
+            } catch (e) {
+                lastErr = e;
+                if (!this._isTransientRoomError(e) || attempt >= delays.length) break;
+                const waitMs = Math.max(0, Number(delays[attempt]) || 0);
+                this.log(`⚠️ 读取房间状态偶发失败（${String(e.message || e).slice(0, 80)}），${(waitMs / 1000).toFixed(1)}s 后重试（${attempt + 1}/${delays.length}）...`);
+                if (waitMs > 0) await this._sleep(waitMs);
+            }
+        }
+        if (lastErr && lastErr.code === 'ROOM_HTML' && !keepRoomOnHtml) this.room = null;
+        throw lastErr;
     }
 
     // ---------- 发言 / 管理 ----------
@@ -580,19 +630,33 @@ class DrrrClient {
         });
     }
 
-    async _postRoom(params, { retries = 2 } = {}) {
+    async _postRoom(params, { retries = 2, verifyApplied = null, transientAttempt = 0 } = {}) {
         await this.ensureSession();
         const form = new URLSearchParams();
         for (const [k, v] of Object.entries(params)) form.append(k, String(v));
+        const body = form.toString();
+        // 管理类动作（kick/ban/unban/new_host）的“是否已生效”回读回调：
+        // 网络错误或 Cloudflare 520 等 5xx 时源站可能已处理但响应丢失 → 先回读确认再决定是否重试。
+        const verifyIfPossible = async () => {
+            if (typeof verifyApplied !== 'function') return null;
+            try {
+                const r = await verifyApplied();
+                return r === true ? true : r === false ? false : null;
+            } catch { return null; }
+        };
 
         let res;
         for (let attempt = 0; ; attempt++) {
             try {
                 res = await this._fetch(`${BASE}/room/?ajax=1&api=json`, {
-                    method: 'POST', body: form.toString(), timeoutMs: 15000
+                    method: 'POST', body, timeoutMs: 15000
                 });
                 break;
             } catch (e) {
+                if (await verifyIfPossible() === true) {
+                    this.log('✅ 请求响应异常，但回读房间状态确认已生效');
+                    return { ok: true, confirmed: true, alreadyApplied: true };
+                }
                 if (attempt < retries && isTransientNetworkError(e)) {
                     // 发言类请求：先确认上一条是否已经上墙，避免重复发送
                     if (Object.prototype.hasOwnProperty.call(params, 'message')) {
@@ -608,7 +672,7 @@ class DrrrClient {
                     }
                     const wait = Math.min(8, 1 + attempt * 2);
                     this.log(`⚠️ 请求网络错误，${wait}s 后重试（${attempt + 1}/${retries}）：${e.message}`);
-                    await new Promise(r => setTimeout(r, wait * 1000));
+                    await this._sleep(wait * 1000);
                     continue;
                 }
                 throw e;
@@ -619,13 +683,31 @@ class DrrrClient {
 
         // 限速：官方会返回"等待秒数"（纯数字文本）或 429/503
         if (res.status === 429 || res.status === 503 || /^\s*\d+\s*$/.test(text)) {
+            if (res.status === 503 && await verifyIfPossible() === true) {
+                this.log('✅ 服务器返回 HTTP 503，但回读房间状态确认已生效');
+                return { ok: true, confirmed: true, alreadyApplied: true };
+            }
             const waitSec = /^\s*\d+\s*$/.test(text) ? parseInt(text, 10) : 3;
             if (retries > 0) {
                 this.log(`⏳ 被限速，等待 ${waitSec}s 后重试...`);
-                await new Promise(r => setTimeout(r, (waitSec + 0.5) * 1000));
-                return this._postRoom(params, { retries: retries - 1 });
+                await this._sleep((waitSec + 0.5) * 1000);
+                return this._postRoom(params, { retries: retries - 1, verifyApplied, transientAttempt });
             }
             throw new DrrrError(`限速重试耗尽（等待 ${waitSec}s）`, 'RATE_LIMITED');
+        }
+        // Cloudflare 520/522/524 等瞬时 5xx：幂等的管理型请求先回读核验，再有限退避重试
+        if (typeof verifyApplied === 'function' && res.status >= 500) {
+            if (await verifyIfPossible() === true) {
+                this.log(`✅ 服务器返回 HTTP ${res.status}，但回读房间状态确认已生效`);
+                return { ok: true, confirmed: true, alreadyApplied: true };
+            }
+            if (retries > 0) {
+                const idx = Math.max(0, Number(transientAttempt) || 0);
+                const waitMs = ROOM_TRANSIENT_RETRY_DELAYS_MS[Math.min(idx, ROOM_TRANSIENT_RETRY_DELAYS_MS.length - 1)];
+                this.log(`⏳ 请求遇到 HTTP ${res.status}，${(waitMs / 1000).toFixed(1)}s 后重试（剩余 ${retries} 次）...`);
+                await this._sleep(waitMs);
+                return this._postRoom(params, { retries: retries - 1, verifyApplied, transientAttempt: idx + 1 });
+            }
         }
         if (res.status >= 400) throw new DrrrError(`POST room HTTP ${res.status}: ${text.slice(0, 150)}`, 'ROOM_POST_HTTP');
         try { return JSON.parse(text); } catch { return { raw: text }; }
@@ -925,7 +1007,64 @@ class DrrrClient {
     async kick(nameOrId) { return this._mod('kick', nameOrId); }
     async ban(nameOrId) { return this._mod('ban', nameOrId); }
     async unban(nameOrId) { return this._mod('unban', nameOrId); }
-    async handover(nameOrId) { return this._mod('new_host', nameOrId); }
+
+    async handover(nameOrId) {
+        const res = await this._mod('new_host', nameOrId);
+        // 转让成功后立即更新本地房间的 host 并通过 onRoomMetaChanged 推送 state，
+        // 不要等下一轮轮询（DRRR 偶发 520/超时会拖很久，侧边栏会一直显示旧房主/自己仍是房主）。
+        try { await this._applyLocalHostAfterHandover(nameOrId); } catch { /* 本地同步失败不影响已成功的转让 */ }
+        return res;
+    }
+
+    /**
+     * 转让房主成功后把 this.room.host 换成新房主，并通知运行时刷新本账号及同房间其他本地账号。
+     * 目标优先从当前 room.users 取完整资料；找不到时回读一次房间状态；仍找不到且传入的是 32 位 ID 时
+     * 先用该 ID 占位（侧边栏“房主”标记与 selfIsHost 都按 host.id 判断），等下一次轮询补全资料。
+     */
+    async _applyLocalHostAfterHandover(nameOrId) {
+        const raw = String(nameOrId == null ? '' : nameOrId).trim();
+        if (!raw) return false;
+        const isId = /^[a-f0-9]{32}$/i.test(raw);
+        const findTarget = () => {
+            const room = this.room;
+            if (!room || typeof room !== 'object') return null;
+            const users = Array.isArray(room.users) ? room.users : [];
+            const hit = isId
+                ? users.find(u => u && String(u.id || '').toLowerCase() === raw.toLowerCase())
+                : users.find(u => u && String(u.name || '') === raw);
+            return hit && hit.id ? hit : null;
+        };
+        let target = findTarget();
+        if (!target) {
+            try {
+                await this._roomJSONRetry(true, { keepRoomOnHtml: true });
+                target = findTarget();
+            } catch { /* 回读失败则放弃完整资料，按下面规则处理 */ }
+        }
+        let host = null;
+        if (target) {
+            host = {
+                id: String(target.id),
+                name: String(target.name || ''),
+                icon: String(target.icon || ''),
+                tripcode: String(target.tripcode || ''),
+                device: String(target.device || '')
+            };
+        } else if (isId) {
+            host = { id: raw.toLowerCase(), name: '', icon: '', tripcode: '', device: '' };
+        } else {
+            return false;
+        }
+        const room = this.room;
+        if (room && typeof room === 'object') {
+            // 保留 room.host 上可能存在的房间级附加字段，只覆盖成员身份字段（name 明确覆盖，避免残留旧房主名字）
+            room.host = { ...(room.host && typeof room.host === 'object' ? room.host : {}), ...host };
+        }
+        if (typeof this.onRoomMetaChanged === 'function') {
+            try { this.onRoomMetaChanged({ host: { ...host } }); } catch { /* 通知失败不影响转让结果 */ }
+        }
+        return true;
+    }
 
     /**
      * DRRR 的 unban 需要 id + 当时的名字；被封的人通常不在 users 里，所以单独处理。
@@ -934,17 +1073,19 @@ class DrrrClient {
         await this.ensureSession();
         const params = { unban: id };
         if (name) params.userName = name;
-        return this._postRoom(params, { retries: 2 });
+        return this._postRoom(params, { retries: 3, verifyApplied: () => this._modVerifyApplied('unban', id) });
     }
 
     /**
      * 房主修改房间设置（房名 / 简介 / 人数上限 / 原版房间选项）。
      * 每项成功后立即更新内存里的 room 并通知运行时，面板/同房间账号无需等下一轮轮询。
+     * 遇到 Cloudflare 520 等瞬时故障：读取房间状态有限退避重试；写入后回读确认是否已生效，
+     * 已生效按成功处理（不重复改、不误报失败），未生效才重试（设置均为幂等赋值）。
      * @returns {Promise<{changed: string[], replies: string[], patch: object}>}
      */
     async updateRoom({ name, description, limit, djMode, knockLimit, historyMarker } = {}) {
         await this.ensureSession();
-        const st = await this.roomJSON();
+        const st = await this._roomJSONRetry();
         if (!st.room) throw new DrrrError('不在任何房间里', 'NOT_IN_ROOM');
         const hostId = st.room.host && st.room.host.id;
         if (!hostId || hostId !== (this.profile && this.profile.id)) {
@@ -990,10 +1131,16 @@ class DrrrClient {
                     const form = new URLSearchParams({ [field]: value });
                     res = await this._fetch(`${BASE}/room/?ajax=1&api=json`, { method: 'POST', body: form.toString(), timeoutMs: 30000 });
                 } catch (e) {
-                    // 网络抖动/超时：服务器可能其实已处理；等 5s 重试（重试后以房间 JSON 复核为准）
+                    // 网络抖动/超时：服务器可能其实已处理 → 先回读确认，未生效再等 5s 重试
+                    if (await this._roomUpdateApplied(field, value) === true) {
+                        this.log(`✅ 房间设置请求网络异常（${String(e.message).slice(0, 40)}），但回读确认 ${field} 已生效`);
+                        ok = true;
+                        text = '已回读确认生效';
+                        break;
+                    }
                     if (attempt < 4) {
                         this.log(`⏳ 房间设置请求网络异常（${String(e.message).slice(0, 40)}），等待 5s 重试（${attempt}/4）...`);
-                        await new Promise(r => setTimeout(r, 5000));
+                        await this._sleep(5000);
                         continue;
                     }
                     throw new DrrrError(`网络异常：${String(e.message).slice(0, 60)}`, 'ROOM_UPDATE_NET');
@@ -1006,10 +1153,27 @@ class DrrrClient {
                         // 密集重试会刷新限速窗口，需要拉开间隔等待。
                         const waits = [10000, 20000, 35000];
                         this.log(`⏳ 房间设置被限速，等待 ${waits[attempt - 1] / 1000}s 重试（${attempt}/4）...`);
-                        await new Promise(r => setTimeout(r, waits[attempt - 1]));
+                        await this._sleep(waits[attempt - 1]);
                         continue;
                     }
                     throw new DrrrError(`被限速：${text.slice(0, 60)}`, 'RATE_LIMITED');
+                }
+                // Cloudflare 520 等瞬时 5xx：可能源站已处理但响应丢失 → 先回读确认，未生效再有限退避重试
+                if (res.status >= 500) {
+                    if (await this._roomUpdateApplied(field, value) === true) {
+                        this.log(`✅ 房间设置请求返回 HTTP ${res.status}，但回读确认 ${field} 已生效`);
+                        ok = true;
+                        text = '已回读确认生效';
+                        break;
+                    }
+                    if (attempt < 4) {
+                        const waits = [1500, 3000, 5000];
+                        const waitMs = waits[attempt - 1];
+                        this.log(`⏳ 房间设置请求遇到 HTTP ${res.status}，等待 ${waitMs / 1000}s 重试（${attempt}/4）...`);
+                        await this._sleep(waitMs);
+                        continue;
+                    }
+                    throw new DrrrError(`HTTP ${res.status}: ${text.slice(0, 100)}`, 'ROOM_UPDATE_HTTP');
                 }
                 if (res.status >= 400) {
                     throw new DrrrError(`HTTP ${res.status}: ${text.slice(0, 100)}`, 'ROOM_UPDATE_HTTP');
@@ -1031,12 +1195,40 @@ class DrrrClient {
             else if (field === 'dj_mode') applyPatch({ djMode: value === 'true' });
             else if (field === 'knock_limit') applyPatch({ knockLimit: value === 'true' });
             // 只在两项之间等待；最后一项成功后立即返回，避免白白多等 5 秒
-            if (oi < ops.length - 1) await new Promise(r => setTimeout(r, 5000));   // 连改多项时留足间隔，避免 "Slow down"
+            if (oi < ops.length - 1) await this._sleep(5000);   // 连改多项时留足间隔，避免 "Slow down"
         }
         return { changed, replies, patch };
     }
 
-    async _mod(action, nameOrId, { retries = 2 } = {}) {
+    /**
+     * 回读房间状态，确认某项设置是否已经等于目标值（Cloudflare 520 等异常后判断请求是否其实已生效）。
+     * 读不到房间状态或该操作没有可回读的字段（history_marker）时返回 false（无法确认，按未生效处理）。
+     */
+    async _roomUpdateApplied(field, value) {
+        if (field === 'history_marker') return false;
+        let room = null;
+        try {
+            const st = await this._roomJSONRetry(true, { keepRoomOnHtml: true });
+            room = st && st.room;
+        } catch { return false; }
+        if (!room) return false;
+        value = String(value);
+        if (field === 'room_name') return String(room.name == null ? '' : room.name) === value;
+        if (field === 'room_description') return String(room.description == null ? '' : room.description) === value;
+        if (field === 'room_limit') return Number(room.limit) === Number(value);
+        if (field === 'dj_mode') {
+            const cur = room.djMode !== undefined ? room.djMode : room.dj_mode;
+            return cur !== undefined && !!cur === (value === 'true');
+        }
+        if (field === 'knock_limit') {
+            const cur = room.knockLimited !== undefined ? room.knockLimited
+                : (room.knock_limit !== undefined ? room.knock_limit : room.knockLimit);
+            return cur !== undefined && !!cur === (value === 'true');
+        }
+        return false;
+    }
+
+    async _mod(action, nameOrId, { retries = 3 } = {}) {
         await this.ensureSession();
         let id = nameOrId;
         if (!/^[a-f0-9]{32}$/i.test(String(nameOrId))) {
@@ -1046,20 +1238,56 @@ class DrrrClient {
         }
         const params = { [action]: id };
         if (action === 'unban') params.userName = nameOrId;
-        try {
-            return await this._postRoom(params, { retries });
-        } catch (e) {
-            if (retries > 0 && /RATE|HTTP 5/.test(e.code || '')) {
-                await new Promise(r => setTimeout(r, 1500));
-                return this._mod(action, nameOrId, { retries: retries - 1 });
-            }
-            throw e;
+        return this._postRoom(params, { retries, verifyApplied: () => this._modVerifyApplied(action, id) });
+    }
+
+    /**
+     * 回读房间状态判断管理动作（kick/ban/unban/new_host）是否其实已经生效。
+     * 返回 true=已生效、false=确认未生效、null=无法判断（字段缺失/读取失败）；不会伪造成功。
+     */
+    async _modVerifyApplied(action, targetId) {
+        const st = await this._roomJSONRetry(true, { keepRoomOnHtml: true });
+        const room = st && st.room;
+        if (!room) return null;
+        const id = String(targetId || '').toLowerCase();
+        if (!id) return null;
+        const users = Array.isArray(room.users) ? room.users : null;
+        const inRoom = !!(users && users.some(u => u && String(u.id || '').toLowerCase() === id));
+        const rawBanned = room.banned !== undefined ? room.banned : room.bans;
+        const hasBannedField = rawBanned !== undefined && rawBanned !== null;
+        const bannedList = (() => {
+            const arr = Array.isArray(rawBanned) ? rawBanned : (rawBanned && typeof rawBanned === 'object' ? Object.values(rawBanned) : []);
+            return arr.map(x => typeof x === 'string' ? x : ((x && x.id) || '')).map(x => String(x).toLowerCase()).filter(Boolean);
+        })();
+        const hostId = String((room.host && room.host.id) || '').toLowerCase();
+        const me = String((this.profile && this.profile.id) || '').toLowerCase();
+        if (action === 'kick') {
+            if (!users) return null;
+            return !inRoom;
         }
+        if (action === 'ban') {
+            if (bannedList.includes(id)) return true;
+            if (!users) return null;
+            if (inRoom) return false;
+            // 房间 JSON 带 banned 字段时必须确实在封禁列表里才算成功；旧格式没有该字段时只能按已离开判定
+            return hasBannedField ? null : true;
+        }
+        if (action === 'new_host') {
+            if (!hostId) return null;
+            if (hostId === id) return true;
+            if (hostId === me) return false;
+            return null;
+        }
+        if (action === 'unban') {
+            if (!hasBannedField) return null;
+            return !bannedList.includes(id);
+        }
+        return null;
     }
 
     async findUser(name, flush = false) {
         if (!name) return null;
-        const st = await this.roomJSON(flush);
+        const st = await this._roomJSONRetry(flush, { keepRoomOnHtml: true });
         const users = (st && st.room && st.room.users) || [];
         return users.find(u => u.name === name) || null;
     }

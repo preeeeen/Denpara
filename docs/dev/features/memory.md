@@ -13,7 +13,7 @@
 
 ## 配置（均在 `accounts[].ai` / `config.ai`，旧字段 `apiKey/apiBase/model/options` 仍兼容）
 - `diaryTime`（HH:MM 默认 `23:57`）、`diaryMaxChars`（默认 24000，最小 2000）、`persona`、`ais[]`（模型/多 AI）、`enabled`、`autoSend` 等由 `config.js` 规范化和 `server.js _applySave` 保存。
-- `prompts.*` / `toggles.*` / 白名单由功能模块与名单保存，不属预设保存范围时注意边界。
+- `prompts.*` / `toggles.*` / 白名单由 AI 配置 → 行为 与 名单模块保存；`diaryTime` 随主「保存 AI 配置」保存并包含在 AI 预设中；预设不包含脏话安保/违禁词/定时播报。
 
 ## 数据与持久化
 - `data/accounts/<id>/memory.json`：`history`、`mood`、`interactionCounts`、`profiles`、`summary`、`lastDiaryDate`；**防抖 5 秒**（`memorySaver`），`stopSavers()`/`saveMemoryNow()` 强制 flush。
