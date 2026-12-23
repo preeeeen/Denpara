@@ -13,6 +13,7 @@ const ROOT = __dirname;
 const DATA = path.join(ROOT, 'data');
 const LOG_DIR = path.join(DATA, 'logs');
 const STATE_API = 'http://127.0.0.1:5151/api/state';
+const HEALTH_API = 'http://127.0.0.1:5151/api/accounts';
 const ROOM_API = 'http://127.0.0.1:5151/api/room';
 const ROOM_FILE = path.join(DATA, 'watchdog-room.json');
 const LOCK_PORT = 5160;
@@ -73,6 +74,16 @@ async function getState() {
     } catch { return null; }
 }
 
+/** 面板存活探测：/api/accounts 始终返回 200（/api/state 在没有账号时是 404，不能拿它判活） */
+async function panelAlive() {
+    try {
+        const r = await fetch(HEALTH_API, { signal: AbortSignal.timeout(4000) });
+        if (!r.ok) return false;
+        const j = await r.json().catch(() => null);
+        return !!(j && j.ok === true);
+    } catch { return false; }
+}
+
 async function joinRoom(id) {
     try {
         const r = await fetch(ROOM_API, {
@@ -118,19 +129,26 @@ async function mainLoop() {
 
     while (true) {
         // 自己拉起的客户端退出了 → 等一会儿再拉
-        if (hasExited(child)) {
-            if (child) log(`客户端已退出（code=${child.exitCode}${child.signalCode ? ', signal=' + child.signalCode : ''}）`);
+        if (child && hasExited(child)) {
+            log(`客户端已退出（code=${child.exitCode}${child.signalCode ? ', signal=' + child.signalCode : ''}）`);
             child = null;
+            deadStreak = 0;
             await sleep(RESTART_DELAY_MS);
         }
 
         const st = await getState();
 
         if (!st) {
-            // 接口不可达：连续 2 次（约 20s）才认为真的挂了，避免接口抖动误重启
+            // 没有账号时 /api/state 为 404，但面板仍可用；先确认面板存活，避免误判并重复拉起客户端
+            if (await panelAlive()) {
+                deadStreak = 0;
+                await sleep(CHECK_MS);
+                continue;
+            }
             deadStreak++;
-            if (deadStreak >= 2 && hasExited(child)) {
-                log('客户端无响应（连续 2 次检测失败），重新拉起');
+            // 首次启动（child 为空）检测到面板未运行就立即拉起；客户端退出后连续 2 次失败才重启
+            if (hasExited(child) && (child ? deadStreak >= 2 : deadStreak >= 1)) {
+                log(child ? '客户端无响应（连续 2 次检测失败），重新拉起' : '面板未运行，启动客户端');
                 deadStreak = 0;
                 pendingRejoin = !!recallRoom();
                 joinTries = 0;

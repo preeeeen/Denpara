@@ -74,6 +74,7 @@ const S = {
     hostSaving: false,
     musicSongs: [],
     fmEnabled: false,
+    fmRoamEnabled: false,
     loungeRooms: [],
     dmTarget: null,          // 正在私聊的对象 { id, name }
     composeSaving: false,    // 发言模式按钮请求中，防连点串状态
@@ -458,6 +459,76 @@ function bindAppearance() {
     const cur = currentFontSettings();
     applyFontSettings(cur.family, cur.size, false);
 
+    // ---- 局域网分享（皮肤弹层内；默认关闭，勾选才展开） ----
+    function lanShareUiSyncPassword() {
+        const reqChk = $('lanShareRequirePassword');
+        const on = !reqChk || reqChk.checked;
+        const wrap = $('lanSharePasswordField');
+        const inp = $('lanSharePassword');
+        if (wrap) wrap.style.display = on ? '' : 'none';
+        if (inp) inp.disabled = !on;
+    }
+    function lanShareUiSetExpanded(on) {
+        const box = $('lanShareFields');
+        if (box) box.style.display = on ? 'flex' : 'none';
+        lanShareUiSyncPassword();
+    }
+    function lanShareRenderStatus(st, opts2) {
+        if (!st || typeof st !== 'object') return;
+        const fill = !!(opts2 && opts2.fillInputs);
+        if (fill) {
+            if ($('lanShareEnabled')) $('lanShareEnabled').checked = st.enabled === true;
+            if ($('lanSharePort')) $('lanSharePort').value = String(st.port || 8787);
+            if ($('lanShareRequirePassword')) $('lanShareRequirePassword').checked = st.requirePassword !== false;
+            if ($('lanSharePassword')) $('lanSharePassword').value = '';
+            lanShareUiSetExpanded(st.enabled === true);
+        }
+        const stateEl = $('lanShareState');
+        if (stateEl) stateEl.textContent = st.error ? ('⚠️ ' + st.error) : (st.running ? '✅ 分享中' : (st.enabled ? '' : '未开启'));
+        const infoEl = $('lanShareInfo');
+        if (infoEl) {
+            if (st.running && st.url) {
+                const n = st.sessions ? st.sessions.length : 0;
+                const extra = st.requirePassword ? '手机首次进入需输入访问密码' : '当前未设密码：同一 Wi-Fi 设备可直接进入访客视图';
+                infoEl.textContent = '分享地址：' + st.url + '（' + (n ? n + ' 台设备在线' : '暂无设备连接') + '；' + extra + '）';
+            } else if (st.enabled && st.error) {
+                infoEl.textContent = '分享未启动：' + st.error;
+            } else {
+                infoEl.textContent = '';
+            }
+        }
+    }
+    async function lanShareRefresh(fillInputs) {
+        if (!$('lanShareFields')) return;
+        const r = await apiGet('/api/lanshare');
+        if (r && r.ok && r.lanShare) lanShareRenderStatus(r.lanShare, { fillInputs: !!fillInputs });
+    }
+    async function lanShareApply() {
+        const enabled = !!($('lanShareEnabled') && $('lanShareEnabled').checked);
+        const port = Number(($('lanSharePort') && $('lanSharePort').value) || 8787);
+        const requirePassword = !!($('lanShareRequirePassword') && $('lanShareRequirePassword').checked);
+        const password = $('lanSharePassword') ? $('lanSharePassword').value : '';
+        const btn = $('btnApplyLanShare');
+        const stateEl = $('lanShareState');
+        if (stateEl) stateEl.textContent = '保存中…';
+        if (btn) btn.disabled = true;
+        try {
+            const r = await post('/api/lanshare', { enabled, port, requirePassword, password });
+            if (!r || !r.ok) {
+                const msg = (r && r.error) || '保存失败';
+                if (r && r.lanShare) lanShareRenderStatus(r.lanShare, { fillInputs: false });
+                if (stateEl) stateEl.textContent = '⚠️ ' + msg;
+                toast('局域网分享：' + msg);
+                return;
+            }
+            if ($('lanSharePassword')) $('lanSharePassword').value = '';
+            lanShareRenderStatus(r.lanShare, { fillInputs: true });
+            toast(enabled ? (r.lanShare && r.lanShare.running ? '已开启局域网分享' : '已保存，但分享未启动') : '已关闭局域网分享');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
     const sel = $('fontSelect');
     if (sel) sel.onchange = () => applyFontSettings(sel.value, currentFontSettings().size, true);
     const sizeInput = $('fontSize');
@@ -530,8 +601,17 @@ function bindAppearance() {
         renderThemePicker(); renderFontList();
         const c = currentFontSettings();
         applyFontSettings(c.family, c.size, false);
+        lanShareRefresh(true);
         m.classList.add('open');
     };
+    // 局域网分享（左下角 🎨 皮肤·字体弹层内）：勾选才展开，默认关闭
+    if ($('lanShareEnabled')) $('lanShareEnabled').onchange = () => {
+        const on = !!$('lanShareEnabled').checked;
+        lanShareUiSetExpanded(on);
+        if (!on) lanShareApply();
+    };
+    if ($('lanShareRequirePassword')) $('lanShareRequirePassword').onchange = lanShareUiSyncPassword;
+    if ($('btnApplyLanShare')) $('btnApplyLanShare').onclick = lanShareApply;
     if ($('appearanceMask')) $('appearanceMask').addEventListener('click', ev => {
         if (ev.target === $('appearanceMask')) $('appearanceMask').classList.remove('open');
     });
@@ -7528,7 +7608,7 @@ async function saveConfigModule(module, st, isBot) {
 // ============================================================
 function renderMusicDrawerFromState() {
     const st = S.state;
-    const auto = $('m-autoplay'), direct = $('m-direct'), fmBtn = $('btnFm'), box = $('npBox');
+    const auto = $('m-autoplay'), direct = $('m-direct'), fmRoamChk = $('m-fm-roam'), fmBtn = $('btnFm'), box = $('npBox');
     if (!st) return;
     const mu = st.music || {};
     const syncChk = $('m-sync-listen');
@@ -7537,13 +7617,19 @@ function renderMusicDrawerFromState() {
     }
     if (auto && document.activeElement !== auto) auto.checked = mu.autoPlay !== false;
     if (direct && document.activeElement !== direct) direct.checked = mu.directMode !== false;
-    const fmOn = !!(mu.fm && mu.fm.enabled);
+    const fmRoam = mu.fmRoam === true;
+    S.fmRoamEnabled = fmRoam;
+    if (fmRoamChk && document.activeElement !== fmRoamChk) fmRoamChk.checked = fmRoam;
+    const fmOn = fmRoam && !!(mu.fm && mu.fm.enabled);
     S.fmEnabled = fmOn;
     if (fmBtn) {
         fmBtn.classList.toggle('on', fmOn);
         fmBtn.classList.toggle('off', !fmOn);
         fmBtn.textContent = '📻 FM漫游';
-        fmBtn.title = fmOn ? 'FM 漫游已开启（点击结束）' : 'FM 漫游未开启（点击开启）';
+        fmBtn.disabled = !fmRoam;
+        fmBtn.title = !fmRoam
+            ? 'FM 漫游总开关未开启（请先勾选上方「FM 漫游总开关」）'
+            : (fmOn ? 'FM 漫游已开启（点击结束）' : 'FM 漫游未开启（点击开启）');
     }
     if (box) {
         // 锁定期间这里显示锁定房间的音轨/等待状态；其他房间的 np 仍加载，但只在同步听栏作“未播放”提示。
@@ -8452,6 +8538,21 @@ async function init() {
         const r = await post('/api/music/config', { accountId: S.accountId, directMode: $('m-direct').checked });
         if (!r.ok) { toast('保存失败：' + (r.error || '')); refreshState(); }
     };
+    if ($('m-fm-roam')) $('m-fm-roam').onchange = async () => {
+        const chk = $('m-fm-roam');
+        const on = !!chk.checked;
+        const r = await post('/api/music/config', { accountId: S.accountId, fmRoam: on });
+        if (!r.ok) {
+            chk.checked = !on;
+            toast('保存失败：' + (r.error || ''));
+            refreshState();
+            return;
+        }
+        S.fmRoamEnabled = on;
+        if (!on) S.fmEnabled = false;
+        toast(on ? 'FM 漫游总开关已开启' : 'FM 漫游总开关已关闭');
+        refreshState();
+    };
     if ($('loungeShowDetail')) $('loungeShowDetail').onchange = () => {
         try { localStorage.setItem(LOUNGE_DETAIL_KEY, $('loungeShowDetail').checked ? '1' : '0'); } catch { /* 忽略 */ }
         renderLoungeRooms();
@@ -8475,6 +8576,7 @@ async function init() {
     updateLoungeLangButton();
     if ($('btnFm')) $('btnFm').onclick = async () => {
         if (!S.accountId) return;
+        if (!S.fmRoamEnabled) { toast('请先在音乐点播中勾选「FM 漫游总开关」'); return; }
         const on = !S.fmEnabled;
         const r = await post('/api/music/fm', { accountId: S.accountId, on });
         if (!r.ok) { toast('FM 操作失败：' + (r.error || '')); return; }

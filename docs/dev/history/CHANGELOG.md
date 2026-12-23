@@ -1,9 +1,54 @@
 # Denpara 更新记录
 
 > 记录面向开发者/维护者。更细的历史交接与逐次测试见维护者工作区的内部交接文档（不随仓库分发）。
-> 版本以 `package.json` 为准；当前 `package.json` 版本 **1.1.6**。
+> 版本以 `package.json` 为准；当前 `package.json` 版本 **1.1.7**。
+
+## 1.1.7（2026-12-24）
+
+### 2026-12-24 发布 Denpara 1.1.7
+
+- **版本**：`package.json`、`package-lock.json`（顶层及 `packages[""]`）升至 **1.1.7**；发布内容包含 PC 端局域网分享（手机浏览器访问受限面板，入口在左下角 🎨「皮肤·字体」弹层）、默认关闭的 FM 漫游总开关，以及启动器/守护健康探测与后台启停修复。详细实现与临时测试见下方 2026-12-24 各条记录。
+- **发布**：更新分支 `update/denpara-1.1.7`、tag `v1.1.7`、Release `Denpara1.1.7` 与附件 `Denpara.1.1.7.zip`；公开内容不含本地 `config.json`、`data/` 账号数据、个人化 `personal.js` 与本地 README，更新分支 README/UPDATE_NOTES 使用简洁更新说明。
 
 ## 1.1.6（2026-12-23）
+
+### 2026-12-24 音乐点播新增 FM 漫游总开关（默认关闭）
+
+- **行为**：音乐抽屉新增「FM 漫游总开关」复选框 `#m-fm-roam`，每账号 `accounts[].music.fmRoam` 持久化，默认 `false`；未开启时 `#btnFm` 禁用、点击提示先勾选总开关，聊天 `/FM漫游`（及自定义别名）记日志忽略（启用 `fm-start` 失败回复时按该模板发送，默认静默）；已开启后面板按钮和聊天指令恢复原有 FM 漫游行为。关闭总开关会立即结束当前正在运行的 FM 漫游并通知房间（`stopFm(null,'FM 漫游总开关已关闭')`）。`/FM结束`、停止 FM 不受总开关限制。旧 `config.json` 缺少 `fmRoam` 时由默认值补为 `false`，无需改配置。
+- **实现**：`src/config.js defaultMusic` 增加 `fmRoam:false`；`src/music.js` 新增 `fmRoamAllowed` getter（仅 `=== true` 为真），`startFm` 未开启时返回 `false` 不发通知，`_schedule`/`_fmNext`/`_onPlayed` 兜底检查总开关，`handleChat` 的 `fm-start` 分支先检查；`src/accounts.js snapshot().music` 暴露 `fmRoam`；`src/server.js /api/music/fm` 在 `on:true` 且未开启时返回 400，`/api/music/config` 与 `_applySave` 接受 `music.fmRoam` 并在关闭时停止 FM；`src/public/index.html` 增加 `#m-fm-roam` 复选框并更新提示，`src/public/app.js` 的 `S.fmRoamEnabled`/`renderMusicDrawerFromState`/`#m-fm-roam` change/`#btnFm` 点击联动。局域网分享页复用同一前端且 `/api/music/fm` 仍受后端总开关保护（分享白名单不含 `/api/music/config`）。同步更新 `docs/dev/features/music.md`、`frontend-panel.md`、`server-api.md`、`config-storage.md`。
+- **验证**：`node --check` 通过（`config.js`、`music.js`、`accounts.js`、`server.js`、`public/app.js`）；临时假配置/假对象离线测试覆盖默认 `fmRoam=false`、旧配置补齐、总开关关闭时 `startFm`/`/FM漫游`/`/api/music/fm` 拒绝、开启后正常启停、配置关闭自动 `stopFm`、快照暴露 `fmRoam`；未用真实 `config.json`/`data/`、未连网、未重启正在运行的客户端，需用户重启客户端并 `Ctrl+F5` 后实机验收。
+
+### 2026-12-24 修复手机分享端所有气泡被标成私聊
+
+- **问题**：脱敏规则把 `secret` 键（历史/实时消息里表示「是否私聊」的布尔标记）替换成了字符串 `"[REDACTED]"`；前端 `renderTalkNode` 用 `!!m.secret` 判私聊，字符串为真值，导致手机端所有气泡都带 `dm` 私聊样式与「🔒 私聊」标识，和 PC 不一致；同时 `tripcode` 被替换成 `"[REDACTED]"` 会让每个用户显示 `# [REDACTED]`。
+- **修复（`src/lanshare.js redactJson`）**：`secret` 键的布尔值原样保留（非布尔值仍按敏感字段替换为 `[REDACTED]`）；`tripcode` 字段统一置为空字符串（不泄露真实 TC，前端不显示占位符）。JSON 与 SSE 脱敏共用同一函数，两处同时生效。
+- **验证**：`node --check src/lanshare.js` 通过；仓库外模块测试新增断言 `{secret:true, tripcode:'SECRET-TC', token:'x'}` → `{secret:true, tripcode:'', token:'[REDACTED]'}`、字符串 `secret` 仍被脱敏；模块测试与服务集成测试全部通过。未重启正在运行的客户端，需用户重启后手机刷新页面。
+
+### 2026-12-24 修复局域网分享绑定到虚拟网卡 + 启动器首次启动延迟
+
+- **问题**：Windows 上同时存在 `vEthernet (Default Switch)`（一个 172.x 虚拟网卡地址）和 `WLAN`（一个 192.168.x 局域网地址）；`listPrivateAddresses()` 按枚举顺序取了 vEthernet，分享地址显示为手机无法访问的虚拟网卡地址。另外 watchdog 首次被启动时也先等 15s（`hasExited(null)` 为真）再等 2 次探测，点「启动后台」后约 40 秒面板才可用。
+- **修复**：`src/lanshare.js` 新增 `interfacePriority(name)`，`listPrivateAddresses()` 优先 IPv4 与真实 Wi-Fi/以太网，降低 vEthernet/Hyper-V/WSL/Docker/VMware/VirtualBox/VPN/Tailscale 等虚拟网卡优先级；`_resolveHost()` 默认取排序后首个地址。`watchdog.js` 仅在自己拉起的 `child` 存在且已退出时才进入 15s 重启等待；`child` 为空（首次启动）时检测到面板不可达立即启动客户端。
+- **验证**：`node --check src/lanshare.js watchdog.js` 通过；本机 `listPrivateAddresses()` 输出中真实 `WLAN` 地址排在 `vEthernet` 虚拟网卡地址之前；仓库外模块测试与服务集成测试全部通过。未重启正在运行的客户端（当前进程仍为旧代码，需用户重启）。
+
+### 2026-12-24 修复启动器/守护停止后重启打不开页面
+
+- **问题**：后台启动器与 watchdog 用 `/api/state` 判活，无账号/无当前账号时该接口返回 404，面板明明在运行也被当成“未运行”，导致后台启动器不退出、watchdog 重复拉起客户端、端口冲突/旧进程残留，页面打不开；停止脚本只杀 node，留下的隐藏后台启动器还会在停止标记被清后再次拉起，且固定等 25 秒。
+- **修复**：
+  - `启动器/启动客户端.bat`、`启动器/启动守护.bat`、`启动器/启动客户端-后台.vbs`（`PanelAlive`/`stateUrl`）：健康探测改用始终 200 的 `/api/accounts`。
+  - `watchdog.js`：新增 `HEALTH_API` 与 `panelAlive()`；`getState()` 为 null 时先确认面板存活，存活则清零失败计数并不重启客户端。
+  - `启动器/启动客户端-后台.vbs`：新增 `LauncherCount()` 单实例检查（已有后台启动器时直接退出）；检测到面板已运行时弹窗后 `WScript.Quit`，不再继续留驻循环。
+  - `启动器/停止客户端-后台.vbs`：同时终止后台启动器 `wscript`/`cscript` 进程与 `watchdog.js`/`index.js` 的 `node.exe`，轮询等待目标进程退出（最长约 10 秒）后清理 `data/.launcher-stop`（去掉固定 25 秒 sleep），并更新提示文案。
+- **文档**：新增 `docs/dev/features/launcher-watchdog.md`，更新 `docs/dev/README.md`、本 CHANGELOG、`SYMBOL_MAP.md`。
+- **验证**：`node --check watchdog.js` 通过；两个 VBS 在临时副本加 `WScript.Quit 0` 后用 `cscript //nologo` 编译检查 exit=0（UTF-16 编码保持）；未运行停止/启动脚本，未停止或重启正在运行的客户端。
+
+### 2026-12-24 局域网分享：新增独立模块并接入左下角「皮肤·字体」弹层
+
+- **需求**：手机同一 Wi-Fi 访问面板；可选是否设置访问密码；在左下角皮肤界面、字体下方新增「区域网分享」开关与输入口，默认关闭，勾选后才展开。
+- **模块（`src/lanshare.js`）**：新增独立零依赖 `LanShareServer`（`start/stop/status/setPassword/disablePassword/kickSession/kickAll/exportCredential`），另起端口仅绑定内网 IP（拒绝 `0.0.0.0`/公网）反向代理到本机主面板；可选密码用 scrypt 加盐哈希 + `timingSafeEqual`（失败 5 次锁 30 秒）、HttpOnly SameSite=Strict 会话 cookie（仅内存）；白名单路由（GET 只读页面/状态/历史/大厅/音乐搜索/字体等，POST 仅发言与点歌操作）、JSON/SSE 递归脱敏敏感键、去除上游通配 CORS、Origin/Sec-Fetch-Site 校验；支持 CLI 与 `allowLoopback` 测试开关。导出 `LanShareServer`、`createLanShare`、`generatePassword`、`hashPassword`、`redactJson`、`isSensitiveKey`、`isAllowedBindAddress`、`listPrivateAddresses`、`DEFAULT_ALLOW`、`COOKIE_NAME`。
+- **配置/服务（`src/config.js`、`src/server.js`）**：`config.client.lanShare` 默认 `{enabled:false,port:8787,requirePassword:true,credential:null}`（仅存 scrypt 哈希，不存明文不回显）。`PanelServer` 新增 `GET/POST /api/lanshare`（`_lanShareCfg`/`_lanShareStatus`/`_syncLanShare`/`_applyLanShareRuntime`/`_saveLanShare`）；`start()` 监听后自动恢复已开启的分享，`stop()` 先停分享；保存配置后同步启停，启动失败回滚配置与状态并返回 400。
+- **界面（`src/public/index.html`、`src/public/app.js`）**：`#appearanceMask` 弹层字体区块下方新增「局域网分享」：`#lanShareEnabled` 默认未勾选，`#lanShareFields` 默认隐藏、勾选才展开（取消勾选立即保存关闭/停止分享）；含端口 `#lanSharePort`、访问需要密码 `#lanShareRequirePassword`、密码输入 `#lanSharePassword`（留空保持原密码）、`#btnApplyLanShare`、状态 `#lanShareState` 与分享地址/在线设备数 `#lanShareInfo`。`bindAppearance` 内新增 `lanShareUiSetExpanded`/`lanShareUiSyncPassword`/`lanShareRenderStatus`/`lanShareRefresh`/`lanShareApply`，打开弹层自动回填。
+- **文档**：新增 `docs/dev/features/lanshare.md`；更新 `config-storage.md`、`server-api.md`、`frontend-panel.md`、`docs/dev/README.md`、本 CHANGELOG、`SYMBOL_MAP.md`。
+- **验证**：`node --check src/lanshare.js src/server.js src/config.js src/public/app.js` 通过；仓库外临时测试（临时目录、假 manager、随机唯一端口）通过：模块级登录/错误密码/限速/cookie/kick/跨源/JSON+SSE 脱敏/白名单/路径穿越/POST 转发无 cookie/无密码模式/TTL 自动关闭/上游 502/非法绑定；服务集成级默认关闭/端口校验/需密码未填密码拒绝/启用+哈希落盘/登录后进入受限视图与 403/改密码旧会话失效/免密码/关闭释放端口/重启恢复/端口占用回滚。未重启真实客户端、未触碰真实配置/数据；需用户自行重启客户端并 `Ctrl+F5` 刷新面板后验收。
 
 ### 2026-12-24 收藏与历史重播：只信任歌名+歌手，旧地址缓存快检失败后按 ID / 重新搜源播放
 

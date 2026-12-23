@@ -29,9 +29,9 @@ function defaultRoom() {
     return { id: '', name: '', autoJoinFirstRoom: false, autoRejoin: true };
 }
 
-/** 音乐设置：autoPlay = 是否响应聊天里的「/点播 歌名」；聊天账号默认关闭，bot 账号默认开启 */
+/** 音乐设置：autoPlay = 是否响应聊天里的「/点播 歌名」；聊天账号默认关闭，bot 账号默认开启；fmRoam = FM 漫游总开关，默认关闭 */
 function defaultMusic(autoPlay = true) {
-    return { autoPlay: !!autoPlay, directMode: true, requestCooldownSec: 5 };
+    return { autoPlay: !!autoPlay, directMode: true, requestCooldownSec: 5, fmRoam: false };
 }
 
 /** 账号聊天区背景：颜色背景（模式 1）与右下角账号名文字（模式 2）可叠加，各自独立开关 */
@@ -240,7 +240,11 @@ function defaultChatAccount(id = '') {
 function defaultRootConfig() {
     return {
         version: 2,
-        client: { pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true },
+        client: {
+            pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true,
+            // 局域网分享：默认关闭；开启后在独立内网端口反代面板，访客只读白名单+脱敏；credential 只存 scrypt 哈希
+            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null }
+        },
         accounts: []
     };
 }

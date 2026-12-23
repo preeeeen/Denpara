@@ -1638,8 +1638,13 @@ class MusicManager {
     }
 
     get cfg() {
-        if (!this.config.music) this.config.music = { autoPlay: true, directMode: true, requestCooldownSec: 5 };
+        if (!this.config.music) this.config.music = { autoPlay: true, directMode: true, requestCooldownSec: 5, fmRoam: false };
         return this.config.music;
+    }
+
+    /** FM 漫游总开关：只有显式开启（music.fmRoam === true）才允许启动/继续 FM；默认关闭 */
+    get fmRoamAllowed() {
+        return this.cfg.fmRoam === true;
     }
 
     // 点歌冷却按发言人隔离；requestCooldownSec=0 真正关闭冷却（旧版行为）。
@@ -2149,7 +2154,7 @@ class MusicManager {
             source: song.source || 'netease', fee: Number(song.fee) || 0,
             duration: Number(song.duration) || 0
         };
-        if (!this.fm.enabled) return;
+        if (!this.fm.enabled || !this.fmRoamAllowed) return;
 
         this.fm.seed = Object.assign({}, this.lastPlayed);
         this.fm.failCount = 0;
@@ -2169,13 +2174,13 @@ class MusicManager {
 
     _schedule(ms) {
         if (this.fm.timer) clearTimeout(this.fm.timer);
-        if (!this.fm.enabled) return;
+        if (!this.fm.enabled || !this.fmRoamAllowed) return;
         this.fm.timer = setTimeout(() => { this._fmNext().catch(() => { }); }, ms + 8000);
         if (this.fm.timer.unref) this.fm.timer.unref();
     }
 
     async _fmNext() {
-        if (!this.fm.enabled || !this.fm.seed || !this.client.room) return;
+        if (!this.fm.enabled || !this.fmRoamAllowed || !this.fm.seed || !this.client.room) return;
         const next = await getFmNextSong(this.fm.seed, this.fm.playedHistory);
         if (!this.fm.enabled) return;
         if (!next) {
@@ -2203,6 +2208,10 @@ class MusicManager {
     }
 
     async startFm(byName, opts = {}) {
+        if (!this.fmRoamAllowed) {
+            this.log('📻 FM 漫游总开关未开启，忽略开启请求');
+            return false;
+        }
         if (this.albumQ) await this.stopAlbum(null, 'FM 漫游接管');
         this.fm.enabled = true;
         this.fm.playedHistory = [];
@@ -2218,6 +2227,7 @@ class MusicManager {
         }
         if (this.fm.seed && this.fm.seed.duration > 0) this._schedule(this.fm.seed.duration * 1000);
         this.emit('state');
+        return true;
     }
 
     async stopFm(byName, reason, opts = {}) {
@@ -2492,6 +2502,11 @@ class MusicManager {
             return true;
         }
         if (hit.id === 'fm-start') {
+            if (!this.fmRoamAllowed) {
+                this.log(`🚫 FM 漫游总开关未开启，忽略 ${from || '未知用户'} 的开启请求`);
+                await this._sendCommandFailure('fm-start', talk, '');
+                return true;
+            }
             const custom = this._commandReplyText('fm-start', talk);
             try {
                 await this.startFm(from, { suppressReply: !!custom });

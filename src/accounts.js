@@ -2788,6 +2788,7 @@ class AccountRuntime {
             music: {
                 autoPlay: this.music ? this.music.cfg.autoPlay !== false : true,
                 directMode: this.music ? this.music.cfg.directMode !== false : true,
+                fmRoam: this.music ? this.music.cfg.fmRoam === true : false,
                 fm: this.music ? this.music.fmStatus : { enabled: false, seed: null, played: 0 },
                 np: (room && (room.np || room.music)) || null,
                 npObservedAt: Number(this.npObservedAt) || 0,

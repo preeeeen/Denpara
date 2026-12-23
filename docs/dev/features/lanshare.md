@@ -1,0 +1,32 @@
+# 功能卡：局域网分享（`src/lanshare.js` + `/api/lanshare`）
+
+## 职责边界
+- `src/lanshare.js`：独立、零依赖的分享网关（`LanShareServer`）。主面板继续只监听 `127.0.0.1`；分享网关另起端口、只绑定**内网网卡 IP**（拒绝 `0.0.0.0` / 公网 IP；测试/特殊部署可用 `allowLoopback:true` + `host:'127.0.0.1'`），把白名单请求反向代理到 `upstream`（本机主面板）。
+- `src/server.js`：`PanelServer` 负责读配置、启停 `LanShareServer`、提供 `/api/lanshare`；主要方法 `_lanShareCfg`、`_panelActualPort`、`_lanShareStatus`、`_syncLanShare`、`_applyLanShareRuntime`、`_saveLanShare`。
+- 入口：`PanelServer.start()` 监听成功后调用 `_syncLanShare()` 恢复已开启的分享；`stop()` 先停分享再关主面板；`index.js` 无需额外接线。
+- 独立 CLI：`node src/lanshare.js --upstream http://127.0.0.1:5151 --port 8787 [--password xxx | --no-password] [--bind ip] [--ttl 分钟] [--allow-loopback] [--help]`。
+- 自动选内网地址：`listPrivateAddresses()` 按 `interfacePriority(name)` 排序——真实 Wi-Fi/WLAN/以太网（`192.168.*` 等）优先，`vEthernet`/Hyper-V/WSL/Docker/VMware/VirtualBox/VPN/Tailscale 等虚拟或 VPN 网卡靠后，避免绑定到手机无法访问的虚拟网卡（例如 Windows `vEthernet (Default Switch)` 的 `172.*`）。`_resolveHost()` 省略 host 时取排序后的首个地址。
+
+## 访问门禁与安全不变量
+- `passwordEnabled`（`client.lanShare.requirePassword`，默认 `true`）：开启时手机首次访问看到登录页，`POST /share/auth {password}` 校验通过后发 `HttpOnly; SameSite=Strict` cookie（`COOKIE_NAME='denpara_lan_share'`）；会话仅存内存（默认 12 小时 TTL，`kickAll()` 清空）。可选关闭密码：`POST /api/lanshare {requirePassword:false}` 清空凭据，访客直接进入受限视图。
+- 密码只存 scrypt 加盐哈希 `{salt,hash}`，`timingSafeEqual` 比较；连续失败 5 次锁 30 秒（429）；改密码/禁用密码清空失败计数并踢掉全部会话。凭据通过 `hashPassword()` 生成、`LanShareServer.exportCredential()` 导出。
+- 白名单路由（`DEFAULT_ALLOW`）：GET 仅 `/`、`/favicon.ico`、`/public/*`、`/api/stream`、`/api/sound-stream`、`/api/accounts`、`/api/state`、`/api/history`、`/api/history/rooms`、`/api/history/log`、`/api/lounge`、`/api/banlist`、`/api/music/search`、`/api/fonts`、`/api/fonts/file`；POST 仅 `/api/send`、`/api/music/play`、`/api/music/fav`、`/api/music/fm`。其余管理接口（含 `/api/lanshare`、`/api/client/config`、`/api/ai`、账号增删等）一律 403；路径穿越/编码绕过被拒。
+- 响应脱敏：JSON 递归把敏感键（`token/tripcode/tc/cookie/session/password/apiKey/secret/config...`，见 `isSensitiveKey`）替换为 `[REDACTED]`；**例外**：`secret` 为布尔值时是私聊标记（`true/false`），原样保留，不能替换成真值字符串，否则前端会把所有气泡画成私聊；`tripcode` 字段置为空字符串（前端用 `#xxx` 显示，置空避免每个用户显示 `# [REDACTED]`）。SSE 逐行/逐事件脱敏；去掉上游 `Access-Control-Allow-Origin` 等通配 CORS；校验 `Origin`/`Sec-Fetch-Site` 防跨站；不转发 cookie 到上游。转发前重新序列化 body，限制请求体大小。
+- 自动关闭：可选 `ttlMinutes`（集成面板时设为 0 = 不自动关；由用户手动关闭/客户端退出时 `stop()`）。`stop()` 关闭监听并清空会话，端口立即不可用。
+
+## 配置与 API
+- 配置字段 `config.client.lanShare`：`{ enabled:false, port:8787, requirePassword:true, credential:null }`；`credential` 只存哈希，不回显。字段含义见 [`config-storage.md`](config-storage.md)。
+- `GET /api/lanshare` → `{ok:true,lanShare:{enabled,running,host,port,url,requirePassword,hasPassword,sessions:[{id,ip,ua,createdAt,lastSeen,expiresAt}],error}}`；`sessions` 不含 cookie/token；`host`、`url` 只在运行时有值。
+- `POST /api/lanshare {enabled,port,requirePassword,password?}`：
+  - 端口必须为 1024–65535 整数；`requirePassword:true` 且无既有凭据时必须提供新 `password`（否则 400）；空 `password` 保留既有凭据；非空则重新哈希并使旧会话失效。
+  - 先写配置并 `saveConfig()`，再排队同步运行态；启动失败（端口被占用、没有可用内网地址、非法绑定等）自动回滚到之前的 `client.lanShare` 配置并重新同步，返回 400 `{ok:false,error,lanShare}`。
+  - `enabled:false` 停止分享并释放端口。
+
+## 面板入口（左下角 🎨「皮肤·字体」弹层内、字体区块下方）
+- `#lanShareEnabled` 默认不勾选；`#lanShareFields` 默认隐藏，只有勾选才展开（`lanShareUiSetExpanded`）；取消勾选会立即 POST `enabled:false` 停止分享并收起区域。展开区含端口 `#lanSharePort`、密码开关 `#lanShareRequirePassword`、密码输入 `#lanSharePassword`（空=保持原密码，当取消密码开关时隐藏并禁用）、`#btnApplyLanShare`、状态 `#lanShareState`、分享地址/在线数 `#lanShareInfo`。
+- 打开弹层时 `lanShareRefresh(true)` 拉取 `/api/lanshare` 回填；应用时 `lanShareApply()` POST 保存。密码哈希/明文/会话 token 均不进入前端响应。
+
+## 验证点 / 坑
+- 测试只用临时目录、假 manager/config、随机唯一端口；集成测试需构造 `new PanelServer({ port:0, host:'127.0.0.1', manager, lanShareAllowLoopback:true, lanShareHost:'127.0.0.1' })`，否则默认拒绝绑定回环地址。
+- 不要改动 `DEFAULT_ALLOW` 暴露 `/api/lanshare`、`/api/client/config`、`/api/ai`、账号管理等写/敏感接口；新增访客可读接口时确认脱敏规则覆盖其敏感字段。
+- 面板主服务仍保持 `127.0.0.1`；不要把 `panelHost` 改成 `0.0.0.0` 来实现分享。
