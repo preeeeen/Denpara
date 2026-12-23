@@ -15,6 +15,7 @@ const { validateCommandAliases, sanitizeCommandAliases, validateCommandReplies, 
 const { validateCustomEvents, sanitizeCustomEvents } = require('./public/bot-events.js');
 const { loadJSONFile, saveJSONFile } = require('./store');
 const { Updater } = require('./updater');
+const { LanShareServer, hashPassword } = require('./lanshare');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -39,6 +40,14 @@ class PanelServer {
             dataDir: this.manager.dataDir || path.join(rootDir, 'data')
         }, opts.updateOptions || {}));
         this._updateExitScheduled = false;
+        // 局域网分享（可选）：独立模块 src/lanshare.js，只绑定内网地址反代本面板
+        this.lanShareServer = null;
+        this._lanShareChain = Promise.resolve();
+        this.lanShareError = '';
+        // 仅测试/特殊部署可注入：让分享服务也绑定 127.0.0.1（正常分享拒绝回环地址）
+        this._lanShareAllowLoopback = opts.lanShareAllowLoopback === true;
+        this._lanShareHost = opts.lanShareHost || '';
+        this._lanShareLogger = opts.lanShareLogger;
     }
 
     start() {
@@ -48,8 +57,135 @@ class PanelServer {
                 if (e.code === 'EADDRINUSE') reject(new Error(`端口 ${this.port} 被占用，请在 config.json 修改 client.panelPort`));
                 else reject(e);
             });
-            this.server.listen(this.port, this.host, () => resolve());
+            this.server.listen(this.port, this.host, () => {
+                this._syncLanShare().catch(() => { }).finally(() => resolve());
+            });
         });
+    }
+
+    async stop() {
+        this.lanShareError = '';
+        const share = this.lanShareServer;
+        this.lanShareServer = null;
+        if (share) { try { await share.stop(); } catch { } }
+        const server = this.server;
+        this.server = null;
+        if (server) await new Promise((resolve) => { try { server.close(() => resolve()); } catch { resolve(); } });
+    }
+
+    // ---------- 局域网分享 ----------
+
+    _lanShareCfg() {
+        const c = (this.manager && this.manager.config && this.manager.config.client) || {};
+        const raw = c.lanShare && typeof c.lanShare === 'object' ? c.lanShare : {};
+        const port = Number(raw.port);
+        let credential = null;
+        if (raw.credential && typeof raw.credential === 'object') {
+            const salt = String(raw.credential.salt || '').toLowerCase();
+            const hash = String(raw.credential.hash || '').toLowerCase();
+            if (/^[0-9a-f]{32}$/.test(salt) && /^[0-9a-f]{64}$/.test(hash)) credential = { salt, hash };
+        }
+        return {
+            enabled: raw.enabled === true,
+            port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 8787,
+            requirePassword: raw.requirePassword !== false,
+            credential
+        };
+    }
+
+    _panelActualPort() {
+        try {
+            const a = this.server && this.server.address();
+            if (a && typeof a === 'object' && a.port) return a.port;
+        } catch { /* 忽略 */ }
+        return Number(this.port) || 5151;
+    }
+
+    _lanShareStatus() {
+        const cfg = this._lanShareCfg();
+        const srv = this.lanShareServer;
+        const st = srv ? srv.status() : { running: false, host: '', port: 0, url: '', sessions: [] };
+        return {
+            enabled: cfg.enabled,
+            running: !!st.running,
+            host: st.host || '',
+            port: cfg.port,
+            url: (st.running && st.port) ? `http://${(st.host || '').includes(':') ? '[' + st.host + ']' : st.host}:${st.port}/` : '',
+            requirePassword: cfg.requirePassword,
+            hasPassword: !!cfg.credential,
+            sessions: st.sessions || [],
+            error: this.lanShareError || ''
+        };
+    }
+
+    _syncLanShare() {
+        const run = () => this._applyLanShareRuntime();
+        this._lanShareChain = this._lanShareChain.then(run, run);
+        return this._lanShareChain;
+    }
+
+    async _applyLanShareRuntime() {
+        const cfg = this._lanShareCfg();
+        const old = this.lanShareServer;
+        this.lanShareServer = null;
+        if (old) { try { await old.stop(); } catch { } }
+        this.lanShareError = '';
+        if (!cfg.enabled) return;
+        if (cfg.requirePassword && !cfg.credential) {
+            this.lanShareError = '已开启密码保护，但还没有设置访问密码';
+            throw new Error(this.lanShareError);
+        }
+        let srv;
+        try {
+            srv = new LanShareServer({
+                upstream: `http://127.0.0.1:${this._panelActualPort()}`,
+                host: this._lanShareHost || undefined,
+                port: cfg.port,
+                passwordEnabled: cfg.requirePassword,
+                credential: cfg.requirePassword ? cfg.credential : null,
+                ttlMinutes: 0,
+                allowLoopback: this._lanShareAllowLoopback,
+                logger: this._lanShareLogger
+            });
+            await srv.start();
+        } catch (e) {
+            this.lanShareError = (e && e.message) || String(e);
+            throw e;
+        }
+        this.lanShareServer = srv;
+    }
+
+    async _saveLanShare(body) {
+        const c = this.manager.config.client || (this.manager.config.client = {});
+        const prevRaw = c.lanShare && typeof c.lanShare === 'object' ? JSON.parse(JSON.stringify(c.lanShare)) : null;
+        const cur = this._lanShareCfg();
+        const enabled = body.enabled === true;
+        const portNum = body.port === undefined ? cur.port : Number(body.port);
+        if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+            throw new Error('分享端口需为 1024–65535 的整数');
+        }
+        const requirePassword = body.requirePassword === true;
+        const newPwd = typeof body.password === 'string' ? body.password : '';
+        let credential = cur.credential;
+        if (!requirePassword) credential = null;
+        else if (newPwd) credential = hashPassword(newPwd);
+        if (enabled && requirePassword && !credential) {
+            throw new Error('已勾选「访问需要密码」，请设置访问密码');
+        }
+        const next = { enabled, port: portNum, requirePassword, credential: requirePassword ? credential : null };
+        c.lanShare = next;
+        this.manager.saveConfig();
+        try {
+            await this._syncLanShare();
+        } catch (e) {
+            // 启动失败（端口占用/无内网地址等）：回滚配置与运行状态，避免一直停在错误配置上
+            c.lanShare = prevRaw || { enabled: false, port: 8787, requirePassword: true, credential: null };
+            this.manager.saveConfig();
+            await this._syncLanShare().catch(() => { });
+            if (!this.lanShareError) this.lanShareError = (e && e.message) || String(e);
+            throw new Error(this.lanShareError);
+        }
+        return this._lanShareStatus();
     }
 
     /** 向订阅指定账号的面板推送 SSE 事件 */
@@ -349,6 +485,20 @@ class PanelServer {
                 this.manager.saveConfig();
                 for (const id of this.manager.runtimes.keys()) this.manager.pushState(id);
                 return this._json(res, 200, { ok: true, client: { syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false, muteKnockSound: c.muteKnockSound === true, chatQuote: c.chatQuote !== false } });
+            }
+
+            // ---- 局域网分享（独立内网端口的开关/端口/密码；主面板只在本机操作）----
+            if (req.method === 'GET' && p === '/api/lanshare') {
+                return this._json(res, 200, { ok: true, lanShare: this._lanShareStatus() });
+            }
+            if (req.method === 'POST' && p === '/api/lanshare') {
+                const body = await this._body(req);
+                try {
+                    const lanShare = await this._saveLanShare(body || {});
+                    return this._json(res, 200, { ok: true, lanShare });
+                } catch (e) {
+                    return this._json(res, 400, { ok: false, error: (e && e.message) || String(e), lanShare: this._lanShareStatus() });
+                }
             }
 
             // ---- 检查更新 / 下载更新：GitHub 分支版本号 + 敏感信息复制 + 覆盖程序文件 ----
@@ -938,6 +1088,14 @@ class PanelServer {
                 const body = await this._body(req);
                 const rt = this._rt(url, body);
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                // 收藏/历史重播：只信任歌名(+歌手)，由后端先探测旧地址缓存（directMode 开启时）再按 ID / 歌名重新找源。
+                if (body.fromLibrary === true) {
+                    if (!body.song || typeof body.song !== 'object' || !String(body.song.name || '').trim()) {
+                        return this._json(res, 400, { ok: false, error: '缺少歌曲信息' });
+                    }
+                    const r = await rt.replayMusic(body.song);
+                    return this._json(res, r.ok ? 200 : 400, r);
+                }
                 if (!body.song || (!body.song.id && !body.song.shareURL)) return this._json(res, 400, { ok: false, error: '缺少歌曲信息' });
                 const r = await rt.music.play(body.song);
                 return this._json(res, r.ok ? 200 : 400, r);
@@ -956,6 +1114,9 @@ class PanelServer {
                 const body = await this._body(req);
                 const rt = this._rt(url, body);
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                if (body.on && !rt.music.fmRoamAllowed) {
+                    return this._json(res, 400, { ok: false, error: 'FM 漫游总开关未开启，请先在音乐点播中打开' });
+                }
                 try {
                     if (body.on) await rt.music.startFm(null);
                     else await rt.music.stopFm(null);
@@ -970,6 +1131,10 @@ class PanelServer {
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
                 if (body.autoPlay !== undefined) rt.music.cfg.autoPlay = !!body.autoPlay;
                 if (body.directMode !== undefined) rt.music.cfg.directMode = !!body.directMode;
+                if (body.fmRoam !== undefined) {
+                    rt.music.cfg.fmRoam = !!body.fmRoam;
+                    if (!rt.music.cfg.fmRoam) await rt.music.stopFm(null, 'FM 漫游总开关已关闭');
+                }
                 if (body.requestCooldownSec !== undefined) {
                     const n = Number(body.requestCooldownSec);
                     if (Number.isFinite(n) && n >= 0) rt.music.cfg.requestCooldownSec = n;
@@ -1616,9 +1781,13 @@ class PanelServer {
             const m = cfg.music || (cfg.music = {});
             if (pl.music.autoPlay !== undefined) m.autoPlay = !!pl.music.autoPlay;
             if (pl.music.directMode !== undefined) m.directMode = !!pl.music.directMode;
+            if (pl.music.fmRoam !== undefined) m.fmRoam = !!pl.music.fmRoam;
             if (pl.music.requestCooldownSec !== undefined) {
                 const n = Number(pl.music.requestCooldownSec);
                 if (Number.isFinite(n) && n >= 0) m.requestCooldownSec = n;
+            }
+            if (m.fmRoam !== true && rt.music && rt.music.fm && rt.music.fm.enabled) {
+                Promise.resolve(rt.music.stopFm(null, 'FM 漫游总开关已关闭')).catch(() => { });
             }
         }
 

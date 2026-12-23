@@ -3,6 +3,7 @@
 
 const { toSimplified, variants } = require('./hanconv');
 const BotCommands = require('./public/bot-commands.js');
+const { normalizeLibraryEntry, librarySongKey } = require('./music-library');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -23,6 +24,11 @@ const DETAIL_CACHE_MS = 30 * 60 * 1000;
 const FM_HISTORY_MAX = 20;
 const FM_RETRY_MS = 60000;
 const PROBE_CACHE_MS = 5 * 60 * 1000;
+// 收藏/历史重播：lastUrl 只是快速通道缓存。超过 TTL 没再确认过就不探测、直接重新找源；
+// 每次探测与“旧链接快播”的 np 确认都用短预算，避免失效链接拖慢回退到搜索结果。
+const REPLAY_URL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const REPLAY_URL_PROBE_TIMEOUT_MS = 2500;
+const REPLAY_CACHE_CONFIRM_MS = 6000;
 const NET_EASE_MAX_TRIES = 4;
 const QQ_MAX_TRIES = 3;
 const VERSION_WORDS = /^(?:live|现场|演唱会|伴奏|纯音乐|instrumental|cover|翻唱|remix|混音|dj|acoustic|不插电|demo|小样|正式版|重制|remaster|版|版本|片段|试听|live版|现场版|伴奏版|钢琴版|吉他版|女声版|男声版|粤语版|国语版|英文版|中文版)$/i;
@@ -775,10 +781,17 @@ async function resolveNetease(song) {
 // =============== .icu 兜底 ===============
 const icuCache = new Map();
 
-// 验证 URL 是 HTTPS 音频且带 CORS（DRRR 加载需要）
-async function probeAudioUrl(url, depth = 0) {
+// 验证 URL 是 HTTPS 音频且带 CORS（DRRR 加载需要）。
+// budget 可选：{ timeoutMs, deadline }，用于收藏/历史旧链接快路（总耗时不超过 timeoutMs，含重定向）。
+async function probeAudioUrl(url, depth = 0, budget = null) {
     if (!url || depth > 3) return { ok: false, reason: '无效音频地址' };
     try {
+        let perTry = 10000;
+        if (budget) {
+            const remain = Number(budget.deadline) - Date.now();
+            if (!(remain > 0)) return { ok: false, reason: '探测超时' };
+            perTry = Math.max(200, Math.min(Number(budget.timeoutMs) || 10000, remain));
+        }
         const r = await fetch(url, {
             method: 'GET',
             redirect: 'manual',
@@ -787,7 +800,7 @@ async function probeAudioUrl(url, depth = 0) {
                 'Range': 'bytes=0-1',
                 'Origin': 'https://drrr.com'
             },
-            signal: AbortSignal.timeout(10000)
+            signal: AbortSignal.timeout(perTry)
         });
         const ct = String(r.headers.get('content-type') || '').toLowerCase();
         const acao = String(r.headers.get('access-control-allow-origin') || '');
@@ -805,12 +818,30 @@ async function probeAudioUrl(url, depth = 0) {
             if (next.startsWith('//')) next = 'https:' + next;
             else if (next.startsWith('http://')) next = 'https://' + next.slice(7);
             if (!/^https:\/\//i.test(next)) return { ok: false, reason: '重定向不是 HTTPS' };
-            return probeAudioUrl(next, depth + 1);
+            return probeAudioUrl(next, depth + 1, budget);
         }
         return { ok: false, reason: `HTTP ${r.status}` };
     } catch (e) {
         return { ok: false, reason: e.message };
     }
+}
+
+// 收藏/历史重播专用的旧地址快检：总预算固定，出错都当作“旧地址不可用”，调用方随后重新找源。
+async function probeReplayUrl(url, timeoutMs = REPLAY_URL_PROBE_TIMEOUT_MS) {
+    const u = String(url || '').trim();
+    if (!/^https?:\/\//i.test(u)) return { ok: false, reason: '不是有效地址' };
+    const ms = Math.max(300, Number(timeoutMs) || REPLAY_URL_PROBE_TIMEOUT_MS);
+    return probeAudioUrl(u, 0, { timeoutMs: ms, deadline: Date.now() + ms });
+}
+
+/** 房间 np 确认真正播放后得到的音频地址（存成收藏/历史的 lastUrl 缓存；只收绝对 http(s)） */
+function playedAudioUrlOf(np) {
+    let s = String((np && (np.playURL || np.url)) || '').trim();
+    if (!s) return '';
+    if (s.startsWith('//')) s = 'https:' + s;
+    else if (s.startsWith('/')) s = 'https://drrr.com' + s;
+    if (!/^https?:\/\//i.test(s) || s.length > 4096) return '';
+    return s;
 }
 
 function normalizeAudioUrl(raw) {
@@ -1244,6 +1275,20 @@ function filterArtistMatches(ref, songs) {
     );
 }
 
+// 收藏/历史重播：候选池里只保留与保存的「歌名+歌手」严格一致（同名、同版本、同歌手集合）的候选。
+// 旧记录可能没有歌手（条目 identity 只有歌名），此时至少要求同名同版本，不凭排名猜不同歌手。
+function filterLibrarySongMatches(entry, songs) {
+    if (!entry || !entry.name) return [];
+    return (songs || []).filter(s => {
+        if (!s || !s.name) return false;
+        if (!nameConsistent(entry, s)) return false;
+        if (!versionConsistent(entry, s)) return false;
+        const artist = String(entry.artist || '').trim();
+        if (artist) return artistConsistent(entry, s);
+        return normText(entry.name) === normText(s.name);
+    });
+}
+
 // =============== FM 相似歌推荐 ===============
 const simiBreaker = { until: 0 };
 
@@ -1593,8 +1638,13 @@ class MusicManager {
     }
 
     get cfg() {
-        if (!this.config.music) this.config.music = { autoPlay: true, directMode: true, requestCooldownSec: 5 };
+        if (!this.config.music) this.config.music = { autoPlay: true, directMode: true, requestCooldownSec: 5, fmRoam: false };
         return this.config.music;
+    }
+
+    /** FM 漫游总开关：只有显式开启（music.fmRoam === true）才允许启动/继续 FM；默认关闭 */
+    get fmRoamAllowed() {
+        return this.cfg.fmRoam === true;
     }
 
     // 点歌冷却按发言人隔离；requestCooldownSec=0 真正关闭冷却（旧版行为）。
@@ -1679,7 +1729,16 @@ class MusicManager {
         if (!song || (!song.id && !song.shareURL)) return { ok: false, error: '缺少歌曲信息' };
         this.isSending = true;
         try {
-            const fmTag = song._tag;
+            return await this._playInner(song);
+        } finally {
+            this.isSending = false;
+        }
+    }
+
+    // 已持有 isSending 锁时使用（play / 收藏历史重播共用）；调用方负责 finally 释放。
+    async _playInner(song) {
+        try {
+            const fmTag = song && song._tag;
             if (!this._thirdPartyEnabled()) {
                 return await this._playOfficialOnly(song, fmTag);
             }
@@ -1831,13 +1890,11 @@ class MusicManager {
         } catch (e) {
             this.log(`⚠️ 点播链异常（${song.name}）：${String(e.message).slice(0, 100)}`);
             return { ok: false, error: e.message };
-        } finally {
-            this.isSending = false;
         }
     }
 
-    // 依次尝试候选 URL 并用 np 确认真正开始播放
-    async _playCandidates(candidates, fmTag) {
+    // 依次尝试候选 URL 并用 np 确认真正开始播放；opts.confirmTimeoutMs 仅用于旧链接快播缩短确认预算。
+    async _playCandidates(candidates, fmTag, opts = {}) {
         const list = (candidates || []).filter(c => c && c.url && c.song);
         if (!list.length) return { ok: false, error: '没有可用的点播链接' };
 
@@ -1856,7 +1913,9 @@ class MusicManager {
                 this.log(`⚠️ ${c.tag} 服务器回复（HTTP 200）：${String(r.body).trim().slice(0, 120)}`);
                 lastError = String(r.body).trim().slice(0, 120);
             }
-            const np = await this._confirmPlay(song, beforeSig, bad ? 5000 : 12000);
+            const confirmDefault = bad ? 5000 : 12000;
+            const confirmMs = Number(opts && opts.confirmTimeoutMs) > 0 ? Number(opts.confirmTimeoutMs) : confirmDefault;
+            const np = await this._confirmPlay(song, beforeSig, confirmMs);
             if (np) {
                 if ((c.tag === 'QQ等价' || c.tag === 'QQ页面')
                     && !np.playURL && String(np.source || '') === 'tencent') {
@@ -1864,7 +1923,9 @@ class MusicManager {
                     this.log(`⚠️ ${c.tag} 房间 np 已变化，但没有 playURL（QQ 需要登录），不算真正播放`);
                     continue;
                 }
+                const playedUrl = playedAudioUrlOf(np);
                 const actual = Object.assign({}, song);
+                if (playedUrl) actual._playedUrl = playedUrl;
                 if (fmTag) actual._tag = fmTag;
                 const tagTxt = ['网易外链', 'QQ页面', '分享页', 'QQ-320', 'QQ-匿名128k'].includes(c.tag) ? '' : `（${c.tag}）`;
                 this.log(`🎵 已点播: ${displayName}${actual._tag ? `（FM:${actual._tag}）` : ''}${tagTxt}`);
@@ -1872,7 +1933,13 @@ class MusicManager {
                 if (this._onShared) {
                     try { this._onShared(actual); } catch { }
                 }
-                return { ok: true, name: displayName, title: String(song.name || ''), artist: String(song.artist || '') };
+                return {
+                    ok: true, name: displayName,
+                    title: String(song.name || ''), artist: String(song.artist || ''),
+                    source: String(actual.source || song.source || ''),
+                    id: actual.id == null ? '' : String(actual.id),
+                    playedUrl
+                };
             }
             if (bad) continue;
             const st = this._lastConfirmStats || { ok: 0, fail: 0 };
@@ -1885,6 +1952,136 @@ class MusicManager {
             }
         }
         return { ok: false, error: lastError || 'DRRR 未接受点播（可能版权受限）' };
+    }
+
+    // ---------- 收藏 / 播放历史重播（只信任歌名+歌手，lastUrl 仅快速缓存） ----------
+    async _probeReplayUrl(url) {
+        return probeReplayUrl(url, REPLAY_URL_PROBE_TIMEOUT_MS);
+    }
+
+    /**
+     * 收藏/历史条目重播：
+     *   0) lastUrl 快路（仅 directMode 开启且缓存未超过 TTL）：带总超时的 Range 探测 → 通过后仍由 _playCandidates + np 确认；
+     *   1) 有网易/QQ 的 source+id 匹配提示：按 ID 重新解析音源（最准，不走搜索）；
+     *   2) 兜底按「歌名+歌手」重新搜索网易（再 QQ），严格过滤同名/同歌手/同版本后走原有音源链；
+     * 任何失败都回退下一步，绝不把旧链接当成唯一依据，也不会播放不匹配的候选。
+     * 返回值额外带 via ('cache'|'id'|'search')、playedUrl、source、id 供账号层刷新条目缓存。
+     */
+    async replayLibrarySong(raw) {
+        if (this.isSending) return { ok: false, error: '上一首歌还在处理中，稍候' };
+        if (!this.client.room) return { ok: false, error: '不在房间里' };
+        const entry = normalizeLibraryEntry(raw);
+        if (!entry) return { ok: false, error: '缺少歌曲信息' };
+        this.isSending = true;
+        try {
+            let lastError = '';
+            let cacheDead = false;
+            let cacheStale = false;
+            const now = Date.now();
+            if (entry.lastUrl) {
+                const lastAt = Number(entry.lastUrlAt) || 0;
+                const tooOld = lastAt > 0 && now - lastAt > REPLAY_URL_CACHE_TTL_MS;
+                if (!this._thirdPartyEnabled()) {
+                    // 第三方直链优先已关闭：不把可能由第三方解析出的旧直链绕过设置直接发出去，按 ID/搜索走官方链。
+                } else if (tooOld) {
+                    cacheStale = true;
+                    this.log(`⏭️ 旧播放地址缓存太久未确认（>${Math.round(REPLAY_URL_CACHE_TTL_MS / 3600000)}h），跳过探测直接重新找源：${entry.name} - ${entry.artist}`);
+                } else {
+                    const probe = await this._probeReplayUrl(entry.lastUrl);
+                    if (probe.ok) {
+                        this.log(`⚡ 旧播放地址仍可访问，先尝试快速重播：${entry.name} - ${entry.artist}`);
+                        const cachedSong = { name: entry.name, artist: entry.artist, source: entry.source || '', id: entry.id || '' };
+                        const r = await this._playCandidates(
+                            [{ url: entry.lastUrl, tag: '旧链接快播', song: cachedSong }],
+                            undefined,
+                            { confirmTimeoutMs: REPLAY_CACHE_CONFIRM_MS }
+                        );
+                        if (r.ok) return Object.assign({}, r, { via: 'cache', playedUrl: r.playedUrl || entry.lastUrl });
+                        cacheDead = true;
+                        lastError = r.error || lastError;
+                        this.log(`⚠️ 旧播放地址未生效（${r.error || '未知原因'}），改按 ID/歌名重新找源`);
+                    } else {
+                        cacheDead = true;
+                        this.log(`⏭️ 旧播放地址失效（${probe.reason || '不可用'}），改按 ID/歌名重新找源：${entry.name} - ${entry.artist}`);
+                    }
+                }
+            }
+
+            const hint = { name: entry.name, artist: entry.artist || '', source: entry.source || '', id: entry.id || '' };
+            if ((hint.source === 'netease' || hint.source === 'qqmusic') && hint.id) {
+                const r = await this._playInner(hint);
+                if (r && r.ok) return Object.assign({}, r, { via: 'id' });
+                lastError = (r && r.error) || lastError;
+            }
+
+            const sr = await this._replayByLibrarySearch(entry);
+            if (sr && sr.ok) return Object.assign({}, sr, { via: 'search' });
+            lastError = (sr && sr.error) || lastError;
+            return { ok: false, error: lastError || `「${entry.name}」没有找到可播放的来源`, cacheDead, cacheStale };
+        } catch (e) {
+            this.log(`⚠️ 收藏/历史重播异常（${entry.name}）：${String(e.message).slice(0, 100)}`);
+            return { ok: false, error: e.message };
+        } finally {
+            this.isSending = false;
+        }
+    }
+
+    // 按保存的「歌名+歌手」重新搜索：网易优先，严格同名/同歌手/同版本；网易没有或全部失败再搜 QQ 同名同歌手。
+    async _replayByLibrarySearch(entry) {
+        const name = String((entry && entry.name) || '').trim();
+        const artist = String((entry && entry.artist) || '').trim();
+        if (!name) return { ok: false, error: '缺少歌名' };
+        const query = cleanKeyword(`${name} ${artist}`.trim()) || name;
+        const wantsCoverQuery = wantsCover(query);
+        let lastError = '';
+
+        const nePool = [];
+        const neSeen = new Set();
+        const neLists = await Promise.all(variants(query).map(q => searchNetease(q, 0, SEARCH_LIMIT).catch(() => [])));
+        for (const list of neLists) {
+            for (const s of (list || [])) {
+                const id = String(s.id);
+                if (id && !neSeen.has(id)) { neSeen.add(id); nePool.push(s); }
+            }
+        }
+        if (nePool.length) {
+            try { await enrichSongs(nePool, { query, wantsCover: wantsCoverQuery }); } catch { /* 元数据失败照常按搜索结果匹配 */ }
+            const picks = [];
+            for (const x of rankSongs(nePool, query)) {
+                if (!filterLibrarySongMatches(entry, [x.song]).length) continue;
+                picks.push(x.song);
+                if (picks.length >= NET_EASE_MAX_TRIES) break;
+            }
+            for (const cand of picks) {
+                const r = await this._playInner(cand);
+                if (r && r.ok) return r;
+                lastError = (r && r.error) || lastError;
+            }
+        }
+
+        const qqPool = [];
+        const qqSeen = new Set();
+        const qqLists = await Promise.all(variants(query).map(q => searchQQ(q, 0, PAGE_SIZE).catch(() => [])));
+        for (const list of qqLists) {
+            for (const s of (list || [])) {
+                const id = String(s.id);
+                if (id && !qqSeen.has(id)) { qqSeen.add(id); qqPool.push(s); }
+            }
+        }
+        if (qqPool.length) {
+            const picksQQ = [];
+            for (const x of rankSongs(qqPool, query)) {
+                if (!filterLibrarySongMatches(entry, [x.song]).length) continue;
+                picksQQ.push(x.song);
+                if (picksQQ.length >= QQ_MAX_TRIES) break;
+            }
+            for (const cand of picksQQ) {
+                const r = await this._playInner(cand);
+                if (r && r.ok) return r;
+                lastError = (r && r.error) || lastError;
+            }
+        }
+        return { ok: false, error: lastError || `没有找到「${name}${artist ? ' - ' + artist : ''}」的同名同歌手可播放版本` };
     }
 
     async _currentNp() {
@@ -1957,7 +2154,7 @@ class MusicManager {
             source: song.source || 'netease', fee: Number(song.fee) || 0,
             duration: Number(song.duration) || 0
         };
-        if (!this.fm.enabled) return;
+        if (!this.fm.enabled || !this.fmRoamAllowed) return;
 
         this.fm.seed = Object.assign({}, this.lastPlayed);
         this.fm.failCount = 0;
@@ -1977,13 +2174,13 @@ class MusicManager {
 
     _schedule(ms) {
         if (this.fm.timer) clearTimeout(this.fm.timer);
-        if (!this.fm.enabled) return;
+        if (!this.fm.enabled || !this.fmRoamAllowed) return;
         this.fm.timer = setTimeout(() => { this._fmNext().catch(() => { }); }, ms + 8000);
         if (this.fm.timer.unref) this.fm.timer.unref();
     }
 
     async _fmNext() {
-        if (!this.fm.enabled || !this.fm.seed || !this.client.room) return;
+        if (!this.fm.enabled || !this.fmRoamAllowed || !this.fm.seed || !this.client.room) return;
         const next = await getFmNextSong(this.fm.seed, this.fm.playedHistory);
         if (!this.fm.enabled) return;
         if (!next) {
@@ -2011,6 +2208,10 @@ class MusicManager {
     }
 
     async startFm(byName, opts = {}) {
+        if (!this.fmRoamAllowed) {
+            this.log('📻 FM 漫游总开关未开启，忽略开启请求');
+            return false;
+        }
         if (this.albumQ) await this.stopAlbum(null, 'FM 漫游接管');
         this.fm.enabled = true;
         this.fm.playedHistory = [];
@@ -2026,6 +2227,7 @@ class MusicManager {
         }
         if (this.fm.seed && this.fm.seed.duration > 0) this._schedule(this.fm.seed.duration * 1000);
         this.emit('state');
+        return true;
     }
 
     async stopFm(byName, reason, opts = {}) {
@@ -2300,6 +2502,11 @@ class MusicManager {
             return true;
         }
         if (hit.id === 'fm-start') {
+            if (!this.fmRoamAllowed) {
+                this.log(`🚫 FM 漫游总开关未开启，忽略 ${from || '未知用户'} 的开启请求`);
+                await this._sendCommandFailure('fm-start', talk, '');
+                return true;
+            }
             const custom = this._commandReplyText('fm-start', talk);
             try {
                 await this.startFm(from, { suppressReply: !!custom });
@@ -2615,5 +2822,7 @@ module.exports = {
     findNeteaseByArtist, enrichSongs, fetchSongDetails,
     buildArtistIndex, candidateKey, artistContains, songPop,
     nameConsistent, artistConsistent, versionConsistent,
-    getNeteaseDuration, getFmNextSong, normText, baseName
+    getNeteaseDuration, getFmNextSong, normText, baseName,
+    filterLibrarySongMatches, probeReplayUrl, playedAudioUrlOf,
+    REPLAY_URL_CACHE_TTL_MS, REPLAY_URL_PROBE_TIMEOUT_MS, REPLAY_CACHE_CONFIRM_MS
 };

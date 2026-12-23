@@ -66,6 +66,7 @@
 
                 <div id="npBar" aria-label="音乐同步听">
                     <span class="nplabel"><span class="np-note">♪</span><span class="np-label-text"> 同步听</span></span>
+                    <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐">🔓 锁定当前房间</button>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
                     <span id="npRoomNow" class="np-room-now" hidden><span class="np-room-label">当前房间：</span><span id="npRoomNowTitle" class="np-room-title"></span></span>
@@ -160,10 +161,11 @@
             <label title="全局同步听：关闭后，所有账号和房间都不进行自动同步播放，仍可在底部同步听栏手动播放"><input type="checkbox" id="m-sync-listen" checked> 同步听（全局）</label>
             <label title="聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌"><input type="checkbox" id="m-autoplay"> 聊天自动点歌</label>
             <label title="第三方直链优先：开启后先请求 .icu、GD Studio 等第三方直链，失败再回退同曲的官方网易链接，最后才用 QQ；关闭后不请求第三方音源直链，只走官方链接，会员歌可能只能试听"><input type="checkbox" id="m-direct" checked> 第三方直链优先</label>
+            <label title="FM 漫游总开关：默认关闭；开启后才允许通过面板按钮或聊天指令「/FM漫游」启动 FM 漫游；关闭时会立即结束正在进行的 FM 漫游"><input type="checkbox" id="m-fm-roam"> FM 漫游总开关</label>
         </div>
-        <div class="hint">同步听：关闭后所有账号和房间都不进行自动同步播放。聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌；选歌优先网易云和原唱，网易没有可播版本才用 QQ。第三方直链优先：开启后先走第三方直链，失败再回退官方链接；关闭后只走官方链接，会员歌可能只能试听。</div>
+        <div class="hint">同步听：关闭后所有账号和房间都不进行自动同步播放。聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌；选歌优先网易云和原唱，网易没有可播版本才用 QQ。第三方直链优先：开启后先走第三方直链，失败再回退官方链接；关闭后只走官方链接，会员歌可能只能试听。FM 漫游总开关：默认关闭，开启后才允许使用 FM 漫游（按钮和聊天指令均生效）。</div>
         <button id="btnFm" class="fm-btn off" style="width:100%; padding:9px;">📻 FM漫游</button>
-        <div class="hint fm-hint">播完一首自动推相似歌曲；房间里发「/FM漫游」开启、「/FM结束」停止（所有人可用）。</div>
+        <div class="hint fm-hint">FM 漫游总开关默认关闭；开启后，点上方按钮或房间里发「/FM漫游」开启、发「/FM结束」停止（所有人可用）。播完一首自动推相似歌曲。</div>
         <div class="music-tabs" role="tablist" aria-label="音乐库">
             <button type="button" class="music-tab active" data-music-tab="search">搜索</button>
             <button type="button" class="music-tab" data-music-tab="fav">⭐ 收藏</button>
@@ -185,6 +187,7 @@
             <div class="hint" id="musicHistoryHint">还没有播放记录。</div>
             <div id="musicHistoryList" class="music-lib"></div>
         </div>
+        <div class="hint" id="musicLibraryHint" style="margin-top:8px;">收藏和历史只保存歌名与歌手，重新点播时会重新找源并确认播放；会先尝试上次仍可用的播放地址，失效后再搜索。搜歌可能找不回完全同一个版本，不在网易/QQ 曲库里的外部直链音频也可能无法重播。</div>
     </div>
 </div>
 
@@ -224,6 +227,39 @@
             </div>
             <div id="fontList" class="font-list"></div>
             <div class="font-preview" id="fontPreview">Denpara · 字体预览：你好，欢迎来到房间！Aa Bb Cc 123</div>
+
+            <div class="sec-title" style="margin-top:14px;">局域网分享</div>
+            <div class="field">
+                <label class="host-opt-chk" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+                    <input type="checkbox" id="lanShareEnabled">
+                    <span>开启局域网分享（同一 Wi-Fi 的手机可访问；默认关闭）</span>
+                </label>
+            </div>
+            <div id="lanShareFields" style="display:none; flex-direction:column; gap:8px;">
+                <div class="field row2">
+                    <div>
+                        <label>分享端口</label>
+                        <input type="number" id="lanSharePort" min="1024" max="65535" step="1" placeholder="8787">
+                    </div>
+                    <div>
+                        <label class="host-opt-chk" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin-top:6px;">
+                            <input type="checkbox" id="lanShareRequirePassword">
+                            <span>访问需要密码</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="field" id="lanSharePasswordField">
+                    <label>访问密码（手机首次进入需输入；留空 = 保持已设密码）</label>
+                    <input type="password" id="lanSharePassword" autocomplete="new-password" placeholder="设置或修改访问密码">
+                </div>
+                <div class="row-inline">
+                    <button id="btnApplyLanShare">应用分享设置</button>
+                    <span class="spacer"></span>
+                    <span class="hint" id="lanShareState"></span>
+                </div>
+                <div class="hint" id="lanShareInfo"></div>
+            </div>
+
             <div class="row-inline" style="margin-top:10px;">
                 <button id="btnResetAppearance">恢复默认外观</button>
                 <span class="spacer"></span>
@@ -263,6 +299,18 @@
 <!-- 右键菜单 / 弹出菜单 -->
 <div id="ctxMenu" class="ctx-menu" style="display:none;"></div>
 <div id="mentionPopup" class="mention-popup" role="listbox" aria-label="@ 房间成员" style="display:none;"></div>
+<div id="npLockPopover" class="np-lock-popover" role="dialog" aria-modal="false" aria-labelledby="npLockPopoverTitle" hidden>
+    <div class="np-lock-pop-head">
+        <span id="npLockPopoverTitle">🔒 已锁定房间</span>
+        <button id="npLockPopoverClose" type="button" class="np-lock-pop-close" aria-label="关闭房间锁定信息" title="关闭">×</button>
+    </div>
+    <div id="npLockPopoverName" class="np-lock-pop-name"></div>
+    <div id="npLockPopoverStatus" class="np-lock-pop-status" role="status"></div>
+    <div class="np-lock-pop-actions">
+        <button id="npLockPopoverUnlock" type="button" class="np-lock-pop-unlock">解除锁定</button>
+        <span class="np-lock-pop-note">解除后保持当前播放，不会自动改听</span>
+    </div>
+</div>
 <div id="toast" class="toast" style="display:none;"></div>
 
 <!-- 客户端内部对话框（替代浏览器原生 confirm / prompt） -->

@@ -9,7 +9,8 @@ const path = require('path');
 const { DrrrClient } = require('./drrr');
 const { DrrrSocket } = require('./conn');
 const { AIBrain } = require('./ai');
-const { MusicManager } = require('./music');
+const { MusicManager, fetchSongDetails } = require('./music');
+const { normalizeLibraryEntry, librarySongKey, normalizeMusicLibrary, mergeLibraryEntry, libraryArtistText } = require('./music-library');
 const { PresenceDeduper } = require('./presence');
 const { BanList } = require('./banlist');
 const { normalizeTalk, formatLogMessage, rawLogMessage, buildDisplayMessage } = require('./talk');
@@ -46,6 +47,10 @@ const SELF_VISIBLE_EVENT_TYPES = new Set(['new-host', 'leave', 'timeout', 'kick'
 const OPTIMISTIC_SELF_ID_RE = /^self-(me-)?\d+-/;
 const OPTIMISTIC_ECHO_WINDOW_MS = 120000;   // 服务器回显最多晚于本地乐观记录 2 分钟
 const OPTIMISTIC_ECHO_SKEW_MS = 5000;       // 允许本地/服务器时钟小偏差
+// 房间 np：实时音乐事件提前触发一次刷新时的合并窗口；成功轮询后约每 1.5 秒至多广播一次轻量心跳，
+// 让未查看的账号也能获知“这个 np 刚被后端观察过”的新鲜度，而不必每轮都重推完整账号列表。
+const NP_EVENT_REFRESH_DELAY_MS = 300;
+const ROOM_NP_HEARTBEAT_MS = 1500;
 function isOptimisticSelfEntry(l) {
     return !!(l && l.self === true && OPTIMISTIC_SELF_ID_RE.test(String(l.id || '')));
 }
@@ -139,13 +144,9 @@ function npTimeOf(np) {
     return np && typeof np === 'object' ? (Number(np.time) || 0) : 0;
 }
 
-/** 收藏/播放历史去重键 */
+/** 收藏/播放历史去重键：只按「歌名+歌手」身份（与前端 musicKeyOf 对应；source/id 不再是身份）。 */
 function musicEntryKey(song) {
-    if (!song || typeof song !== 'object') return '';
-    const id = String(song.id || '').trim();
-    const src = String(song.source || '').trim().toLowerCase();
-    if (id) return `${src}:${id}`;
-    return `${src}:${normMusicName(song.name)}:${normMusicName(song.artist)}`;
+    return librarySongKey(song);
 }
 
 function copyIfMissing(src, dst) {
@@ -330,11 +331,22 @@ class AccountRuntime {
         this.dailyLogs = Array.isArray(extra.dailyLogs) ? extra.dailyLogs : [];
         this.aiDiaries = Array.isArray(extra.aiDiaries) ? extra.aiDiaries : [];
         this.colorBook = new NameColors(path.join(this.dataDir, 'colors.json'));
-        // 音乐收藏夹 / 播放历史（每账号独立，持久化）
-        const favRaw = loadJSONFile(path.join(this.dataDir, 'music-favorites.json'), []);
-        this.musicFavorites = Array.isArray(favRaw) ? favRaw.filter(x => x && (x.id || x.name)) : [];
-        const hisRaw = loadJSONFile(path.join(this.dataDir, 'music-history.json'), []);
-        this.musicHistory = Array.isArray(hisRaw) ? hisRaw.filter(x => x && (x.id || x.name)) : [];
+        // 音乐收藏夹 / 播放历史（每账号独立，持久化）。加载时迁移旧字段：只信任「歌名+歌手」身份，
+        // source/id 只作网易/QQ 匹配提示，lastUrl 只作带时效的可播缓存；旧 direct/onHistory 双写记录在此合并。
+        const favPath = path.join(this.dataDir, 'music-favorites.json');
+        const favRaw = loadJSONFile(favPath, []);
+        const favNorm = normalizeMusicLibrary(favRaw).slice(0, 200);
+        if (JSON.stringify(favRaw) !== JSON.stringify(favNorm)) {
+            try { saveJSONFile(favPath, favNorm); } catch { /* 迁移写回失败不阻止加载规范化后的内存数据 */ }
+        }
+        this.musicFavorites = favNorm;
+        const hisPath = path.join(this.dataDir, 'music-history.json');
+        const hisRaw = loadJSONFile(hisPath, []);
+        const hisNorm = normalizeMusicLibrary(hisRaw).slice(0, 200);
+        if (JSON.stringify(hisRaw) !== JSON.stringify(hisNorm)) {
+            try { saveJSONFile(hisPath, hisNorm); } catch { /* 同上 */ }
+        }
+        this.musicHistory = hisNorm;
         this._lastNpHistoryKey = '';
 
         // ---------- 轮询/连接状态 ----------
@@ -465,6 +477,10 @@ class AccountRuntime {
         this._suppressAutoJoin = false;
         this.lastStateSig = '';
         this.lastNpSig = '';
+        this.npObservedAt = 0;           // 最近一次成功轮询确认当前 np（含空/已结束的旧 np）的时间；失败不刷新
+        this.npVersion = 0;              // 本运行时的 np 观察版本：换房或 np 签名变化时递增
+        this._lastNpRoomId = '';         // 上次成功观察 np 的房间，用于换房/重进后强制发一次新快照
+        this._npRefreshTimer = null;     // 音乐事件触发的即时刷新定时器（合并短时间内的重复事件）
         this._roomMetaRev = 0;          // 房间资料（房名/简介/人数等）本地确认版本，用于丢弃并发轮询拿回的旧快照
         this._lastRoomMetaPatch = {};   // 最近一次本地确认/事件带来的房间资料变化
 
@@ -998,28 +1014,33 @@ class AccountRuntime {
         });
     }
 
-    /** 记录一次播放（来自本账号点歌成功，或房间 np 变化） */
+    /**
+     * 记录一次播放（来自本账号点歌成功，或房间 np 变化）。
+     * 只把 name/artist 当身份；source/id 仅网易/QQ 有效 ID 才存为匹配提示，lastUrl 只存本次确认播放到的地址缓存。
+     * 自己点歌成功(_onPlayed)与轮询 np(_recordNpHistory)会先后记录同一首歌；统一键后只保留一条并合并最完整的提示。
+     */
     _recordMusicPlay(song) {
         if (!song || typeof song !== 'object') return;
-        const entry = {
-            id: String(song.id == null ? '' : song.id).trim(),
-            name: String(song.name || '').trim(),
-            artist: String(song.artist || '').trim(),
-            source: String(song.source || '').trim(),
-            duration: Number(song.duration) || 0,
-            fee: Number(song.fee) || 0,
-            shareURL: String(song.shareURL || '').trim(),
-            url: String(song.url || song.playURL || '').trim(),
-            at: Date.now()
-        };
-        if (!entry.id && !entry.name) return;
-        const key = musicEntryKey(entry);
+        const now = Date.now();
+        const raw = Object.assign({}, song, {
+            at: now,
+            artist: (song.artist != null && song.artist !== '')
+                ? song.artist
+                : (song.artists != null ? song.artists : (song.ar != null ? song.ar : song.artist)),
+            lastUrl: song._playedUrl || song.lastUrl || song.playURL || song.url || '',
+            lastUrlAt: now
+        });
+        const entry = normalizeLibraryEntry(raw);
+        if (!entry) return;
+        entry.at = now;
+        if (entry.lastUrl) entry.lastUrlAt = now;
+        const key = librarySongKey(entry);
         const last = this.musicHistory[0];
-        if (last && musicEntryKey(last) === key && entry.at - (Number(last.at) || 0) < 120000) {
-            last.at = entry.at;
-            if (entry.url) last.url = entry.url;
-            if (entry.shareURL) last.shareURL = entry.shareURL;
+        if (last && librarySongKey(last) === key && now - (Number(last.at) || 0) < 120000) {
+            last.at = now;
+            mergeLibraryEntry(last, entry);
             saveJSONFile(path.join(this.dataDir, 'music-history.json'), this.musicHistory);
+            this.pushState();
             return;
         }
         this.musicHistory.unshift(entry);
@@ -1028,40 +1049,18 @@ class AccountRuntime {
         this.pushState();
     }
 
-    /** 房间 np 变化时记录（别人点的歌也能进历史） */
+    /** 房间 np 变化时记录（别人点的歌也能进历史）；np 形状（info.artists / 「歌名 - 歌手」/ source / id）统一交给归一化。 */
     _recordNpHistory(np) {
         if (!np || typeof np !== 'object') return;
-        const name = String(np.name || np.song || np.title || '').trim();
-        if (!name && !np.id) return;
-        const raw = np.artists ?? np.artist ?? np.ar ?? '';
-        const artist = Array.isArray(raw)
-            ? raw.map(a => (typeof a === 'string' ? a : (a && (a.name || a.nickname)) || '')).filter(Boolean).join(' / ')
-            : String((raw && typeof raw === 'object' ? (raw.name || raw.nickname) : raw) || '').trim();
-        const urls = [np.source, np.playURL, np.url, np.shareURL].filter(Boolean).join(' ');
-        let source = String(np.source || '').trim();
-        if (!source) source = /music\.163|163cn|netease/i.test(urls) ? 'netease' : (/qq|tencent/i.test(urls) ? 'qqmusic' : '');
-        this._recordMusicPlay({
-            id: np.id, name, artist, source,
-            duration: np.duration,
-            shareURL: np.shareURL || np.url || '',
-            url: np.playURL || np.url || ''
-        });
+        this._recordMusicPlay(np);
     }
 
     addMusicFavorite(song) {
         if (!song || typeof song !== 'object') return { ok: false, error: '歌曲信息为空' };
-        const entry = {
-            id: String(song.id == null ? '' : song.id).trim(),
-            name: String(song.name || '').trim(),
-            artist: String(song.artist || '').trim(),
-            source: String(song.source || '').trim(),
-            duration: Number(song.duration) || 0,
-            fee: Number(song.fee) || 0,
-            shareURL: String(song.shareURL || '').trim(),
-            url: String(song.url || song.playURL || '').trim(),
-            at: Date.now()
-        };
-        if (!entry.id && !entry.name) return { ok: false, error: '歌曲信息为空' };
+        const now = Date.now();
+        const entry = normalizeLibraryEntry(Object.assign({}, song, { at: now }));
+        if (!entry) return { ok: false, error: '歌曲信息为空' };
+        entry.at = now;
         const key = musicEntryKey(entry);
         const hit = this.musicFavorites.findIndex(x => musicEntryKey(x) === key);
         if (hit >= 0) this.musicFavorites.splice(hit, 1);
@@ -1073,14 +1072,112 @@ class AccountRuntime {
     }
 
     removeMusicFavorite(song) {
-        const key = musicEntryKey(song);
+        const entry = normalizeLibraryEntry(song);
+        const key = entry ? musicEntryKey(entry) : '';
         const before = this.musicFavorites.length;
-        this.musicFavorites = this.musicFavorites.filter(x => musicEntryKey(x) !== key);
+        this.musicFavorites = key ? this.musicFavorites.filter(x => musicEntryKey(x) !== key) : this.musicFavorites;
         if (this.musicFavorites.length !== before) {
             saveJSONFile(path.join(this.dataDir, 'music-favorites.json'), this.musicFavorites);
             this.pushState();
         }
         return { ok: true, favorites: this.musicFavorites };
+    }
+
+    /**
+     * 收藏/历史行点播：交给 MusicManager 先试旧链接缓存、再按 ID/歌名+歌手重新找源，
+     * 成功后把实际匹配到的 canonical 歌名/歌手、网易/QQ 提示与本次可播地址写回同键条目（收藏和历史都更新）；
+     * 若旧链接被证实失效/缓存过期且最终重播失败，只移除 lastUrl 缓存，保留歌名/歌手与 ID 提示。
+     */
+    async replayMusic(song) {
+        const entry = normalizeLibraryEntry(song);
+        if (!entry) return { ok: false, error: '缺少歌曲信息' };
+        const r = await this.music.replayLibrarySong(entry);
+        const key = librarySongKey(entry);
+        const now = Date.now();
+        let changed = false;
+        const apply = (arr) => {
+            for (const it of arr) {
+                if (librarySongKey(it) !== key) continue;
+                if (r && r.ok) {
+                    const before = JSON.stringify(it);
+                    const title = String(r.title || '').trim();
+                    const artist = String(r.artist || '').trim();
+                    if (title) it.name = title;
+                    if (artist) it.artist = artist;
+                    if ((r.source === 'netease' || r.source === 'qqmusic') && r.id) {
+                        it.source = r.source;
+                        it.id = String(r.id);
+                    }
+                    if (r.playedUrl) {
+                        it.lastUrl = r.playedUrl;
+                        it.lastUrlAt = now;
+                    }
+                    if (JSON.stringify(it) !== before) changed = true;
+                } else if (r && (r.cacheDead || r.cacheStale)) {
+                    if (it.lastUrl || it.lastUrlAt) {
+                        delete it.lastUrl;
+                        delete it.lastUrlAt;
+                        changed = true;
+                    }
+                }
+            }
+        };
+        apply(this.musicFavorites);
+        apply(this.musicHistory);
+        // 重播成功时 _onPlayed 可能已按 canonical 歌名写了一条新历史，这里归一化去重并保留最完整提示。
+        if (changed || (r && r.ok)) {
+            const nf = normalizeMusicLibrary(this.musicFavorites);
+            const nh = normalizeMusicLibrary(this.musicHistory);
+            if (JSON.stringify(nf) !== JSON.stringify(this.musicFavorites)) { this.musicFavorites = nf; changed = true; }
+            if (JSON.stringify(nh) !== JSON.stringify(this.musicHistory)) { this.musicHistory = nh; changed = true; }
+        }
+        if (changed || (r && r.ok)) {
+            try { saveJSONFile(path.join(this.dataDir, 'music-favorites.json'), this.musicFavorites); } catch { /* 忽略单次保存失败 */ }
+            try { saveJSONFile(path.join(this.dataDir, 'music-history.json'), this.musicHistory); } catch { /* 同上 */ }
+            try { this.pushState(); } catch { /* 忽略 */ }
+        }
+        return r;
+    }
+
+    /**
+     * 旧网易 np 历史迁移时可能拿不到歌手（旧数据只有网易 ID 没存 info.artists）。
+     * 按 source/id 批量查询一次网易详情补全 name/artist 并写回；失败静默，不影响重播（仍可直接按 ID 解析）。
+     * loader 默认用 fetchSongDetails（批量 /song/detail），测试可注入假实现，不联网。
+     */
+    async hydrateLibraryArtists(loader = fetchSongDetails) {
+        const ids = [];
+        for (const arr of [this.musicFavorites, this.musicHistory]) {
+            for (const e of arr) {
+                if (!e.artist && e.source === 'netease' && e.id) ids.push(String(e.id));
+            }
+        }
+        const uniq = [...new Set(ids)];
+        if (!uniq.length) return 0;
+        let details;
+        try { details = await loader(uniq); } catch { return 0; }
+        if (!details || typeof details.get !== 'function') return 0;
+        let changed = 0;
+        for (const arr of [this.musicFavorites, this.musicHistory]) {
+            for (const e of arr) {
+                if (e.artist || e.source !== 'netease' || !e.id) continue;
+                const d = details.get(String(e.id));
+                if (!d) continue;
+                const artist = libraryArtistText(d.ar || d.artists || '');
+                const name = String(d.name || '').trim();
+                if (!artist) continue;
+                if (name) e.name = name;
+                e.artist = artist;
+                changed++;
+            }
+        }
+        if (changed) {
+            this.musicFavorites = normalizeMusicLibrary(this.musicFavorites);
+            this.musicHistory = normalizeMusicLibrary(this.musicHistory);
+            try { saveJSONFile(path.join(this.dataDir, 'music-favorites.json'), this.musicFavorites); } catch { /* 忽略 */ }
+            try { saveJSONFile(path.join(this.dataDir, 'music-history.json'), this.musicHistory); } catch { /* 忽略 */ }
+            try { this.pushState(); } catch { /* 忽略 */ }
+        }
+        return changed;
     }
 
     toTalk(t) {
@@ -1180,6 +1277,22 @@ class AccountRuntime {
         return newest;
     }
 
+    /**
+     * 实时连接收到音乐变化后，不干等下一轮定时轮询：延迟一小会儿（由管理器按房间合并）再唤醒本账号主循环。
+     * 只提前 pollOnce，不直接拿 socket 的 talk.music 当房间 np，也不绕过正常轮询的错误/限速处理。
+     */
+    requestNpRefreshSoon(delayMs = NP_EVENT_REFRESH_DELAY_MS) {
+        if (this.stopped || (this.mode !== 'online' && this.mode !== 'half') || !this.client.room) return false;
+        if (this._npRefreshTimer) return true;
+        this._npRefreshTimer = setTimeout(() => {
+            this._npRefreshTimer = null;
+            if (this.stopped || (this.mode !== 'online' && this.mode !== 'half') || !this.client.room) return;
+            this._wakeLoop();
+        }, Math.max(0, Number(delayMs) || 0));
+        if (this._npRefreshTimer && typeof this._npRefreshTimer.unref === 'function') this._npRefreshTimer.unref();
+        return true;
+    }
+
     // ---------------- 可唤醒的等待 ----------------
     _wakeLoop() {
         if (this._wake) { const fn = this._wake; this._wake = null; fn(); }
@@ -1207,6 +1320,18 @@ class AccountRuntime {
     start() {
         if (this._loopStarted || this.stopped) return;
         this._loopStarted = true;
+        // 旧版 np 历史可能只有网易 ID 没歌手：启动后闲时按 ID 批量补全一次（失败静默，不阻塞主循环）。
+        if (!this._libraryHydrationStarted) {
+            const need = [...this.musicFavorites, ...this.musicHistory].some(e => !e.artist && e.source === 'netease' && e.id);
+            if (need) {
+                this._libraryHydrationStarted = true;
+                this._libraryHydrationTimer = setTimeout(() => {
+                    this._libraryHydrationTimer = null;
+                    this.hydrateLibraryArtists().catch(() => { });
+                }, 1500);
+                if (this._libraryHydrationTimer.unref) this._libraryHydrationTimer.unref();
+            }
+        }
         this._loopPromise = this._runLoop().catch(e => {
             this._logLine(`❌ 账号主循环异常退出: ${e && e.message || e}`);
         });
@@ -1214,6 +1339,8 @@ class AccountRuntime {
 
     stop() {
         this.stopped = true;
+        if (this._libraryHydrationTimer) { clearTimeout(this._libraryHydrationTimer); this._libraryHydrationTimer = null; }
+        if (this._npRefreshTimer) { clearTimeout(this._npRefreshTimer); this._npRefreshTimer = null; }
         this._wakeLoop();
         try { this.socket.stop(); } catch { }
         try { this.client.saveSession(true); } catch { }
@@ -1226,6 +1353,7 @@ class AccountRuntime {
     requestRelogin(reason = '') {
         if (reason) this.ai.logLine(reason);
         this.client.room = null;
+        this._lastNpRoomId = '';
         this.client.sessionValid = false;
         this.joinAttemptedOnce = false;
         this.lastJoinAttempt = 0;
@@ -1337,6 +1465,7 @@ class AccountRuntime {
             await this.client.leaveRoom();
             if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
             this.client.room = null;
+            this._lastNpRoomId = '';
             this.needTalkBaseline = true;
             this.pollState.inRoom = false;
             this.lastUsers = null;
@@ -1363,6 +1492,7 @@ class AccountRuntime {
         } catch { /* 提示失败不影响离房 */ }
         if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
         this.client.room = null;
+        this._lastNpRoomId = '';
         this.needTalkBaseline = true;
         this.pollState.inRoom = false;
         this.lastUsers = null;
@@ -1901,6 +2031,17 @@ class AccountRuntime {
             this._bufferLiveTalk(t);
             return;
         }
+        // DRRR 的实时连接通常比下一次轮询更早送来新歌事件。只把 music 当作“该刷新 np 了”的信号：
+        // 由管理器按房间合并后唤醒一个在线/半静默账号立即 pollOnce，再由正常轮询结果决定 np 是否真的变化。
+        if (t && t.type === 'music') {
+            const room = this.client.room;
+            const rid = room ? String(this.roomKey(room) || '') : '';
+            if (rid && this.manager && typeof this.manager.requestRoomNpRefresh === 'function') {
+                this.manager.requestRoomNpRefresh(rid, this.id);
+            } else if (rid) {
+                this.requestNpRefreshSoon();
+            }
+        }
         this.processTalk(t, this.client.room);
     }
 
@@ -1959,6 +2100,7 @@ class AccountRuntime {
             try { this.socket.stop(); } catch { }
             this.socketStartedRoomId = null;
             this.client.room = null;
+            this._lastNpRoomId = '';
             this.needTalkBaseline = true;
             this.lastUsers = null;
             this.presence.clear();
@@ -2016,12 +2158,16 @@ class AccountRuntime {
         this.pollState.inRoom = !!room;
         if (!room) {
             this.pollState.status = 'yellow';
+            this._lastNpRoomId = '';
             // 不在房间时停止实时连接
             if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
             return; // 不在房间（被踢/离开/还没进）
         }
         if (this.mode !== 'online' && this.mode !== 'half') return;
         this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
+        // 成功拿到房间快照就说明本轮 np（包括暂时为空或服务器保留的已结束旧 np）刚被观察过。
+        // npObservedAt 是“后端确认时间”，不是歌曲开始时间；网络/520 失败时不会走到这里，因此会自动变旧。
+        this.npObservedAt = Date.now();
 
         const roomId = this.roomKey(room);
         // 轮询发现已处于另一个房间（如被换房/房间重建）：切换记录分桶并插入醒目的房间分隔
@@ -2134,15 +2280,25 @@ class AccountRuntime {
             this.pushState();
         }
 
-        // NP 变化：同步广播账号列表（带 np），并校准同房间其它账号的 np，避免不同账号歌曲不同步
+        // NP 变化：校准同房间其它账号，再发轻量房间 np 事件（带新鲜度心跳）与账号列表。
         const npNow = room.np || room.music || null;
         const npSig = npSigOf(npNow);
-        if (npSig !== this.lastNpSig) {
+        const npRid = String(this.colorRoomId(room) || roomId || '');
+        const npChanged = npSig !== this.lastNpSig;
+        const npRoomChanged = !this._lastNpRoomId || this._lastNpRoomId !== npRid;
+        if (npChanged || npRoomChanged) {
             this.lastNpSig = npSig;
-            if (npNow) this._recordNpHistory(npNow);
-            const rid = this.colorRoomId(room);
-            if (this.manager && rid) this.manager.syncRoomNp(rid);
-            if (this.manager) this.manager.accountsChanged();
+            this._lastNpRoomId = npRid;
+            this.npVersion = (Number(this.npVersion) || 0) + 1;
+            if (npChanged && npNow) this._recordNpHistory(npNow);
+            if (npChanged && this.manager && npRid) this.manager.syncRoomNp(npRid);
+        }
+        if (this.manager) {
+            // 真正换歌/换房时 force 立即推；否则管理器按 ROOM_NP_HEARTBEAT_MS 节流推送仅含新鲜度的轻量心跳。
+            try { this.manager.publishRoomNp(npRid, { force: npChanged || npRoomChanged }); } catch { /* 广播失败不影响轮询 */ }
+            if (npChanged || npRoomChanged) {
+                try { this.manager.accountsChanged(); } catch { /* 忽略 */ }
+            }
         }
 
         // 维持实时连接（长连接在线判定 + 消息实时推送）
@@ -2285,6 +2441,7 @@ class AccountRuntime {
                 this.roomHtmlFailures = 0;
                 this.client.sessionValid = false;
                 this.client.room = null;
+                this._lastNpRoomId = '';
                 this.needTalkBaseline = true;
                 this.lastUsers = null;
                 this.presence.clear();
@@ -2294,6 +2451,7 @@ class AccountRuntime {
             // 登录会话过期/失效：DRRR 直接返回 401；以前只记为轮询失败不会重登，账号会一直 401（大厅也读不了）
             this.client.sessionValid = false;
             this.client.room = null;
+            this._lastNpRoomId = '';
             this.needTalkBaseline = true;
             this.lastUsers = null;
             this.presence.clear();
@@ -2605,6 +2763,8 @@ class AccountRuntime {
             type: this.type,
             label: this.label,
             mode: this.mode,
+            npObservedAt: Number(this.npObservedAt) || 0,
+            npVersion: Number(this.npVersion) || 0,
             profile,
             loggedIn: st.loggedIn,
             inRoom: !!room,
@@ -2628,8 +2788,11 @@ class AccountRuntime {
             music: {
                 autoPlay: this.music ? this.music.cfg.autoPlay !== false : true,
                 directMode: this.music ? this.music.cfg.directMode !== false : true,
+                fmRoam: this.music ? this.music.cfg.fmRoam === true : false,
                 fm: this.music ? this.music.fmStatus : { enabled: false, seed: null, played: 0 },
                 np: (room && (room.np || room.music)) || null,
+                npObservedAt: Number(this.npObservedAt) || 0,
+                npVersion: Number(this.npVersion) || 0,
                 favorites: this.musicFavorites.slice(0, 100),
                 history: this.musicHistory.slice(0, 100)
             },
@@ -2700,6 +2863,8 @@ class AccountManager {
         this.runtimes = new Map();
         this.musicShares = new Map();   // 跨账号点歌分享信息（用于补全歌名/歌手）
         this.panel = null;
+        this._roomNpPublished = new Map(); // 房间级轻量 np 广播节流：roomId -> { sig, at }
+        this._npRefreshTimers = new Map(); // 房间级实时音乐刷新合并：roomId -> timer
         this._loaded = false;
     }
 
@@ -2844,6 +3009,8 @@ class AccountManager {
                 avatarPalette: normalizeAvatarPalette(a.avatarPalette),
                 soundEffects: a.soundEffects !== false,
                 np: npRaw,
+                npObservedAt: rt ? (Number(rt.npObservedAt) || 0) : 0,
+                npVersion: rt ? (Number(rt.npVersion) || 0) : 0,
                 status: rt ? rt.pollState.status : 'gray'
             };
         });
@@ -2910,6 +3077,64 @@ class AccountManager {
         return { ok: true, soundEffects: cfg.soundEffects, accounts: this.listAccounts() };
     }
 
+    /**
+     * 实时音乐事件后的即时刷新：同一房间 300ms 内只唤醒一个可用账号，避免多个本地账号重复请求房间快照。
+     * 只负责提前唤醒既有主循环；pollOnce 的限速/错误/会话处理保持原样，正常轮询仍是兜底。
+     */
+    requestRoomNpRefresh(roomId, preferredAccountId) {
+        const rid = String(roomId || '');
+        if (!rid || this._npRefreshTimers.has(rid)) return !!rid;
+        const timer = setTimeout(() => {
+            this._npRefreshTimers.delete(rid);
+            const usable = rt => !!(rt && !rt.stopped && (rt.mode === 'online' || rt.mode === 'half') &&
+                rt.client && rt.client.room && String(rt.colorRoomId(rt.client.room) || '') === rid);
+            let chosen = this.runtimes.get(String(preferredAccountId || ''));
+            if (!usable(chosen)) chosen = Array.from(this.runtimes.values()).find(usable) || null;
+            if (chosen) chosen.requestNpRefreshSoon(0);
+        }, NP_EVENT_REFRESH_DELAY_MS);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+        this._npRefreshTimers.set(rid, timer);
+        return true;
+    }
+
+    /**
+     * 向所有主面板 SSE 推轻量 room-np：{roomId,roomName,np,observedAt,version}。
+     * 换歌/换房（force）立即发；同一 np 仅按 ROOM_NP_HEARTBEAT_MS 发新鲜度心跳，不重推整套账号列表。
+     * panel.broadcastAll 仍是原接口；没有连接或没有面板时仅计算节流记录。
+     */
+    publishRoomNp(roomId, opts = {}) {
+        const rid = String(roomId || '');
+        if (!rid) return null;
+        let bestRt = null;
+        for (const rt of this.runtimes.values()) {
+            if (!rt || rt.stopped || !(rt.mode === 'online' || rt.mode === 'half') || !rt.client || !rt.client.room) continue;
+            if (String(rt.colorRoomId(rt.client.room) || '') !== rid) continue;
+            if (!(Number(rt.npObservedAt) > 0)) continue;
+            if (!bestRt || Number(rt.npObservedAt) >= Number(bestRt.npObservedAt)) bestRt = rt;
+        }
+        if (!bestRt) return null;
+        const room = bestRt.client.room;
+        const np = room.np || room.music || null;
+        const sig = npSigOf(np);
+        const now = Date.now();
+        const last = this._roomNpPublished.get(rid);
+        const changed = !last || last.sig !== sig;
+        const heartbeatDue = !last || now - last.at >= ROOM_NP_HEARTBEAT_MS;
+        if (!opts.force && !changed && !heartbeatDue) return null;
+        const payload = {
+            roomId: rid,
+            roomName: String(room.name || ''),
+            np,
+            observedAt: Number(bestRt.npObservedAt) || 0,
+            version: Number(bestRt.npVersion) || 0
+        };
+        this._roomNpPublished.set(rid, { sig, at: now });
+        if (this.panel && typeof this.panel.broadcastAll === 'function') {
+            try { this.panel.broadcastAll('room-np', payload); } catch { /* 面板断开时忽略 */ }
+        }
+        return payload;
+    }
+
     /** 同房间多账号 np 校准：同房各账号轮询时间不同会短暂出现新旧歌曲不一致，
      *  这里取时间戳最新的 np 记录同步给同房间其它账号，保证状态与同步听都是同一首 */
     syncRoomNp(roomId) {
@@ -2918,6 +3143,7 @@ class AccountManager {
         const entries = [];
         let best = null;
         let bestTime = -1;
+        let bestRt = null;
         for (const rt of this.runtimes.values()) {
             if (!rt || !rt.client || !rt.client.room) continue;
             const room = rt.client.room;
@@ -2925,7 +3151,7 @@ class AccountManager {
             const np = room.np || room.music || null;
             entries.push({ rt, room, np });
             const t = npTimeOf(np);
-            if (np && (t > bestTime || (!best && t >= bestTime))) { best = np; bestTime = t; }
+            if (np && (t > bestTime || (!best && t >= bestTime))) { best = np; bestTime = t; bestRt = rt; }
         }
         if (!best) return;
         const bestSig = npSigOf(best);
@@ -2935,6 +3161,11 @@ class AccountManager {
             if (e.np && npTimeOf(e.np) > bestTime) continue;
             e.room.np = best;
             e.rt.lastNpSig = bestSig;
+            // 本地校准来的 np 沿用发现它的账号的观察时间；这是本地快照校准，不伪造一次新的后端观察。
+            if (bestRt) {
+                e.rt.npObservedAt = bestRt.npObservedAt;
+                e.rt.npVersion = bestRt.npVersion;
+            }
             try { e.rt.pushState(); } catch { /* 忽略 */ }
         }
     }
@@ -3057,11 +3288,14 @@ class AccountManager {
         for (const rt of this.runtimes.values()) {
             try { rt.stop(); } catch { }
         }
+        for (const timer of this._npRefreshTimers.values()) { try { clearTimeout(timer); } catch { /* 忽略 */ } }
+        this._npRefreshTimers.clear();
     }
 }
 
 module.exports = {
     AccountRuntime, AccountManager, mapLogEntry,
     isSyntheticChatLogEntry, sortChatLogSegments, mergeHistoryEntriesIntoChatLogs, normalizeChatLogHistoryOrder,
-    isOptimisticSelfEntry, dedupeOptimisticEchoes
+    isOptimisticSelfEntry, dedupeOptimisticEchoes,
+    normalizeMusicLibrary, musicEntryKey
 };

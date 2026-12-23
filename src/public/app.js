@@ -74,6 +74,7 @@ const S = {
     hostSaving: false,
     musicSongs: [],
     fmEnabled: false,
+    fmRoamEnabled: false,
     loungeRooms: [],
     dmTarget: null,          // 正在私聊的对象 { id, name }
     composeSaving: false,    // 发言模式按钮请求中，防连点串状态
@@ -458,6 +459,76 @@ function bindAppearance() {
     const cur = currentFontSettings();
     applyFontSettings(cur.family, cur.size, false);
 
+    // ---- 局域网分享（皮肤弹层内；默认关闭，勾选才展开） ----
+    function lanShareUiSyncPassword() {
+        const reqChk = $('lanShareRequirePassword');
+        const on = !reqChk || reqChk.checked;
+        const wrap = $('lanSharePasswordField');
+        const inp = $('lanSharePassword');
+        if (wrap) wrap.style.display = on ? '' : 'none';
+        if (inp) inp.disabled = !on;
+    }
+    function lanShareUiSetExpanded(on) {
+        const box = $('lanShareFields');
+        if (box) box.style.display = on ? 'flex' : 'none';
+        lanShareUiSyncPassword();
+    }
+    function lanShareRenderStatus(st, opts2) {
+        if (!st || typeof st !== 'object') return;
+        const fill = !!(opts2 && opts2.fillInputs);
+        if (fill) {
+            if ($('lanShareEnabled')) $('lanShareEnabled').checked = st.enabled === true;
+            if ($('lanSharePort')) $('lanSharePort').value = String(st.port || 8787);
+            if ($('lanShareRequirePassword')) $('lanShareRequirePassword').checked = st.requirePassword !== false;
+            if ($('lanSharePassword')) $('lanSharePassword').value = '';
+            lanShareUiSetExpanded(st.enabled === true);
+        }
+        const stateEl = $('lanShareState');
+        if (stateEl) stateEl.textContent = st.error ? ('⚠️ ' + st.error) : (st.running ? '✅ 分享中' : (st.enabled ? '' : '未开启'));
+        const infoEl = $('lanShareInfo');
+        if (infoEl) {
+            if (st.running && st.url) {
+                const n = st.sessions ? st.sessions.length : 0;
+                const extra = st.requirePassword ? '手机首次进入需输入访问密码' : '当前未设密码：同一 Wi-Fi 设备可直接进入访客视图';
+                infoEl.textContent = '分享地址：' + st.url + '（' + (n ? n + ' 台设备在线' : '暂无设备连接') + '；' + extra + '）';
+            } else if (st.enabled && st.error) {
+                infoEl.textContent = '分享未启动：' + st.error;
+            } else {
+                infoEl.textContent = '';
+            }
+        }
+    }
+    async function lanShareRefresh(fillInputs) {
+        if (!$('lanShareFields')) return;
+        const r = await apiGet('/api/lanshare');
+        if (r && r.ok && r.lanShare) lanShareRenderStatus(r.lanShare, { fillInputs: !!fillInputs });
+    }
+    async function lanShareApply() {
+        const enabled = !!($('lanShareEnabled') && $('lanShareEnabled').checked);
+        const port = Number(($('lanSharePort') && $('lanSharePort').value) || 8787);
+        const requirePassword = !!($('lanShareRequirePassword') && $('lanShareRequirePassword').checked);
+        const password = $('lanSharePassword') ? $('lanSharePassword').value : '';
+        const btn = $('btnApplyLanShare');
+        const stateEl = $('lanShareState');
+        if (stateEl) stateEl.textContent = '保存中…';
+        if (btn) btn.disabled = true;
+        try {
+            const r = await post('/api/lanshare', { enabled, port, requirePassword, password });
+            if (!r || !r.ok) {
+                const msg = (r && r.error) || '保存失败';
+                if (r && r.lanShare) lanShareRenderStatus(r.lanShare, { fillInputs: false });
+                if (stateEl) stateEl.textContent = '⚠️ ' + msg;
+                toast('局域网分享：' + msg);
+                return;
+            }
+            if ($('lanSharePassword')) $('lanSharePassword').value = '';
+            lanShareRenderStatus(r.lanShare, { fillInputs: true });
+            toast(enabled ? (r.lanShare && r.lanShare.running ? '已开启局域网分享' : '已保存，但分享未启动') : '已关闭局域网分享');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
     const sel = $('fontSelect');
     if (sel) sel.onchange = () => applyFontSettings(sel.value, currentFontSettings().size, true);
     const sizeInput = $('fontSize');
@@ -530,8 +601,17 @@ function bindAppearance() {
         renderThemePicker(); renderFontList();
         const c = currentFontSettings();
         applyFontSettings(c.family, c.size, false);
+        lanShareRefresh(true);
         m.classList.add('open');
     };
+    // 局域网分享（左下角 🎨 皮肤·字体弹层内）：勾选才展开，默认关闭
+    if ($('lanShareEnabled')) $('lanShareEnabled').onchange = () => {
+        const on = !!$('lanShareEnabled').checked;
+        lanShareUiSetExpanded(on);
+        if (!on) lanShareApply();
+    };
+    if ($('lanShareRequirePassword')) $('lanShareRequirePassword').onchange = lanShareUiSyncPassword;
+    if ($('btnApplyLanShare')) $('btnApplyLanShare').onclick = lanShareApply;
     if ($('appearanceMask')) $('appearanceMask').addEventListener('click', ev => {
         if (ev.target === $('appearanceMask')) $('appearanceMask').classList.remove('open');
     });
@@ -1794,6 +1874,10 @@ function connectStream(id) {
     const es = new EventSource('/api/stream?account=' + encodeURIComponent(id));
     S.es = es;
     const mine = () => seq === streamSeq && S.accountId === id;
+    es.onopen = () => {
+        // SSE 重连不会补发断开期间的 accounts 广播；顺手重取账号快照，让房间锁也能追上断线时的新歌。
+        if (typeof loadAccounts === 'function') loadAccounts().catch(() => {});
+    };
     es.addEventListener('state', ev => {
         if (!mine()) return;
         try { onState(JSON.parse(ev.data)); } catch (e) { console.warn('state 解析失败', e); }
@@ -1886,6 +1970,10 @@ function connectStream(id) {
             const cur = accountById(S.accountId);
             if (cur && Number(cur.unread) > 0) markAccountRead(S.accountId);
         } catch { /* 忽略 */ }
+    });
+    es.addEventListener('room-np', ev => {
+        if (es !== S.es) return;
+        try { onRoomNpEvent(JSON.parse(ev.data)); } catch (e) { console.warn('room-np 解析失败', e); }
     });
     es.onerror = () => { /* EventSource 会自动重连 */ };
     loadHistory(id, seq, 300);
@@ -1998,6 +2086,8 @@ function onState(st) {
         acctCached.inRoom = !!st.room;
         if (st.background) acctCached.background = st.background;
         acctCached.np = st.room ? (st.room.np || null) : null;
+        acctCached.npObservedAt = Number((st.music && st.music.npObservedAt) ?? st.npObservedAt ?? 0) || 0;
+        acctCached.npVersion = Number((st.music && st.music.npVersion) ?? st.npVersion ?? 0) || 0;
     }
     const isBot = st.type === 'bot';
     const profileName = (st.profile && st.profile.name) || (st.account && st.account.name) || st.label || '未登录';
@@ -3931,6 +4021,365 @@ const NP_PROBE_TIMEOUT_MS = 5000;
 // 同房间同曲的播放锚点连续容差：DRRR 的 np.time 是秒级时间，两个账号各自轮询时可能相差 1～2 秒。
 // 这种小幅时间差不是换歌，切账号时必须沿用正在播放的 audio 与 npActive.info，不能重设 currentTime。
 const NP_SAME_TRACK_SKEW_SEC = 5;
+// 后端成功观察 np 的时间超过此宽限仍未收到任何更新，就显示“暂时无法更新/正在重连”，不把旧快照当新歌。
+// 后端正常每轮约数秒并会推送轻量心跳；30 秒足够跨过偶发网络抖动，又不会无限信任旧记录。
+const NP_OBSERVATION_STALE_MS = 30000;
+// 房间音乐锁：只影响本浏览器面板的播放选择，不停止后端各房间的 np 采集。
+// 锁定目标按房间 ID 保存；房间名称只用于展示，不能作为身份。
+const NP_ROOM_LOCK_KEY = 'drrr-np-room-lock';
+let npRoomLockState;
+let npPolicyRev = 0;              // 锁定/解锁时递增，丢弃旧策略下挂起的探测与弹窗回调
+let npAudioIntentRev = 0;         // 每次装载/停止/发起播放时递增，旧 play() 回调不能覆盖新状态
+let npSwitchPrompt = null;        // 当前普通的“是否切换歌曲”询问；锁定时主动取消
+let npLockedRetryNeeded = false;  // 锁定房间的自动播放被拦截/失败：保持锁定，下一次点击优先重试它
+let npSyncListenKnown = true;      // 记住最近一次 state 的全局总闸；切账号 S.state 暂空时也不能误开
+let npUnlockHoldKey = '';          // 显式“解除锁定但不切歌”后，暂不按普通规则自动改用当前查看房间
+let npLockPopoverPinned = false;
+let npLockHoverTimer = null;
+let npLockHideTimer = null;
+function npRoomLockWrite() {
+    try {
+        if (npRoomLockState) localStorage.setItem(NP_ROOM_LOCK_KEY, JSON.stringify(npRoomLockState));
+        else localStorage.removeItem(NP_ROOM_LOCK_KEY);
+    } catch { /* 本地存储不可用时保留本次页面会话语义 */ }
+}
+function npRoomLockGet() {
+    if (npRoomLockState !== undefined) return npRoomLockState;
+    npRoomLockState = null;
+    try {
+        const raw = JSON.parse(localStorage.getItem(NP_ROOM_LOCK_KEY) || 'null');
+        if (raw && typeof raw === 'object' && raw.roomId) {
+            const roomId = String(raw.roomId).trim();
+            if (roomId) {
+                npRoomLockState = {
+                    roomId,
+                    roomName: String(raw.roomName || roomId),
+                    lockedAt: Number(raw.lockedAt) || Date.now()
+                };
+            }
+        }
+    } catch { /* 坏数据按未锁定处理 */ }
+    return npRoomLockState;
+}
+/** 设置或清除锁定；状态变化时让旧策略的异步回调全部失效。 */
+function npRoomLockSet(lock) {
+    if (lock && lock.roomId) {
+        npRoomLockState = {
+            roomId: String(lock.roomId),
+            roomName: String(lock.roomName || lock.roomId),
+            lockedAt: Number(lock.lockedAt) || Date.now()
+        };
+    } else {
+        npRoomLockState = null;
+    }
+    npRoomLockWrite();
+    npPolicyRev++;
+    npLockedRetryNeeded = false;
+    npUnlockHoldKey = '';
+    npPromptBusy = '';
+    const prompt = npSwitchPrompt;
+    npSwitchPrompt = null;
+    if (prompt && prompt.open) {
+        prompt.cancelled = true;
+        try { uiDialogClose(false); } catch { /* 普通询问尚未打开时无需关闭 */ }
+    }
+}
+/** 当前面板正在查看的房间 ID（来自状态快照，回退到账号列表）。 */
+function npViewedRoomId() {
+    const st = S.state;
+    const room = st && st.room;
+    const rid = room ? (room.id || room.roomId || '') : '';
+    if (rid) return String(rid);
+    const acc = accountById(S.accountId);
+    return String((acc && acc.roomId) || '');
+}
+function npViewedRoomName() {
+    const st = S.state;
+    if (st && st.room && (st.room.name || st.room.id)) return String(st.room.name || st.room.id);
+    const acc = accountById(S.accountId);
+    return String((acc && (acc.roomName || acc.roomId)) || '');
+}
+/**
+ * 汇总所有账号可用的房间音乐快照。当前查看账号的 S.state 更新更及时，用它覆盖账号列表缓存。
+ * offline/full 不再刷新 np，保留的旧记录不能当作“还在播”。
+ */
+function npRoomObservationEntries() {
+    const byId = new Map();
+    for (const a of (S.accounts || [])) {
+        if (!a || !a.id) continue;
+        byId.set(String(a.id), {
+            accountId: String(a.id),
+            mode: String(a.mode || ''),
+            roomId: String(a.roomId || ''),
+            roomName: String(a.roomName || ''),
+            np: a.np || null,
+            npObservedAt: a.npObservedAt,
+            npVersion: a.npVersion
+        });
+    }
+    const st = S.state;
+    if (st && st.id && (!S.accountId || String(st.id) === String(S.accountId))) {
+        const prev = byId.get(String(st.id)) || { accountId: String(st.id) };
+        const sm = st.music || {};
+        const stObservedAt = sm.npObservedAt !== undefined ? sm.npObservedAt
+            : (st.npObservedAt !== undefined ? st.npObservedAt : prev.npObservedAt);
+        byId.set(String(st.id), {
+            ...prev,
+            mode: String(st.mode || prev.mode || ''),
+            roomId: st.room ? String(st.room.id || st.room.roomId || '') : '',
+            roomName: st.room ? String(st.room.name || '') : '',
+            np: st.room ? (st.room.np || st.room.music || null) : null,
+            npObservedAt: stObservedAt,
+            npVersion: sm.npVersion !== undefined ? sm.npVersion : (st.npVersion !== undefined ? st.npVersion : prev.npVersion)
+        });
+    }
+    return Array.from(byId.values()).filter(x => x.mode !== 'offline' && x.mode !== 'full');
+}
+/**
+ * 锁定目标的完整可用性：
+ * - unavailable：本地没有仍在线/半静默且位于该房间的账号（离线、退出、换房、被踢等）；
+ * - stale：有账号在房，但一直没有新的后端观察（断网/轮询失败/重连中），旧 np 不能拿来启动新播放；
+ * - empty：刚刚确认房间没有可解析的音乐；
+ * - active：有新鲜 np，取开始时间最新的一首（同房账号只差 1～2 秒时由调用方保留原锚点）。
+ * 旧后端没有 npObservedAt 字段时按“仍在观察”兼容；显式 0（新版尚未首轮确认）按 stale。
+ */
+function npLockedTargetState(locked, nowMs) {
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (!locked || !locked.roomId) return { status: 'unlocked', info: null, observation: null, roomName: '' };
+    const inRoom = [], fresh = [];
+    let roomName = '';
+    for (const ent of npRoomObservationEntries()) {
+        if (String(ent.roomId || '') !== locked.roomId) continue;
+        inRoom.push(ent);
+        if (ent.roomName && !roomName) roomName = ent.roomName;
+        const at = ent.npObservedAt;
+        const legacy = at === undefined || at === null;
+        const atNum = Number(at) || 0;
+        if (legacy || (atNum > 0 && now - atNum <= NP_OBSERVATION_STALE_MS)) fresh.push(ent);
+    }
+    if (roomName && locked.roomName !== roomName) {
+        locked.roomName = roomName;
+        npRoomLockWrite();
+    }
+    if (!inRoom.length) {
+        return { status: 'unavailable', info: null, observation: null, roomName: locked.roomName || locked.roomId, observers: 0 };
+    }
+    if (!fresh.length) {
+        return { status: 'stale', info: null, observation: null, roomName: locked.roomName || locked.roomId, observers: inRoom.length };
+    }
+    let best = null, bestStart = -Infinity, observedAt = 0;
+    for (const ent of fresh) {
+        const info = npInfo(ent.np);
+        if (!info) continue;
+        const start = Number(info.start) || 0;
+        if (!best || start > bestStart) {
+            best = { accountId: ent.accountId, roomId: locked.roomId, info, observedAt: Number(ent.npObservedAt) || 0 };
+            bestStart = start;
+        }
+        observedAt = Math.max(observedAt, Number(ent.npObservedAt) || 0);
+    }
+    if (best) return { status: 'active', info: best.info, observation: best, roomName: locked.roomName || locked.roomId, observedAt, observers: inRoom.length };
+    return { status: 'empty', info: null, observation: null, roomName: locked.roomName || locked.roomId, observedAt, observers: inRoom.length };
+}
+/** 仅为 active 状态取最新可播放快照；stale 不会返回旧歌用于启动新播放。 */
+function npLockedObservation(locked) {
+    const target = npLockedTargetState(locked);
+    return target.status === 'active' ? target.observation : null;
+}
+function npLockedActiveInfo(locked) {
+    return (locked && npActive && npActive.roomId === locked.roomId && npActive.info) ? npActive.info : null;
+}
+function npLockedSongStillWanted(info, roomId) {
+    const locked = npRoomLockGet();
+    return !!(locked && locked.roomId === roomId && syncListenEnabled() && npActive &&
+        npActive.roomId === roomId && npActive.info && npActive.info.key === info.key &&
+        !npEnded(info, $('npAudio')));
+}
+/** 锁定房间的歌出现在后台：仅在仍锁定同一房间、同一首歌且未结束时开始播放。 */
+function npAdoptLockedSong(info, roomId) {
+    if (!info || !info.url) return;
+    const guard = () => npLockedSongStillWanted(info, roomId);
+    if (npEnded(info, $('npAudio'))) return;
+    npAutoplayIfAlive(info, 'lock:' + roomId, guard, 'lock|' + roomId + '|' + info.key);
+}
+function npLockedStatusText(locked, target) {
+    const ts = target || npLockedTargetState(locked);
+    if (!syncListenEnabled()) return '全局同步听已关闭；锁定设置保留，开启后继续只收听从这间房。';
+    if (ts.status === 'unavailable') return '无法获取音乐：本地没有在线账号位于这个房间。';
+    if (ts.status === 'stale') return '暂时无法更新房间音乐，正在重连…';
+    const audio = $('npAudio');
+    const info = npLockedActiveInfo(locked) || ts.info;
+    if (info) {
+        if (npEnded(info, audio)) return '《' + info.title + '》已结束，正在等待下一首。';
+        if (!info.url) return '《' + info.title + '》暂无可播放地址。';
+        if (audio && !audio.paused) return '正在播放：《' + info.title + '》';
+        if (npLockedRetryNeeded) return '《' + info.title + '》的自动播放被拦截或暂时失败，点击主按钮重试。';
+        return '已暂停：《' + info.title + '》';
+    }
+    if (ts.status === 'empty') return '房间暂时没有音乐，正在等待…';
+    return '正在等待音乐…';
+}
+function npLockPopoverFill(locked) {
+    const pop = $('npLockPopover');
+    if (!pop || !locked) return;
+    const nameEl = $('npLockPopoverName'), statusEl = $('npLockPopoverStatus');
+    if (nameEl) { nameEl.textContent = locked.roomName || locked.roomId; nameEl.title = locked.roomName || locked.roomId; }
+    if (statusEl) statusEl.textContent = npLockedStatusText(locked);
+}
+function npLockPopoverPosition() {
+    const pop = $('npLockPopover'), btn = $('npRoomLock');
+    if (!pop || !btn || pop.hidden || typeof btn.getBoundingClientRect !== 'function') return;
+    const rect = btn.getBoundingClientRect();
+    const vw = (typeof window !== 'undefined' && Number(window.innerWidth)) || 1024;
+    const vh = (typeof window !== 'undefined' && Number(window.innerHeight)) || 768;
+    const margin = 8, gap = 8;
+    pop.style.position = 'fixed';
+    pop.style.left = margin + 'px';
+    pop.style.top = margin + 'px';
+    const pw = Number(pop.offsetWidth) || 280, ph = Number(pop.offsetHeight) || 150;
+    let left = Number(rect.left) || margin;
+    if (left + pw > vw - margin) left = vw - pw - margin;
+    if (left < margin) left = margin;
+    let top = (Number(rect.top) || 0) - ph - gap;
+    if (top < margin) top = (Number(rect.bottom) || 0) + gap;
+    if (top + ph > vh - margin) top = Math.max(margin, vh - ph - margin);
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+}
+function npShowLockPopover(pinned) {
+    const locked = npRoomLockGet(), pop = $('npLockPopover'), btn = $('npRoomLock');
+    if (!locked || !pop) return;
+    if (npLockHideTimer) { clearTimeout(npLockHideTimer); npLockHideTimer = null; }
+    if (pinned) npLockPopoverPinned = true;
+    pop.hidden = false;
+    pop.classList.add('open');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    npLockPopoverFill(locked);
+    npLockPopoverPosition();
+}
+function npHideLockPopover(force) {
+    if (npLockPopoverPinned && !force) return;
+    if (npLockHoverTimer) { clearTimeout(npLockHoverTimer); npLockHoverTimer = null; }
+    if (npLockHideTimer) { clearTimeout(npLockHideTimer); npLockHideTimer = null; }
+    if (force) npLockPopoverPinned = false;
+    const pop = $('npLockPopover'), btn = $('npRoomLock');
+    if (pop) { pop.hidden = true; pop.classList.remove('open'); }
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+function npScheduleLockPopover(show, pinned) {
+    if (show) {
+        if (npLockHideTimer) { clearTimeout(npLockHideTimer); npLockHideTimer = null; }
+        if (npLockHoverTimer) clearTimeout(npLockHoverTimer);
+        npLockHoverTimer = setTimeout(() => { npLockHoverTimer = null; npShowLockPopover(!!pinned); }, pinned ? 0 : 180);
+    } else {
+        if (npLockHoverTimer) { clearTimeout(npLockHoverTimer); npLockHoverTimer = null; }
+        if (npLockHideTimer) clearTimeout(npLockHideTimer);
+        npLockHideTimer = setTimeout(() => { npLockHideTimer = null; npHideLockPopover(false); }, 160);
+    }
+}
+function npRenderRoomLockButton(locked) {
+    const btn = $('npRoomLock'), pop = $('npLockPopover');
+    if (!btn) return;
+    const on = !!locked;
+    btn.classList.toggle('locked', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    if (on) {
+        const name = locked.roomName || locked.roomId;
+        btn.disabled = false;
+        // 固定短文案；完整房名与状态用自定义信息框，悬停/键盘聚焦可看，点击/触屏可固定打开。
+        btn.textContent = '🔒 已锁定';
+        btn.removeAttribute('title');
+        btn.setAttribute('aria-haspopup', 'dialog');
+        btn.setAttribute('aria-expanded', pop && !pop.hidden ? 'true' : 'false');
+        btn.setAttribute('aria-label', '已锁定房间：' + name + '。点击查看详情并选择是否解除锁定');
+        if (pop && !pop.hidden) { npLockPopoverFill(locked); npLockPopoverPosition(); }
+    } else {
+        const rid = npViewedRoomId();
+        if (pop && !pop.hidden) npHideLockPopover(true);
+        btn.disabled = !rid;
+        btn.textContent = '🔓 锁定当前房间';
+        btn.removeAttribute('aria-haspopup');
+        btn.removeAttribute('aria-expanded');
+        btn.title = rid ? '开启后只收听当前查看房间的音乐；即使切到别的房间也继续播放锁定房间，锁定期间的新歌会自动跟播。'
+            : '当前没有正在查看的房间，暂时无法锁定。';
+        btn.setAttribute('aria-label', '锁定当前房间');
+    }
+}
+function npMusicBoxText() {
+    const st = S.state || {};
+    const audio = $('npAudio');
+    const locked = npRoomLockGet();
+    if (!syncListenEnabled()) {
+        return locked ? '🔇 同步听已关闭；房间锁定保留【' + (locked.roomName || locked.roomId) + '】，重新开启后继续只收听该房间'
+            : '🔇 同步听已关闭；当前没有播放音乐';
+    }
+    if (locked) {
+        const room = locked.roomName || locked.roomId;
+        const target = npLockedTargetState(locked);
+        const info = npLockedActiveInfo(locked);
+        if (!info) {
+            if (target.status === 'unavailable') return '⚠️ 已锁定【' + room + '】，但本地没有在线账号位于这个房间，无法获取音乐。';
+            if (target.status === 'stale') return '⏳ 已锁定【' + room + '】，暂时无法更新房间音乐，正在重连…';
+            if (target.status === 'active' && target.info && !target.info.url) return '🔒 已锁定【' + room + '】：《' + target.info.title + '》暂无可播放地址';
+            return '🔒 已锁定【' + room + '】，暂时没有音乐，正在等待…';
+        }
+        if (target.status === 'stale') return '⏳ 已锁定【' + room + '】，暂时无法更新房间音乐，正在重连…（保留当前音轨）';
+        if (npEnded(info, audio)) return '🔒 已锁定【' + room + '】：《' + info.title + '》已结束，正在等待下一首';
+        if (!info.url) return '🔒 已锁定【' + room + '】：《' + info.title + '》暂无可播放地址';
+        const paused = !!(audio && audio.paused);
+        return '🔒 已锁定【' + room + '】：' + (paused ? '已暂停' : '正在播放') + '《' + info.title + '》' +
+            npFmt(npPosition(info, audio)) + (info.dur ? ' / ' + npFmt(info.dur) : '') + (paused ? '' : '（同步中）');
+    }
+    const mu = st.music || {};
+    const info = npInfo(mu.np || (st.room && st.room.np));
+    if (!info) return '当前没有播放音乐（在下方搜索并点播，或在房间发送「/点播 歌名」）';
+    return '♪ 当前播放：' + info.title + (info.url ? '' : '（无可用播放地址）');
+}
+/**
+ * 后端轻量 room-np 广播：同时承载“换歌”与同 np 的新鲜度心跳。
+ * 只接受不早于当前观察时间的快照，直接更新账号列表（以及当前查看的 S.state）里的 np/observedAt，
+ * 让房间锁在完整 accounts 列表到达前就能起播，也让后台账号的旧 np 按时间自然变旧。
+ */
+function onRoomNpEvent(data) {
+    if (!data || !data.roomId) return;
+    const rid = String(data.roomId);
+    const at = Number(data.observedAt) || 0;
+    if (!(at > 0)) return;
+    const np = data.np || null;
+    const ver = Number(data.version) || 0;
+    let changed = false;
+    for (const a of (S.accounts || [])) {
+        if (!a || String(a.roomId || '') !== rid) continue;
+        if (at < (Number(a.npObservedAt) || 0)) continue;
+        a.np = np;
+        a.npObservedAt = at;
+        a.npVersion = ver;
+        if (data.roomName) a.roomName = String(data.roomName);
+        changed = true;
+    }
+    const st = S.state;
+    if (st && st.room && String(st.room.id || st.room.roomId || '') === rid) {
+        const sm = st.music || (st.music = {});
+        if (at >= (Number(sm.npObservedAt) || 0)) {
+            sm.np = np;
+            sm.npObservedAt = at;
+            sm.npVersion = ver;
+            st.npObservedAt = at;
+            st.npVersion = ver;
+            st.room.np = np;
+            if (st.room.music) st.room.music = np;
+            const cached = accountById(st.id);
+            if (cached) { cached.np = st.room.np || null; cached.npObservedAt = at; cached.npVersion = ver; }
+            changed = true;
+        }
+    }
+    if (!changed) return;
+    try { updateNpBar(); } catch { /* 忽略 */ }
+    const box = $('npBox');
+    if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+        try { box.textContent = npMusicBoxText(); } catch { /* 忽略 */ }
+    }
+}
 function npChoiceKey(accountId, info) {
     return String(accountId || '') + '|' + String((info && info.key) || '');
 }
@@ -4202,12 +4651,13 @@ function npFmt(sec) {
     const s = Math.max(0, Math.floor(sec || 0));
     return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
-function loadNpAudio(info) {
+function loadNpAudio(info, opts) {
     const audio = $('npAudio');
     if (!audio) return;
+    npAudioIntentRev++;
     if (info && info.url) {
         if (audio.dataset) audio.dataset.npKey = info.key;
-        if (audio.src !== info.url) {
+        if (audio.src !== info.url || (opts && opts.forceReload)) {
             audio.src = info.url;
             try { audio.load(); } catch { /* 忽略 */ }
         }
@@ -4227,7 +4677,11 @@ function updateNpTime() {
     el.textContent = npFmt(npPosition(info)) + (info.dur ? ' / ' + npFmt(info.dur) : '');
 }
 function syncListenEnabled() {
-    return !(S.state && S.state.client && S.state.client.syncListen === false);
+    const client = S.state && S.state.client;
+    if (client && Object.prototype.hasOwnProperty.call(client, 'syncListen')) {
+        npSyncListenKnown = client.syncListen !== false;
+    }
+    return npSyncListenKnown;
 }
 function setNpPlayButton(icon, text) {
     const b = $('npPlay');
@@ -4244,6 +4698,7 @@ function syncNpPlay() {
     if (!info || !info.url) return;
     const audio = $('npAudio');
     if (!audio) return;
+    const attempt = ++npAudioIntentRev;
     if (audio.dataset) audio.dataset.npKey = info.key;
     if (audio.src !== info.url) {
         audio.src = info.url;
@@ -4252,26 +4707,42 @@ function syncNpPlay() {
     const pos = npPosition(info, audio);
     try { if (isFinite(pos) && Math.abs((audio.currentTime || 0) - pos) > 1) audio.currentTime = pos; } catch { /* 忽略 */ }
     audio.play().then(() => {
+        if (attempt !== npAudioIntentRev) return;
+        const lockedNow = npRoomLockGet();
+        if (!syncListenEnabled() || !npActive || !npActive.info || npActive.info.key !== info.key ||
+            (lockedNow && npActive.roomId !== lockedNow.roomId)) {
+            try { audio.pause(); } catch { /* 忽略 */ }
+            return;
+        }
         npWantedPlay = true;
+        npLockedRetryNeeded = false;
         setNpPlayButton('⏸', '暂停');
     }).catch(e => {
+        if (attempt !== npAudioIntentRev) return;
         npWantedPlay = false;
+        const locked = npRoomLockGet();
         setNpPlayButton('▶', '同步听');
+        if (locked && npActive && npActive.roomId === locked.roomId) {
+            npLockedRetryNeeded = true;
+            try { updateNpBar(); } catch { /* 忽略 */ }
+        }
         if (e && e.name === 'NotAllowedError') toast('浏览器拦截了自动播放，请点击「▶ 同步听」或页面任意处');
         else toast('同步听播放失败：' + ((e && e.message) || ''));
     });
 }
 /** 自动播放当前查看账号的歌，但先异步确认未结束（缺时长时等元数据探测完成） */
-function npAutoplayIfAlive(info, accountId) {
+function npAutoplayIfAlive(info, accountId, isStillCurrent, pendingKey) {
     if (!info) return;
     const audio = $('npAudio');
     if (npEnded(info, audio)) return;
-    const stillCurrent = () => S.accountId === accountId && npActive && npActive.info && npActive.info.key === info.key;
+    const stillCurrent = typeof isStillCurrent === 'function'
+        ? isStillCurrent
+        : () => S.accountId === accountId && npActive && npActive.info && npActive.info.key === info.key;
     if (info.dur > 0) {
         if (stillCurrent()) syncNpPlay();
         return;
     }
-    const ck = 'auto|' + accountId + '|' + info.key;
+    const ck = pendingKey || ('auto|' + accountId + '|' + info.key);
     if (npAutoPending.has(ck)) return;
     npAutoPending.add(ck);
     npIsAlive(info, audio).then(alive => {
@@ -4282,13 +4753,17 @@ function npAutoplayIfAlive(info, accountId) {
 /** 更新 npbar 里“当前查看房间正在播放什么歌曲 + 切换播放按钮”的显隐与文本 */
 function setNpRoomNowUi(show, viewed) {
     const bar = $('npBar'), box = $('npRoomNow'), titleEl = $('npRoomNowTitle'), btn = $('npSwitchViewed');
+    const labelEl = box ? box.querySelector('.np-room-label') : null;
+    const locked = npRoomLockGet();
+    const lockedOther = !!(show && locked && viewed && npViewedRoomId() !== locked.roomId);
     if (bar) bar.classList.toggle('has-room-now', !!show);
     if (box) {
         box.hidden = !show;
+        if (labelEl) labelEl.textContent = lockedOther ? '正在查看（未播放）：' : '当前房间：';
         if (show && viewed) {
             const text = viewed.title || '未知歌曲';
             if (titleEl) titleEl.textContent = text;
-            box.title = '当前房间正在播放：' + text;
+            box.title = lockedOther ? '当前正在查看的房间在播：' + text + '（未播放；需先解除房间锁定）' : '当前房间正在播放：' + text;
             box.setAttribute('aria-label', box.title);
         }
     }
@@ -4297,7 +4772,9 @@ function setNpRoomNowUi(show, viewed) {
         btn.disabled = !show;
         if (show && viewed) {
             const text = viewed.title || '未知歌曲';
-            btn.title = '切换到当前房间正在播放的「' + text + '」并固定播放';
+            btn.textContent = lockedOther ? '解锁并改听' : '切换播放';
+            btn.title = lockedOther ? '先询问是否解除房间锁定，确认后改听当前房间正在播放的「' + text + '」'
+                : '切换到当前房间正在播放的「' + text + '」并固定播放';
             btn.setAttribute('aria-label', btn.title);
         }
     }
@@ -4306,7 +4783,8 @@ function setNpRoomNowUi(show, viewed) {
 function npPlayViewedNow(info) {
     if (!info || !info.url) return;
     const acct = S.accountId || '';
-    npActive = { accountId: acct, info };
+    npUnlockHoldKey = '';
+    npActive = { accountId: acct, roomId: npViewedRoomId(), info };
     loadNpAudio(info);
     npPromptedKey = acct + '|' + info.key;
     if (acct) {
@@ -4342,18 +4820,215 @@ function npAdoptCurrentSong(info, accountId) {
         if (alive) commit(); else try { updateNpBar(); } catch { /* 忽略 */ }
     }).catch(() => npAutoPending.delete(ck));
 }
-/** npbar 的独立「切换播放」按钮：立即把固定播放切到当前查看房间正在播放的这首歌（不先暂停旧歌） */
+/** 锁定策略下只把锁定房间的 np 送入播放器；当前查看哪个房间完全不参与选歌。 */
+function npApplyLockedPlayback(locked, audio) {
+    const target = npLockedTargetState(locked);
+    const observed = target.status === 'active' ? target.observation : null;
+    const info = target.status === 'active' ? target.info : null;
+    if (!info) {
+        // 只是暂时没收到后端新观察：保留已经装载的锁定音轨（不新起歌），等心跳/重连恢复后继续核对。
+        if (target.status === 'stale' && npActive && npActive.roomId === locked.roomId && npActive.info) {
+            return { target, info: npActive.info, retainedStale: true };
+        }
+        npAudioIntentRev++;
+        if (audio) {
+            if (!audio.paused) audio.pause();
+            if (audio.getAttribute('src')) { audio.removeAttribute('src'); try { audio.load(); } catch { /* 忽略 */ } }
+            if (audio.dataset) delete audio.dataset.npKey;
+        }
+        npWantedPlay = false;
+        npLockedRetryNeeded = false;
+        npActive = null;
+        return { target, info: null };
+    }
+    if (npActive && npActive.roomId === locked.roomId && npActive.info &&
+        (npActive.info.key === info.key || npSameTrack(npActive.info, info))) {
+        // 同房间多账号轮询只是同一场播放的不同快照：保留原音频与计时锚点，不重载、不校时。
+        return { target, info: npActive.info };
+    }
+    const replacingOtherSource = !!npActive;
+    npActive = { accountId: observed.accountId || '', roomId: locked.roomId, info };
+    npLockedRetryNeeded = false;
+    loadNpAudio(info, { forceReload: replacingOtherSource });
+    npAdoptLockedSong(info, locked.roomId);
+    return { target, info };
+}
+/**
+ * 锁定时的横条：主播放按钮永远只控制锁定房间的音轨（暂停/继续/重试/等待），
+ * 不检查、不启动、不改听当前查看的房间；改听其他房间只由独立的次要「解锁并改听」按钮发起。
+ */
+function npRenderLockedBar(locked, viewed, audio, titleEl, playBtn, openEl, applied) {
+    const info = npLockedActiveInfo(locked);
+    const target = applied && applied.target ? applied.target : npLockedTargetState(locked);
+    const viewedRoom = npViewedRoomId();
+    const viewedIsOther = !!(viewed && viewed.url && viewedRoom && viewedRoom !== locked.roomId);
+    // 次要提示与按钮：仅展示“正在查看的另一间房”并可显式请求解锁改听；与主按钮完全独立。
+    const viewedAlive = viewedIsOther ? npViewedAliveForUi(viewed, audio) : false;
+    setNpRoomNowUi(viewedAlive, viewed);
+    if (info) {
+        const ended = npEnded(info, audio);
+        if (ended) {
+            if (!audio.paused) { audio.pause(); npAudioIntentRev++; }
+            npWantedPlay = false;
+        }
+        const playable = !!(info.url && !ended);
+        playBtn.disabled = !playable;
+        if (!playable) {
+            setNpPlayButton('▶', '等待');
+        } else if (audio.paused) {
+            setNpPlayButton('▶', npLockedRetryNeeded ? '重试' : '继续');
+        } else {
+            setNpPlayButton('⏸', '暂停');
+        }
+        if (ended) {
+            playBtn.title = '锁定房间的这首歌已结束，正在等待下一首';
+        } else if (!info.url) {
+            playBtn.title = '锁定房间的这首歌暂无可播放地址';
+        } else if (npLockedRetryNeeded && audio.paused) {
+            playBtn.title = '上次未能开始播放锁定房间的《' + info.title + '》，点击重试';
+        } else if (audio.paused) {
+            playBtn.title = '继续播放锁定房间的《' + info.title + '》（不会解除锁定）';
+        } else {
+            playBtn.title = '暂停锁定房间的《' + info.title + '》（保持锁定，不切到当前查看的房间）';
+        }
+        const suffix = ended ? '（已结束）' : (!info.url ? '（无可用播放地址）' : (target.status === 'stale' ? '（暂时无法更新）' : ''));
+        titleEl.textContent = info.title + suffix;
+        titleEl.title = info.title;
+        if (openEl) {
+            if (info.share) { openEl.style.display = ''; openEl.href = info.share; }
+            else openEl.style.display = 'none';
+        }
+        updateNpTime();
+        return;
+    }
+    playBtn.disabled = true;
+    const room = locked.roomName || locked.roomId;
+    if (target.status === 'unavailable') {
+        titleEl.textContent = '⚠️ 没有在线账号位于锁定房间，无法获取音乐';
+        titleEl.title = '锁定房间【' + room + '】目前没有本地在线账号在房，无法获取音乐；可点锁图标选择解除锁定';
+        setNpPlayButton('⚠', '不可用');
+        playBtn.title = titleEl.title;
+    } else if (target.status === 'stale') {
+        titleEl.textContent = '⏳ 暂时无法更新锁定房间的音乐，正在重连…';
+        titleEl.title = '暂时没有收到房间【' + room + '】的新音乐观察，正在等待重连/心跳恢复';
+        setNpPlayButton('⏳', '重连中');
+        playBtn.title = titleEl.title;
+    } else {
+        titleEl.textContent = '🔒 已锁定，暂时没有音乐，正在等待…';
+        titleEl.title = '正在等待房间【' + room + '】的音乐';
+        setNpPlayButton('⏳', '等待');
+        playBtn.title = '锁定房间暂时没有可播放的音乐，正在等待';
+    }
+    if (openEl) openEl.style.display = 'none';
+    updateNpTime();
+}
+/**
+ * 用户主动尝试收听正在查看的其他房间：先确认是否解除锁定，确认后解除并播放；
+ * 取消/点击遮罩/Esc 均保持锁定与原音轨不变。返回 true 表示这次点击已由锁定流程处理。
+ */
+async function npRequestUnlockAndPlayViewed() {
+    const locked = npRoomLockGet();
+    if (!locked) return false;
+    if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return true; }
+    const askedAcct = S.accountId || '';
+    const askedRoom = npViewedRoomId();
+    if (!askedRoom || askedRoom === locked.roomId) return false;
+    const audio = $('npAudio');
+    const viewed = viewedNpInfo();
+    if (!viewed || !viewed.url) { toast('当前房间没有可播放的音乐'); return true; }
+    const rev = npPolicyRev;
+    const alive = await npIsAlive(viewed, audio);
+    if (rev !== npPolicyRev) return true;
+    if (!alive) { toast('当前房间这首歌已经播完了'); updateNpBar(); return true; }
+    if (S.accountId !== askedAcct || npViewedRoomId() !== askedRoom) return true;
+    const viewedNow = viewedNpInfo();
+    if (!viewedNow || !viewedNow.url) { toast('当前房间没有可播放的音乐'); return true; }
+    const ok = await uiConfirm(
+        '当前已锁定收听房间【' + (locked.roomName || locked.roomId) + '】。\n' +
+        '是否解除锁定，并改听当前房间【' + (npViewedRoomName() || askedRoom) + '】正在播放的《' + viewedNow.title + '》？\n' +
+        '解除后将恢复普通同步听规则。',
+        { title: '解除房间锁定并切换播放？', okText: '解除并切换', cancelText: '保持锁定' }
+    );
+    if (!ok) { updateNpBar(); return true; }
+    if (rev !== npPolicyRev || !npRoomLockGet()) { updateNpBar(); return true; }
+    if (S.accountId !== askedAcct || npViewedRoomId() !== askedRoom) { updateNpBar(); return true; }
+    // 先记住“这个账号的这首歌选的是切换”，避免解除后的一个计时周期里普通逻辑再次弹问。
+    npSongChoiceSet(askedAcct, viewedNow, 'switch');
+    npRoomLockSet(null);
+    const afterRev = npPolicyRev;
+    const cur = viewedNpInfo();
+    if (!cur || !cur.url) { updateNpBar(); return true; }
+    // 确认期间当前房间可能已换歌：把真正要切到的这首歌也记为 switch，空档期同样不重复询问。
+    npSongChoiceSet(askedAcct, cur, 'switch');
+    const stillAlive = await npIsAlive(cur, audio);
+    if (afterRev !== npPolicyRev || S.accountId !== askedAcct || npViewedRoomId() !== askedRoom) {
+        updateNpBar();
+        return true;
+    }
+    if (!stillAlive) { toast('当前房间这首歌已经播完了'); updateNpBar(); return true; }
+    npPlayViewedNow(cur);
+    updateNpBar();
+    return true;
+}
+function npToggleCurrentRoomLock() {
+    const previous = npRoomLockGet();
+    if (previous) {
+        // 显式解除只释放约束；保持当前音轨，不自动改听正在查看的房间，也不再弹一次普通询问。
+        // 用 keep 偏好 + 临时保持键实现：直到用户手动播放/改听，或当前查看的歌曲发生变化。
+        const acct = S.accountId || '';
+        const viewed = viewedNpInfo();
+        npRoomLockSet(null);
+        if (acct && viewed && viewed.key) {
+            npUnlockHoldKey = acct + '|' + viewed.key;
+            npSongChoiceSet(acct, viewed, 'keep');
+            npDeclined.add(acct);
+        }
+        npHideLockPopover(true);
+        updateNpBar();
+        toast('已解除房间锁定，当前播放保持不变');
+        return;
+    }
+    const roomId = npViewedRoomId();
+    if (!roomId) { toast('当前没有正在查看的房间，无法锁定'); return; }
+    const roomName = npViewedRoomName() || roomId;
+    npRoomLockSet({ roomId, roomName, lockedAt: Date.now() });
+    updateNpBar();
+    toast(syncListenEnabled() ? '已锁定房间【' + roomName + '】：只收听从这间房的音乐'
+        : '已锁定房间【' + roomName + '】；全局同步听当前关闭，开启后生效');
+}
+/** 同步听栏锁图标：未锁定时开启；已锁定时只打开/收起信息框，不直接解除。 */
+function npOnRoomLockButtonClick(ev) {
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+    if (!npRoomLockGet()) { npToggleCurrentRoomLock(); return; }
+    if (npLockPopoverPinned) { npHideLockPopover(true); return; }
+    if (npLockHoverTimer) { clearTimeout(npLockHoverTimer); npLockHoverTimer = null; }
+    npShowLockPopover(true);
+}
+function npUnlockCurrentRoomFromPopover() {
+    if (!npRoomLockGet()) { npHideLockPopover(true); return; }
+    npToggleCurrentRoomLock();
+}
+/** npbar 的独立「切换播放」按钮：把固定播放切到当前查看房间的歌；锁定期间先走解除确认。 */
 async function npSwitchToViewedSong() {
     if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return; }
+    const lockAtStart = npRoomLockGet();
+    if (lockAtStart && npViewedRoomId() !== lockAtStart.roomId) {
+        await npRequestUnlockAndPlayViewed();
+        return;
+    }
+    npUnlockHoldKey = '';
     const askedAcct = S.accountId || '';
+    const askedRoom = npViewedRoomId();
+    const rev = npPolicyRev;
     const viewed = viewedNpInfo();
     if (!viewed || !viewed.url) { toast('当前房间没有可播放的音乐'); return; }
     const audio = $('npAudio');
     if (npEnded(viewed, audio)) { toast('当前房间这首歌已经播完了'); updateNpBar(); return; }
     // 缺时长的歌先确认未结束（通常横条显示按钮前已经探测成功，这里再防竞态）
     const alive = await npIsAlive(viewed, audio);
+    if (rev !== npPolicyRev) { updateNpBar(); return; }
     if (!alive) { toast('当前房间这首歌已经播完了'); updateNpBar(); return; }
-    if (S.accountId !== askedAcct) return;
+    if (S.accountId !== askedAcct || npViewedRoomId() !== askedRoom) return;
     const cur = viewedNpInfo();
     if (!cur || !cur.url || cur.key !== viewed.key) return;
     npPlayViewedNow(cur);
@@ -4364,34 +5039,55 @@ function updateNpBar() {
     if (!titleEl || !playBtn || !audio) return;
     const acct = S.accountId || '';
     const viewed = viewedNpInfo();
+    const locked = npRoomLockGet();
+    npRenderRoomLockButton(locked);
     if (!syncListenEnabled()) {
+        npAudioIntentRev++;
+        npUnlockHoldKey = '';
         setNpRoomNowUi(false);
         if (audio && !audio.paused) audio.pause();
         if (audio && audio.getAttribute('src')) { audio.removeAttribute('src'); try { audio.load(); } catch { /* 忽略 */ } }
         if (audio && audio.dataset) delete audio.dataset.npKey;
         npWantedPlay = false;
+        npLockedRetryNeeded = false;
         npActive = null;
         playBtn.disabled = true;
         setNpPlayButton('🔇', '同步听已关闭');
-        titleEl.textContent = viewed ? viewed.title + '（同步听已关闭）' : '当前没有播放';
-        titleEl.title = viewed ? viewed.title : '';
+        titleEl.textContent = locked ? '🔒 已锁定房间【' + (locked.roomName || locked.roomId) + '】· 同步听已关闭'
+            : (viewed ? viewed.title + '（同步听已关闭）' : '当前没有播放');
+        titleEl.title = locked ? '全局同步听总开关已关闭；房间锁定保留，重新开启后继续只收听锁定房间'
+            : (viewed ? viewed.title : '');
         if (openEl) {
             if (viewed && viewed.share) { openEl.style.display = ''; openEl.href = viewed.share; }
             else openEl.style.display = 'none';
         }
         const npBox = $('npBox');
         if (npBox && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
-            npBox.textContent = viewed ? '🔇 同步听已关闭；房间正在播放：' + viewed.title : '🔇 同步听已关闭；当前没有播放音乐';
+            npBox.textContent = npMusicBoxText();
         }
         updateNpTime();
         return;
     }
+    if (locked) {
+        const applied = npApplyLockedPlayback(locked, audio);
+        // 房间可能在等待期间改名：用最新观测标签刷新按钮，但身份仍是 roomId。
+        npRenderRoomLockButton(locked);
+        npRenderLockedBar(locked, viewed, audio, titleEl, playBtn, openEl, applied);
+        const pop = $('npLockPopover');
+        if (pop && !pop.hidden) npLockPopoverFill(locked);
+        return;
+    }
+    if (npUnlockHoldKey && (!viewed || npUnlockHoldKey !== acct + '|' + viewed.key)) npUnlockHoldKey = '';
 
     // ---- 决定 npActive（音频里该放哪首歌）----
     if (viewed) {
-        if (!npActive) {
+        const holdKeep = !!npUnlockHoldKey && npUnlockHoldKey === acct + '|' + viewed.key;
+        if (holdKeep) {
+            // 刚从锁图标显式解除并选择“保持当前播放”：本首不再自动跟播/追问；手动按主按钮或改听按钮会清除保持。
+            npPromptedKey = acct + '|' + viewed.key;
+        } else if (!npActive) {
             // 当前没有在播任何歌：同步听已开启时，当前查看房间有歌就直接播放（不询问）
-            npActive = { accountId: acct, info: viewed };
+            npActive = { accountId: acct, roomId: npViewedRoomId(), info: viewed };
             loadNpAudio(viewed);
             npAdoptCurrentSong(viewed, acct);
         } else if (npActive.accountId === acct) {
@@ -4401,14 +5097,14 @@ function updateNpBar() {
                     // 若主动重设 currentTime，会把本来连续的音频拉回 1～2 秒。
                 } else {
                     // 正在收听的同一账号房间换了新歌：直接跟播新歌（不再询问）
-                    npActive = { accountId: acct, info: viewed };
+                    npActive = { accountId: acct, roomId: npViewedRoomId(), info: viewed };
                     loadNpAudio(viewed);
                     npAdoptCurrentSong(viewed, acct);
                 }
             }
         } else if (npEnded(npActive.info, audio)) {
             // 之前固定播的其他账号歌曲已经结束，现在没有在播：直接播放当前查看房间未结束的歌（不再询问/不用先点同步听）
-            npActive = { accountId: acct, info: viewed };
+            npActive = { accountId: acct, roomId: npViewedRoomId(), info: viewed };
             loadNpAudio(viewed);
             npAdoptCurrentSong(viewed, acct);
         } else {
@@ -4426,11 +5122,12 @@ function updateNpBar() {
                     // 两个账号看到的是同一场播放：只把归属改到刚切到的账号。
                     // 绝不 loadNpAudio / syncNpPlay：保留同一个 <audio> 的播放进度、播放意图（含手动暂停）和原计时锚点。
                     npActive.accountId = acct;
+                    npActive.roomId = npViewedRoomId();
                     npPromptedKey = acct + '|' + npActive.info.key;
                 } else {
                     // 同房间但确实换了歌（例如别人提前切歌）：才采用当前房间的新歌。
                     const wasPlaying = !audio.paused;
-                    npActive = { accountId: acct, info: viewed };
+                    npActive = { accountId: acct, roomId: npViewedRoomId(), info: viewed };
                     loadNpAudio(viewed);
                     npPromptedKey = acct + '|' + viewed.key;
                     if (wasPlaying && !npEnded(viewed, audio)) { npWantedPlay = true; npAutoplayIfAlive(viewed, acct); }
@@ -4447,10 +5144,12 @@ function updateNpBar() {
                 const promptKey = acct + '|' + viewed.key;
                 if (!npEnded(viewed, audio) && !npPromptBusy && npPromptedKey !== promptKey) {
                     npPromptBusy = promptKey;
+                    const promptRev = npPolicyRev;
                     const askedAcct = acct, askedView = viewed, ownerLabel = npAccountLabel(npActive.accountId), ownerTitle = npActive.info.title;
                     // 先异步确认当前房间这首歌还没结束，再弹窗询问
                     npIsAlive(askedView, audio).then(alive => {
                         if (npPromptBusy === promptKey) npPromptBusy = '';
+                        if (promptRev !== npPolicyRev || npRoomLockGet()) return;
                         if (!alive) {
                             // 已结束/无法确认仍在播放：本次不弹窗；记录已检查，避免每秒重复探测
                             npPromptedKey = promptKey;
@@ -4459,13 +5158,19 @@ function updateNpBar() {
                         }
                         if (S.accountId !== askedAcct || !npActive || !npActive.info || npActive.info.key === askedView.key) return;
                         npPromptedKey = promptKey;
+                        const prompt = { open: true, cancelled: false };
+                        npSwitchPrompt = prompt;
                         uiConfirm('账号「' + ownerLabel + '」正在播放「' + ownerTitle + '」。\n' +
                             '当前账号「' + npAccountLabel(askedAcct) + '」所在房间正在播放「' + askedView.title + '」，是否切换为当前房间的歌曲？\n' +
                             '（本次选择会被记住，之后不再重复询问；想听另一个房间时可用同步听按钮手动切换。）', { title: '切换播放歌曲', okText: '切换', cancelText: '保持当前' }).then(ok => {
+                                prompt.open = false;
+                                if (npSwitchPrompt === prompt) npSwitchPrompt = null;
                                 npPromptBusy = '';
+                                if (prompt.cancelled) return;
+                                if (promptRev !== npPolicyRev || npRoomLockGet()) { updateNpBar(); return; }
                                 npSongChoiceSet(askedAcct, askedView, ok ? 'switch' : 'keep');
                                 if (ok && S.accountId === askedAcct && !npEnded(askedView, audio)) {
-                                    npActive = { accountId: askedAcct, info: askedView };
+                                    npActive = { accountId: askedAcct, roomId: npViewedRoomId(), info: askedView };
                                     loadNpAudio(askedView);
                                     npDeclined.delete(askedAcct);
                                     syncNpPlay();
@@ -4484,6 +5189,7 @@ function updateNpBar() {
     // ---- 根据 npActive 渲染 npbar ----
     const info = npActiveInfo();
     if (!info) {
+        npAudioIntentRev++;
         setNpRoomNowUi(false);
         titleEl.textContent = '当前没有播放';
         playBtn.disabled = true; setNpPlayButton('▶', '同步听');
@@ -4492,6 +5198,7 @@ function updateNpBar() {
         if (audio.getAttribute('src')) { audio.removeAttribute('src'); try { audio.load(); } catch { /* 忽略 */ } }
         if (audio.dataset) delete audio.dataset.npKey;
         npWantedPlay = false;
+        npLockedRetryNeeded = false;
         updateNpTime();
         return;
     }
@@ -4504,7 +5211,7 @@ function updateNpBar() {
     if (ended) {
         // 当前固定播放的歌已结束：npPlay 只负责当前音轨，切换当前房间的歌由旁边的独立「切换播放」按钮完成
         playBtn.disabled = true;
-        if (!audio.paused) audio.pause();
+        if (!audio.paused) { audio.pause(); npAudioIntentRev++; }
         npWantedPlay = false;
         setNpPlayButton('▶', '同步听');
     }
@@ -4517,9 +5224,9 @@ function updateNpBar() {
     updateNpTime();
 }
 function npTick() {
+    updateNpBar();
     const info = npActiveInfo();
     if (!info) return;
-    updateNpBar();
     if (npWantedPlay) {
         const audio = $('npAudio');
         if (audio && !audio.paused) {
@@ -4529,12 +5236,9 @@ function npTick() {
             }
         }
     }
-    if (S.state && S.state.mode !== 'offline') {
-        const box = $('npBox');
-        if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
-            const pos = npPosition(info);
-            box.textContent = '♪ 正在播放：' + info.title + ' ' + npFmt(pos) + (info.dur ? ' / ' + npFmt(info.dur) : '') + '（' + (npEnded(info) ? '已结束' : '同步中') + '）';
-        }
+    const box = $('npBox');
+    if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+        box.textContent = npMusicBoxText();
     }
 }
 // ---------------- 同步听音量（默认 30%，每次调整写入 localStorage，刷新/下次打开沿用） ----------------
@@ -4568,10 +5272,36 @@ function bindNpBar() {
         if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return; }
         const a = $('npAudio');
         if (!a) return;
+        npUnlockHoldKey = '';
+        const locked = npRoomLockGet();
+        if (locked) {
+            const lockedInfo = npLockedActiveInfo(locked);
+            if (!lockedInfo) {
+                toast(npLockedStatusText(locked));
+                updateNpBar();
+                return;
+            }
+            if (!lockedInfo.url) { toast('锁定房间的这首歌暂无可播放地址'); updateNpBar(); return; }
+            // 锁定后的主按钮只操作锁定房间这一条音轨：播放中→暂停；暂停/被拦截→继续或重试；结束→等待。
+            // 它不读取当前查看房间的歌曲、不探测其是否结束、不弹解除确认。
+            if (!a.paused) {
+                npAudioIntentRev++;
+                a.pause(); npWantedPlay = false;
+                npLockedRetryNeeded = false;
+                updateNpBar();
+                return;
+            }
+            if (npEnded(lockedInfo, a)) { toast('锁定房间的这首歌已经结束，正在等待下一首'); updateNpBar(); return; }
+            npWantedPlay = true;
+            syncNpPlay();
+            updateNpBar();
+            return;
+        }
         const info = npActiveInfo();
         const viewed = viewedNpInfo();
-        // 正在播放 → 暂停
+        // 普通同步听：正在播放 → 暂停
         if (info && !a.paused) {
+            npAudioIntentRev++;
             a.pause(); npWantedPlay = false;
             setNpPlayButton('▶', '同步听');
             return;
@@ -4580,7 +5310,7 @@ function bindNpBar() {
         let target = (viewed && viewed.url) ? viewed : info;
         if (!target) { toast('当前没有可播放的音乐'); return; }
         if (viewed && viewed.url) {
-            npActive = { accountId: S.accountId || '', info: viewed };
+            npActive = { accountId: S.accountId || '', roomId: npViewedRoomId(), info: viewed };
             loadNpAudio(viewed);
             npPromptedKey = (S.accountId || '') + '|' + viewed.key;
             // 手动点同步听切换：把这首歌记为已选中“播放”（固定播这首），之后回访其他房间不会又自动切走
@@ -4592,6 +5322,43 @@ function bindNpBar() {
         npWantedPlay = true;
         syncNpPlay();
     };
+    const lockBtn = $('npRoomLock');
+    const lockPop = $('npLockPopover');
+    if (lockBtn) {
+        lockBtn.onclick = npOnRoomLockButtonClick;
+        lockBtn.addEventListener('mouseenter', () => { if (npRoomLockGet()) npScheduleLockPopover(true, false); });
+        lockBtn.addEventListener('mouseleave', () => { if (!npLockPopoverPinned) npScheduleLockPopover(false); });
+        lockBtn.addEventListener('focus', () => { if (npRoomLockGet() && !npLockPopoverPinned) npShowLockPopover(false); });
+        lockBtn.addEventListener('blur', () => { if (!npLockPopoverPinned) npScheduleLockPopover(false); });
+    }
+    if (lockPop) {
+        const cancelHide = () => { if (npLockHideTimer) { clearTimeout(npLockHideTimer); npLockHideTimer = null; } };
+        lockPop.addEventListener('mouseenter', cancelHide);
+        lockPop.addEventListener('focusin', cancelHide);
+        lockPop.addEventListener('mouseleave', () => { if (!npLockPopoverPinned) npScheduleLockPopover(false); });
+        lockPop.addEventListener('focusout', () => { if (!npLockPopoverPinned) npScheduleLockPopover(false); });
+    }
+    const lockPopUnlock = $('npLockPopoverUnlock');
+    if (lockPopUnlock) lockPopUnlock.onclick = (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        npUnlockCurrentRoomFromPopover();
+    };
+    const lockPopClose = $('npLockPopoverClose');
+    if (lockPopClose) lockPopClose.onclick = (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        npHideLockPopover(true);
+    };
+    document.addEventListener('click', (ev) => {
+        if (!npLockPopoverPinned || !lockPop || lockPop.hidden) return;
+        const target = ev && ev.target;
+        if (typeof lockPop.contains === 'function' && lockPop.contains(target)) return;
+        if (lockBtn && typeof lockBtn.contains === 'function' && lockBtn.contains(target)) return;
+        npHideLockPopover(true);
+    });
+    document.addEventListener('keydown', (ev) => {
+        if (ev && (ev.key === 'Escape' || ev.key === 'Esc') && lockPop && !lockPop.hidden) npHideLockPopover(true);
+    });
+    window.addEventListener('resize', () => { if (lockPop && !lockPop.hidden) npLockPopoverPosition(); });
     const switchViewed = $('npSwitchViewed');
     if (switchViewed) switchViewed.onclick = (ev) => {
         if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
@@ -4607,7 +5374,9 @@ function bindNpBar() {
     if (audio) {
         audio.addEventListener('ended', () => {
             try { if (audio.dataset && audio.dataset.npKey) npRememberEndedKey(audio.dataset.npKey); } catch { /* 忽略 */ }
+            npAudioIntentRev++;
             npWantedPlay = false;
+            npLockedRetryNeeded = false;
             setNpPlayButton('▶', '同步听');
             updateNpBar();
         });
@@ -4615,6 +5384,15 @@ function bindNpBar() {
             if (audio.getAttribute('src')) appendLogLine('同步听：音频加载失败（可能是音源限制或需要登录）');
         });
     }
+    const reconcileNpRoomObservations = () => {
+        if (!document.hidden) {
+            try { updateNpBar(); } catch { /* 忽略 */ }
+            if (typeof loadAccounts === 'function') loadAccounts().catch(() => {});
+        }
+    };
+    document.addEventListener('visibilitychange', reconcileNpRoomObservations);
+    window.addEventListener('online', reconcileNpRoomObservations);
+    window.addEventListener('focus', reconcileNpRoomObservations);
     setInterval(npTick, 1000);
 }
 
@@ -6830,7 +7608,7 @@ async function saveConfigModule(module, st, isBot) {
 // ============================================================
 function renderMusicDrawerFromState() {
     const st = S.state;
-    const auto = $('m-autoplay'), direct = $('m-direct'), fmBtn = $('btnFm'), box = $('npBox');
+    const auto = $('m-autoplay'), direct = $('m-direct'), fmRoamChk = $('m-fm-roam'), fmBtn = $('btnFm'), box = $('npBox');
     if (!st) return;
     const mu = st.music || {};
     const syncChk = $('m-sync-listen');
@@ -6839,27 +7617,37 @@ function renderMusicDrawerFromState() {
     }
     if (auto && document.activeElement !== auto) auto.checked = mu.autoPlay !== false;
     if (direct && document.activeElement !== direct) direct.checked = mu.directMode !== false;
-    const fmOn = !!(mu.fm && mu.fm.enabled);
+    const fmRoam = mu.fmRoam === true;
+    S.fmRoamEnabled = fmRoam;
+    if (fmRoamChk && document.activeElement !== fmRoamChk) fmRoamChk.checked = fmRoam;
+    const fmOn = fmRoam && !!(mu.fm && mu.fm.enabled);
     S.fmEnabled = fmOn;
     if (fmBtn) {
         fmBtn.classList.toggle('on', fmOn);
         fmBtn.classList.toggle('off', !fmOn);
         fmBtn.textContent = '📻 FM漫游';
-        fmBtn.title = fmOn ? 'FM 漫游已开启（点击结束）' : 'FM 漫游未开启（点击开启）';
+        fmBtn.disabled = !fmRoam;
+        fmBtn.title = !fmRoam
+            ? 'FM 漫游总开关未开启（请先勾选上方「FM 漫游总开关」）'
+            : (fmOn ? 'FM 漫游已开启（点击结束）' : 'FM 漫游未开启（点击开启）');
     }
     if (box) {
-        const info = npInfo(mu.np || (st.room && st.room.np));
-        if (!info) box.textContent = '当前没有播放音乐（在下方搜索并点播，或在房间发送「/点播 歌名」）';
-        else box.textContent = '♪ 当前播放：' + info.title + (info.url ? '' : '（无可用播放地址）');
+        // 锁定期间这里显示锁定房间的音轨/等待状态；其他房间的 np 仍加载，但只在同步听栏作“未播放”提示。
+        box.textContent = npMusicBoxText();
     }
     renderMusicLibrary();
 }
+// 收藏/历史身份键：只按「歌名+歌手」比较（与后端 src/music-library.js 的 librarySongKey 保持一致），
+// 这样搜索结果（带网易/QQ id）与从房间 np 记录的历史（旧 direct 行）能互相识别收藏星标；
+// 仅统一全/半角、大小写、多余空白，保留 (Live) 等括号版本信息。
+function musicLibNormText(v) {
+    return String(v == null ? '' : v).normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+}
 function musicKeyOf(song) {
     if (!song) return '';
-    const id = String(song.id || '').trim();
-    const src = String(song.source || '').trim().toLowerCase();
-    if (id) return src + ':' + id;
-    return src + ':' + String(song.name || '').trim().toLowerCase() + ':' + String(song.artist || '').trim().toLowerCase();
+    const name = musicLibNormText(song.name != null ? song.name : (song.song != null ? song.song : song.title));
+    if (!name) return '';
+    return name + '\u0001' + musicLibNormText(song.artist);
 }
 function isMusicFav(song) {
     const favs = (S.state && S.state.music && S.state.music.favorites) || [];
@@ -6896,12 +7684,8 @@ function appendLibrarySongRow(box, song, showTime) {
     play.style.cssText = 'padding:5px 12px;flex-shrink:0';
     play.textContent = '点播';
     play.onclick = () => {
-        // 历史记录可能只有房间 np 信息，补成 play() 能接受的结构
-        const target = {
-            id: song.id, name: song.name, artist: song.artist, source: song.source,
-            duration: song.duration, fee: song.fee, shareURL: song.shareURL || song.url || '', url: song.url || song.shareURL || ''
-        };
-        playSong(target, play);
+        // 收藏/历史不再照发旧播放地址：交给后端 replay 流程（先快检旧地址缓存，失败再按 ID/歌名+歌手重新找源）。
+        playSong(song, play, true);
     };
     row.appendChild(play);
     box.appendChild(row);
@@ -7016,13 +7800,16 @@ function renderMusicSongs() {
         list.appendChild(row);
     });
 }
-async function playSong(song, btn) {
+async function playSong(song, btn, fromLibrary) {
     if (!S.accountId || !song) return;
     if (btn) { btn.disabled = true; btn.textContent = '点播中…'; }
-    const r = await post('/api/music/play', { accountId: S.accountId, song });
+    const payload = fromLibrary
+        ? { accountId: S.accountId, song, fromLibrary: true }
+        : { accountId: S.accountId, song };
+    const r = await post('/api/music/play', payload);
     if (btn) { btn.disabled = false; btn.textContent = '点播'; }
-    if (!r.ok) { toast('点播失败：' + (r.error || '')); return; }
-    toast('已点歌：' + (song.name || '').slice(0, 30));
+    if (!r.ok) { toast((fromLibrary ? '重播失败：' : '点播失败：') + (r.error || '')); return; }
+    toast((fromLibrary ? '已重播：' : '已点歌：') + (song.name || '').slice(0, 30));
     setTimeout(refreshState, 1200);
     setTimeout(refreshState, 4000);
 }
@@ -7751,6 +8538,21 @@ async function init() {
         const r = await post('/api/music/config', { accountId: S.accountId, directMode: $('m-direct').checked });
         if (!r.ok) { toast('保存失败：' + (r.error || '')); refreshState(); }
     };
+    if ($('m-fm-roam')) $('m-fm-roam').onchange = async () => {
+        const chk = $('m-fm-roam');
+        const on = !!chk.checked;
+        const r = await post('/api/music/config', { accountId: S.accountId, fmRoam: on });
+        if (!r.ok) {
+            chk.checked = !on;
+            toast('保存失败：' + (r.error || ''));
+            refreshState();
+            return;
+        }
+        S.fmRoamEnabled = on;
+        if (!on) S.fmEnabled = false;
+        toast(on ? 'FM 漫游总开关已开启' : 'FM 漫游总开关已关闭');
+        refreshState();
+    };
     if ($('loungeShowDetail')) $('loungeShowDetail').onchange = () => {
         try { localStorage.setItem(LOUNGE_DETAIL_KEY, $('loungeShowDetail').checked ? '1' : '0'); } catch { /* 忽略 */ }
         renderLoungeRooms();
@@ -7774,6 +8576,7 @@ async function init() {
     updateLoungeLangButton();
     if ($('btnFm')) $('btnFm').onclick = async () => {
         if (!S.accountId) return;
+        if (!S.fmRoamEnabled) { toast('请先在音乐点播中勾选「FM 漫游总开关」'); return; }
         const on = !S.fmEnabled;
         const r = await post('/api/music/fm', { accountId: S.accountId, on });
         if (!r.ok) { toast('FM 操作失败：' + (r.error || '')); return; }
