@@ -34,12 +34,39 @@
 
 ## 🎨 皮肤界面预览
 
-| 主题 | 风格 | Windows 桌面端 | 手机端 |
-|---|---|---|---|
-| 🏝️ 动物岛（`island`） | 暖奶油 · 薄荷绿 · 圆润立体 | [denpara-island-pc.png](previews/denpara-island-pc.png) | [denpara-island-mobile.png](previews/denpara-island-mobile.png) |
-| 🎞️ 灰阶像素（`dither`） | 黑白灰 · 抖动网点 · 像素硬边 | [denpara-dither-pc.png](previews/denpara-dither-pc.png) | [denpara-dither-mobile.png](previews/denpara-dither-mobile.png) |
-| 🖍️ 稚拙涂鸦（`naive`） | 奶油纸 · 蜡笔色 · 手绘线条 | [denpara-naive-pc.png](previews/denpara-naive-pc.png) | [denpara-naive-mobile.png](previews/denpara-naive-mobile.png) |
-| 💿 Y2K 千禧未来（`y2k`） | 金属铬 · 电光蓝 · 像素星与果冻键 | [denpara-y2k-pc.png](previews/denpara-y2k-pc.png) | [denpara-y2k-mobile.png](previews/denpara-y2k-mobile.png) |
+面板左下角 🎨 可切换主题，当前共 10 套配色/皮肤。下面是 4 套独立制作的皮肤截图（左：Windows 桌面端 · 右：手机端）。
+
+### 🏝️ 动物岛 · `island`
+
+> 暖奶油 · 薄荷绿 · 圆润立体
+
+| Windows 桌面端 | 手机端 |
+|---|---|
+| ![动物岛 桌面端](previews/denpara-island-pc.png) | ![动物岛 手机端](previews/denpara-island-mobile.png) |
+
+### 🎞️ 灰阶像素 · `dither`
+
+> 黑白灰 · 抖动网点 · 像素硬边
+
+| Windows 桌面端 | 手机端 |
+|---|---|
+| ![灰阶像素 桌面端](previews/denpara-dither-pc.png) | ![灰阶像素 手机端](previews/denpara-dither-mobile.png) |
+
+### 🖍️ 稚拙涂鸦 · `naive`
+
+> 奶油纸 · 蜡笔色 · 手绘线条
+
+| Windows 桌面端 | 手机端 |
+|---|---|
+| ![稚拙涂鸦 桌面端](previews/denpara-naive-pc.png) | ![稚拙涂鸦 手机端](previews/denpara-naive-mobile.png) |
+
+### 💿 Y2K 千禧未来 · `y2k`
+
+> 金属铬 · 电光蓝 · 像素星与果冻键
+
+| Windows 桌面端 | 手机端 |
+|---|---|
+| ![Y2K 桌面端](previews/denpara-y2k-pc.png) | ![Y2K 手机端](previews/denpara-y2k-mobile.png) |
 
 ## 🚀 快速开始
 
