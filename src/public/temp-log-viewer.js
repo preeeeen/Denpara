@@ -368,14 +368,40 @@
     function rememberedOptionIndex(options, saved) {
         const list = Array.isArray(options) ? options : [];
         if (!saved) return -1;
-        let idx = list.findIndex(o => o.accountId === String(saved.accountId) && o.roomKey === String(saved.roomKey));
-        if (idx < 0 && saved.byAccount) {
-            let cur = '';
-            try { cur = String((typeof S !== 'undefined' && S && S.accountId) || ''); } catch { cur = ''; }
-            const roomKey = cur && saved.byAccount[cur];
-            if (roomKey) idx = list.findIndex(o => o.accountId === cur && o.roomKey === String(roomKey));
-        }
+        let idx = -1;
+        // 优先当前面板账号在本浏览器记住的上次房间，再退回全局上次选择
+        let cur = '';
+        try { cur = String((typeof S !== 'undefined' && S && S.accountId) || ''); } catch { cur = ''; }
+        const roomKey = cur && saved.byAccount && saved.byAccount[cur];
+        if (roomKey) idx = list.findIndex(o => o.accountId === cur && o.roomKey === String(roomKey));
+        if (idx < 0) idx = list.findIndex(o => o.accountId === String(saved.accountId) && o.roomKey === String(saved.roomKey));
         return idx;
+    }
+    /**
+     * 打开查看器时的默认选择：优先「当前面板账号 + 当前所在房间的聊天记录」，其次当前账号记住的上次房间，
+     * 再次全局上次选择，最后第一条记录。纯函数便于 VM 单测。
+     * @returns {{idx:number, fromCurrent:boolean, fromSaved:boolean}}
+     */
+    function pickInitialRoomIndex(options, saved, curAccountId, curRoomId) {
+        const list = Array.isArray(options) ? options : [];
+        const curAcc = String(curAccountId || '');
+        if (curAcc) {
+            let idx = list.findIndex(o => o && o.accountId === curAcc && o.isActive === true);
+            if (idx < 0 && curRoomId) {
+                idx = list.findIndex(o => o && o.accountId === curAcc && String(o.roomKey) === String(curRoomId));
+            }
+            if (idx >= 0) return { idx, fromCurrent: true, fromSaved: false };
+            const rememberedRoom = saved && saved.byAccount && saved.byAccount[curAcc];
+            if (rememberedRoom) {
+                idx = list.findIndex(o => o && o.accountId === curAcc && String(o.roomKey) === String(rememberedRoom));
+                if (idx >= 0) return { idx, fromCurrent: false, fromSaved: true };
+            }
+        }
+        if (saved) {
+            const idx = list.findIndex(o => o && o.accountId === String(saved.accountId) && o.roomKey === String(saved.roomKey));
+            if (idx >= 0) return { idx, fromCurrent: false, fromSaved: true };
+        }
+        return { idx: list.length ? 0 : -1, fromCurrent: false, fromSaved: false };
     }
 
     // ---------------- 样式（自注入，删除本文件即一并消失） ----------------
@@ -552,7 +578,7 @@ header.temp-log-top {
                         '<select id="tempLogRoomPick" aria-label="选择要预览的账号和房间"><option value="-1">正在读取已保存的房间…</option></select>' +
                         '<button type="button" class="primary" id="tempLogLoadRoom" disabled>打开所选记录</button>' +
                     '</div>' +
-                    '<div class="temp-log-pick-hint" id="tempLogRoomPickHint">按账号/房间列出本机保存的聊天记录；只读预览，不改动原记录。会记住上次选中的房间 ID。</div>' +
+                    '<div class="temp-log-pick-hint" id="tempLogRoomPickHint">按账号/房间列出本机保存的聊天记录；只读预览，不改动原记录。点🗒️打开时默认定位到当前账号当前房间的记录。</div>' +
                 '</div>' +
                 '<div class="temp-log-or">—— 或者导入电脑里的聊天记录文件 ——</div>' +
                 '<div class="temp-log-actions">' +
@@ -884,6 +910,15 @@ function viewerAtBottom() {
     function currentPanelAccountId() {
         try { return String((typeof S !== 'undefined' && S && S.accountId) || ''); } catch { return ''; }
     }
+    function currentPanelRoomId() {
+        try {
+            const cur = currentPanelAccountId();
+            if (cur && typeof S !== 'undefined' && S && S.accountId === cur && S.state && S.state.room) {
+                return String(S.state.room.id || '');
+            }
+        } catch { /* 忽略 */ }
+        return '';
+    }
     function viewerToast(msg) {
         try { if (typeof toast === 'function') { toast(msg); return; } } catch { /* 忽略 */ }
         if (state.els.roomPickHint) state.els.roomPickHint.textContent = String(msg || '');
@@ -971,13 +1006,17 @@ function viewerAtBottom() {
             }
             state.roomOptions = options;
             let idx = -1;
+            let autoLoadIdx = -1;
             if (opts.keepSelection && state.source) idx = options.findIndex(o => o.accountId === state.source.accountId && o.roomKey === state.source.roomKey);
-            if (idx < 0 && (opts.autoLoad || opts.keepSelection)) idx = rememberedOptionIndex(options, readSavedSelection());
             if (idx < 0 && !opts.keepSelection) {
-                const cur = currentPanelAccountId();
-                idx = options.findIndex(o => o.accountId === cur && o.isActive);
+                // 点击🗒️聊天记录按钮：默认直接打开当前面板账号当前所在房间的记录（不再被上次记住的其他账号/房间抢走）
+                const picked = pickInitialRoomIndex(options, readSavedSelection(), currentPanelAccountId(), currentPanelRoomId());
+                idx = picked.idx;
+                if (picked.fromCurrent || picked.fromSaved) autoLoadIdx = idx;
+            } else if (idx < 0) {
+                idx = rememberedOptionIndex(options, readSavedSelection());
+                if (idx < 0 && options.length) idx = 0;
             }
-            if (idx < 0 && !opts.keepSelection) idx = options.length ? 0 : -1;
             state.selectedIndex = idx;
             fillRoomSelect(state.els.roomPick, options, false, idx >= 0 ? idx : 0);
             fillRoomSelect(state.els.roomSwitch, options, true, idx);
@@ -985,13 +1024,12 @@ function viewerAtBottom() {
                 if (!options.length) state.els.roomPickHint.textContent = '还没有保存的聊天记录。可以继续用下面的「导入本地文件」。';
                 else {
                     const errs = catalogs.filter(c => c.error);
-                    state.els.roomPickHint.textContent = '共 ' + accounts.length + ' 个账号、' + options.length + ' 个房间记录。点开后默认按「账号 + 房间 ID」记住上次选择；只读预览，不改动原记录。' + (errs.length ? '（' + errs.length + ' 个账号读取失败）' : '');
+                    state.els.roomPickHint.textContent = '共 ' + accounts.length + ' 个账号、' + options.length + ' 个房间记录。打开时默认跳到当前账号当前房间的记录；当前房间暂无记录时回退到该账号上次查看的房间。只读预览，不改动原记录。' + (errs.length ? '（' + errs.length + ' 个账号读取失败）' : '');
                 }
             }
             syncDialogLoadButton();
             if (opts.autoLoad && state.openToken === openTokenAtStart) {
-                const savedIdx = rememberedOptionIndex(options, readSavedSelection());
-                if (savedIdx >= 0) await loadRoomOption(options[savedIdx]);
+                if (autoLoadIdx >= 0 && options[autoLoadIdx]) await loadRoomOption(options[autoLoadIdx]);
             }
         } catch (e) {
             if (token !== state.roomCatalogToken || !state.open) return;
@@ -1346,12 +1384,13 @@ function viewerAtBottom() {
         bindGlobal();
     }
 
-    ROOT.__DRRR_TEMP_LOG_VIEWER__ = {
+        ROOT.__DRRR_TEMP_LOG_VIEWER__ = {
         NOTICE_TEXT,
         open, close,
         parseLogText, parseLogData, parseTextLog, normalizeEntry,
-        filterEntries, normalizeSearchFilters, hasActiveSearch, readSavedSelection,
-        isOpen: () => state.open
+            filterEntries, normalizeSearchFilters, hasActiveSearch, readSavedSelection,
+            pickInitialRoomIndex,
+            isOpen: () => state.open
     };
 
     if (typeof document !== 'undefined') {

@@ -1241,7 +1241,10 @@ async function switchAccount(id) {
     const dr = $('drawer');
     if (dr) dr.classList.remove('open');
     cfgDrawerAccountId = null;
-    if (id !== S.accountId) S._acctPopId = id;
+    if (id !== S.accountId) {
+        flushPendingBotAutoSaves();
+        S._acctPopId = id;
+    }
     S.accountId = id;
     try { localStorage.setItem(CURRENT_ACCOUNT_KEY, id); } catch { /* 忽略 */ }
     if (isNarrowChatBar()) markMobileAccountEntered();
@@ -4857,29 +4860,35 @@ function parseCombinedWhitelist(text) {
     return { whitelist: parseWhitelistLines(protectLines.join('\n')) };
 }
 
-function buildFeatureBars(st, isBot) {
+/** bot 的 AI 行为开关与提示词（位于 AI 配置 → 行为页签）；点击亮灯仍即时 saveFeatureToggle */
+function buildAiBehaviorBars(st) {
     const ai = st.ai || {};
     const tg = ai.toggles || {};
     const prompts = ai.prompts || {};
     const bars = [];
-    // 轻言轻语开关：bot 与聊天账号都有（bot 默认开启；聊天账号默认关闭）
-    bars.push(featBar('meMode', '轻言轻语', isBot ? (ai.meMode !== false) : (ai.meMode === true), ''));
-    if (isBot) {
-        bars.push(featBar('enabled', 'AI 引擎', ai.enabled !== false, ''));
-        bars.push(featBar('autoSend', '自动回复', ai.autoSend !== false, ''));
-        bars.push(featBar('welcome', '欢迎新人', !!tg.welcome,
-            '<div class="field"><label>欢迎新人提示词（{name} 会替换为新人名字）</label><textarea id="cfg-p-welcome" rows="3">' + esc(prompts.welcome || '') + '</textarea></div>'));
-        bars.push(featBar('leave', '送别离开', !!tg.leave,
-            '<div class="field"><label>送别提示词（{name} 会替换为离开者名字）</label><textarea id="cfg-p-farewell" rows="3">' + esc(prompts.farewell || '') + '</textarea></div>'));
-        bars.push(featBar('interject', '主动插嘴', !!tg.interject,
-            '<div class="field"><label>主动插嘴概率（%）</label><input type="number" id="cfg-interject-chance" min="0" max="100" step="1" value="' + esc(Number.isFinite(Number(ai.interjectChance)) ? ai.interjectChance : 10) + '"></div>' +
-            '<div class="field"><label>主动插嘴提示词</label><textarea id="cfg-p-interject" rows="3">' + esc(prompts.interject || '') + '</textarea></div>'));
-        bars.push(featBar('guard', '脏话安保', tg.guard !== false,
-            '<div class="field"><label>违禁词（安保用，逗号 / 换行分隔）</label><textarea id="cfg-banned" rows="3">' + esc(ai.bannedWords || '') + '</textarea></div>'));
-    }
+    bars.push(featBar('meMode', '轻言轻语', ai.meMode !== false, ''));
+    bars.push(featBar('enabled', 'AI 引擎', ai.enabled !== false, ''));
+    bars.push(featBar('autoSend', '自动回复', ai.autoSend !== false, ''));
+    bars.push(featBar('welcome', '欢迎新人', !!tg.welcome,
+        '<div class="field"><label>欢迎新人提示词（{name} 会替换为新人名字）</label><textarea id="cfg-p-welcome" rows="3">' + esc(prompts.welcome || '') + '</textarea></div>'));
+    bars.push(featBar('leave', '送别离开', !!tg.leave,
+        '<div class="field"><label>送别提示词（{name} 会替换为离开者名字）</label><textarea id="cfg-p-farewell" rows="3">' + esc(prompts.farewell || '') + '</textarea></div>'));
+    bars.push(featBar('interject', '主动插嘴', !!tg.interject,
+        '<div class="field"><label>主动插嘴概率（%）</label><input type="number" id="cfg-interject-chance" min="0" max="100" step="1" value="' + esc(Number.isFinite(Number(ai.interjectChance)) ? ai.interjectChance : 10) + '"></div>' +
+        '<div class="field"><label>主动插嘴提示词</label><textarea id="cfg-p-interject" rows="3">' + esc(prompts.interject || '') + '</textarea></div>'));
     return bars.join('') +
-        (isBot ? ('<div class="field" style="margin-top:4px"><label>日结 / AI 日记时间（HH:MM）</label><input type="text" id="cfg-diary-time" value="' + esc(ai.diaryTime || '23:57') + '" placeholder="23:57"></div>' +
-            '<div class="hint">日记/日结按上面的时间自动生成；欢迎、送别、主动插嘴和安保开关仍由右侧按钮即时切换。</div>') : '') +
+        '<div class="field" style="margin-top:4px"><label>日结 / AI 日记时间（HH:MM）</label><input type="text" id="cfg-diary-time" value="' + esc(ai.diaryTime || '23:57') + '" placeholder="23:57"></div>' +
+        '<div class="hint">日记/日结按上面的时间自动生成；轻言轻语、AI 引擎、自动回复、欢迎、送别、主动插嘴的亮灯点击即保存。修改提示词、概率或时间后请点下方「保存 AI 配置」。</div>';
+}
+
+/** 聊天账号旧「功能」模块：仅保留轻言轻语 + 保存按钮（bot 改用 AI 配置 → 行为） */
+function buildFeatureBars(st, isBot) {
+    const ai = st.ai || {};
+    if (isBot) return buildAiBehaviorBars(st);
+    const bars = [];
+    // 轻言轻语开关：聊天账号默认关闭
+    bars.push(featBar('meMode', '轻言轻语', ai.meMode === true, ''));
+    return bars.join('') +
         '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="features">💾 保存功能设置</button></div>';
 }
 
@@ -5119,17 +5128,16 @@ function readRulesPayload() {
     };
 }
 
-/** 从当前配置表单里取一份完整的 AI 配置（人设 + 模型/API + 规则 + 提示词 + 行为开关） */
-function collectAiPresetFromForm() {
+/** 读取 AI 行为页签：轻言轻语 / AI 引擎 / 自动回复 / 欢迎 / 送别 / 插嘴 / 日结时间（不含脏话安保与播报） */
+function readAiBehaviorPayload() {
     const val = (id) => { const e = $(id); return e ? e.value : ''; };
-    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
     const featOn = (key) => {
         const el = document.querySelector('.feat-light[data-feat-toggle="' + key + '"]');
         if (el) return el.classList.contains('on');
-        return !!(S.state && S.state.ai && S.state.ai[key]);
+        const ai = (S.state && S.state.ai) || {};
+        if (key === 'enabled' || key === 'autoSend' || key === 'meMode') return ai[key] !== false;
+        return !!(ai.toggles && ai.toggles[key]);
     };
-    const list = validateAiListForSave(collectAiCards());
-    const rules = readRulesPayload();
     const chanceRaw = val('cfg-interject-chance').trim();
     let interjectChance = 10;
     if (chanceRaw !== '') {
@@ -5140,10 +5148,8 @@ function collectAiPresetFromForm() {
         interjectChance = Number(S.state.ai.interjectChance);
     }
     const toggles = {};
-    for (const k of ['welcome', 'leave', 'interject', 'guard']) toggles[k] = featOn(k);
+    for (const k of ['welcome', 'leave', 'interject']) toggles[k] = featOn(k);
     return {
-        persona: val('cfg-persona'),
-        ais: list,
         prompts: {
             welcome: val('cfg-p-welcome'),
             farewell: val('cfg-p-farewell'),
@@ -5153,9 +5159,21 @@ function collectAiPresetFromForm() {
         enabled: featOn('enabled'),
         autoSend: featOn('autoSend'),
         meMode: featOn('meMode'),
-        bannedWords: val('cfg-banned'),
         interjectChance,
-        diaryTime: val('cfg-diary-time').trim() || '23:57',
+        diaryTime: val('cfg-diary-time').trim() || '23:57'
+    };
+}
+
+/** 从当前配置表单里取一份预设的 AI 配置（模型/人设/规则/行为，不含脏话安保与定时播报） */
+function collectAiPresetFromForm() {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const list = validateAiListForSave(collectAiCards());
+    const rules = readRulesPayload();
+    const behavior = readAiBehaviorPayload();
+    return {
+        persona: val('cfg-persona'),
+        ais: list,
+        ...behavior,
         nicknames: Array.isArray(S.nicknames) ? S.nicknames.slice() : [],
         ...rules
     };
@@ -5242,7 +5260,8 @@ function bindAiPresets() {
     });
 }
 
-function buildScheduleSection(st) {
+/** 定时播报表单字段（bot「Bot 配置」与 chat「定时播报」模块共用；不含保存按钮） */
+function buildScheduleFields(st) {
     const ai = st.ai || {};
     const tg = ai.toggles || {};
     const mode = ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
@@ -5253,8 +5272,599 @@ function buildScheduleSection(st) {
             '<div><label>抖动（分钟）</label><input type="number" id="cfg-schedule-jitter" min="0" step="1" value="' + esc(ai.hourlyJitterMin ?? 2) + '" title="仅 interval 模式生效"></div>' +
         '</div>' +
         '<div class="field"><label>播报内容池（每行一条，随机抽取，尽量不连续重复）</label><textarea id="cfg-schedule-messages" rows="5" placeholder="例如：&#10;{cn_time}，休息一下喵～&#10;{time} {weekday}，陪我说说话吧">' + esc((ai.hourlyMessages || []).join('\n')) + '</textarea></div>' +
-        '<div class="hint">占位符：<code>{time}</code> 15:07 · <code>{cn_time}</code> 一五〇七 · <code>{hour}</code> 15 · <code>{minute}</code> 07 · <code>{weekday}</code> 周六</div>' +
+        '<div class="hint">占位符：<code>{time}</code> 15:07 · <code>{cn_time}</code> 一五〇七 · <code>{hour}</code> 15 · <code>{minute}</code> 07 · <code>{weekday}</code> 周六</div>';
+}
+
+/** 读取并校验定时播报字段，返回可直接合并进 ai 的对象（校验规则与原定时播报模块一致） */
+function readScheduleFieldsPayload() {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    const interval = Number(val('cfg-hourly-min'));
+    const jitter = Number(val('cfg-schedule-jitter') || 0);
+    if (!Number.isFinite(interval) || interval < 1) throw new Error('播报间隔需为不小于 1 的分钟数');
+    if (!Number.isFinite(jitter) || jitter < 0) throw new Error('随机抖动需为不小于 0 的分钟数');
+    const messages = String(val('cfg-schedule-messages') || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const enabled = checked('cfg-schedule-enabled');
+    if (enabled && !messages.length) throw new Error('启用定时播报时，至少填写一条播报内容');
+    return {
+        toggles: { hourly: enabled },
+        hourlyMode: val('cfg-schedule-mode') === 'interval' ? 'interval' : 'fixed',
+        hourlyIntervalMin: interval,
+        hourlyJitterMin: jitter,
+        hourlyMessages: messages
+    };
+}
+
+function buildScheduleSection(st) {
+    return buildScheduleFields(st) +
         '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="schedule">💾 保存定时播报</button></div>';
+}
+
+/** Bot 配置 → 自定义触发词：两级原生 details 折叠；每条逻辑指令一行摘要，展开后编辑触发词、成功回复（可回复指令）与失败回复 */
+function buildBotCommandsFields(st) {
+    const lib = window.BotCommands;
+    if (!lib || !Array.isArray(lib.COMMANDS) || !Array.isArray(lib.GROUPS)) return '';
+    const ai = st.ai || {};
+    const aliases = (ai.commandAliases && typeof ai.commandAliases === 'object' && !Array.isArray(ai.commandAliases))
+        ? ai.commandAliases : {};
+    const replies = (ai.commandReplies && typeof ai.commandReplies === 'object' && !Array.isArray(ai.commandReplies))
+        ? ai.commandReplies : {};
+    const failureReplies = (ai.commandFailureReplies && typeof ai.commandFailureReplies === 'object' && !Array.isArray(ai.commandFailureReplies))
+        ? ai.commandFailureReplies : {};
+    const isReplyable = (cmd) => (typeof lib.isReplyable === 'function' ? lib.isReplyable(cmd.id) : !!cmd.replyable);
+    const groups = [];
+    for (const group of lib.GROUPS) {
+        const cmds = lib.commandsByGroup(group.key);
+        const items = [];
+        for (const cmd of cmds) {
+            const cur = lib.getCustomAliases(aliases, cmd.id);
+            const replyable = isReplyable(cmd);
+            const replyVal = replyable && typeof replies[cmd.id] === 'string' ? replies[cmd.id] : '';
+            const failure = failureReplies[cmd.id] && typeof failureReplies[cmd.id] === 'object' && !Array.isArray(failureReplies[cmd.id])
+                ? failureReplies[cmd.id] : {};
+            const failureOn = failure.enabled === true;
+            const failureText = typeof failure.text === 'string' ? failure.text : '';
+            const defaults = Array.isArray(cmd.defaults) ? cmd.defaults.join(' / ') : '';
+            const desc = '默认：' + defaults + (cmd.note ? '（' + cmd.note + '）' : '');
+            const status = [];
+            if (cur.length) status.push('自定义触发词');
+            if (replyable && replyVal.trim()) status.push('自定义回复');
+            if (failureOn) status.push('失败回复');
+            const statusText = status.length ? status.join('、') : '默认';
+            let edit = '<div class="field"><label>自定义触发词 <span class="hint">留空使用默认：' + esc(defaults) + '</span></label>' +
+                '<input type="text" id="bot-cmd-' + esc(cmd.id) + '" data-bot-command="' + esc(cmd.id) + '" value="' + esc(cur.join(', ')) + '" placeholder="留空使用默认；多个用逗号分隔"></div>';
+            if (replyable) {
+                const isSongCmd = cmd.id === 'song';
+                const replyNote = cmd.group === 'music'
+                    ? '点歌成功后自动回复；留空保留原提示（原本没有成功回执的则不额外发送）'
+                    : '留空使用默认回执';
+                const replyPlaceholder = cmd.group === 'music'
+                    ? (isSongCmd
+                        ? '留空不额外回复；可用 {user} 点歌人、{song} 歌名、{artist} 歌手'
+                        : '留空不额外回复；可用 {user} 代表点歌的人')
+                    : '留空使用默认回执；可用 {user} 代表发指令的人';
+                const replyVarsHint = isSongCmd ? '{user}/{song}/{artist}' : '{user}';
+                edit += '<div class="field"><label>自定义指令回复 <span class="hint">支持 ' + esc(replyVarsHint) + ' 占位符，' + esc(replyNote) + '</span></label>' +
+                    '<input type="text" id="bot-reply-' + esc(cmd.id) + '" data-bot-reply="' + esc(cmd.id) + '" value="' + esc(replyVal) + '" placeholder="' + esc(replyPlaceholder) + '"></div>';
+            }
+            const failureNote = '关闭：指令失败、无权限、用法错误或未在运行时完全不回复（原失败/错误提示也不发送）；开启：失败时按下面内容回复，留空沿用原默认失败提示（原本没有提示的仍不回复）。';
+            edit += '<div class="field bot-cmd-failure">' +
+                '<label class="bot-cmd-failure-toggle"><input type="checkbox" id="bot-failure-on-' + esc(cmd.id) + '" data-bot-failure-enabled="' + esc(cmd.id) + '"' + (failureOn ? ' checked' : '') + '> 开启失败回复</label>' +
+                '<input type="text" id="bot-failure-' + esc(cmd.id) + '" data-bot-failure-reply="' + esc(cmd.id) + '" value="' + esc(failureText) + '" placeholder="留空沿用原失败提示；可用 {user} 代表发指令的人">' +
+                '<div class="hint">' + esc(failureNote) + '</div>' +
+            '</div>';
+            items.push('<details class="bot-cmd-item" data-bot-command-row="' + esc(cmd.id) + '">' +
+                '<summary>' +
+                    '<span class="bot-cmd-name">' + esc(cmd.label) + '</span>' +
+                    '<span class="bot-cmd-default">' + esc(defaults) + '</span>' +
+                    '<span class="bot-cmd-state' + (status.length ? ' custom' : '') + '">' + esc(statusText) + '</span>' +
+                '</summary>' +
+                '<div class="bot-cmd-edit">' +
+                    '<div class="hint">' + esc(desc) + '</div>' +
+                    edit +
+                '</div>' +
+            '</details>');
+        }
+        groups.push('<details class="bot-cmd-group" data-bot-group="' + esc(group.key) + '">' +
+            '<summary>' + esc(group.title) + '（' + cmds.length + '）</summary>' +
+            '<div class="bot-cmd-list">' + items.join('') + '</div>' +
+        '</details>');
+    }
+    return '<div class="bot-cmd-groups">' + groups.join('') + '</div>' +
+        '<div class="hint">点击指令行展开编辑；填写自定义触发词后该指令只按自定义触发词匹配（需以 / 或 ／ 开头，多个用中英文逗号或换行分隔），留空保持默认指令。成功回复留空保持原提示，六条点歌的成功回复默认全部留白。每条指令可独立开启失败回复（默认关闭）：关闭时失败、无权限、用法错误或未在运行不回复；开启后失败时有自定义内容用普通消息回复，留空沿用原默认失败提示。</div>';
+}
+
+/** 读取并校验 Bot 自定义触发词输入框；只返回非空指令项，空对象表示全部恢复默认 */
+function readCommandAliasesPayload() {
+    const lib = window.BotCommands;
+    if (!lib || typeof lib.validateCommandAliases !== 'function') {
+        throw new Error('Bot 指令触发词模块未加载，请刷新面板后重试');
+    }
+    const raw = {};
+    for (const cmd of lib.COMMANDS) {
+        const el = document.getElementById('bot-cmd-' + cmd.id);
+        const list = lib.splitAliasInput(el ? el.value : '');
+        if (list.length) raw[cmd.id] = list;
+    }
+    const r = lib.validateCommandAliases(raw);
+    if (!r.ok) throw new Error(r.error);
+    return r.value;
+}
+
+/** 读取并校验 Bot 自定义指令回复（仅可回复指令）；返回包含全部可回复键的规范对象（含空字符串） */
+function readCommandRepliesPayload() {
+    const lib = window.BotCommands;
+    if (!lib || typeof lib.validateCommandReplies !== 'function') {
+        throw new Error('Bot 指令回复模块未加载，请刷新面板后重试');
+    }
+    const raw = {};
+    for (const cmd of lib.COMMANDS) {
+        const replyable = typeof lib.isReplyable === 'function' ? lib.isReplyable(cmd.id) : !!cmd.replyable;
+        if (!replyable) continue;
+        const el = document.getElementById('bot-reply-' + cmd.id);
+        raw[cmd.id] = el ? el.value : '';
+    }
+    const r = lib.validateCommandReplies(raw);
+    if (!r.ok) throw new Error(r.error);
+    return r.value;
+}
+
+/** 读取并校验 Bot 自定义失败回复（22 条指令逐项开关+模板）；返回全部指令键的规范对象 */
+function readCommandFailureRepliesPayload() {
+    const lib = window.BotCommands;
+    if (!lib || typeof lib.validateCommandFailureReplies !== 'function') {
+        throw new Error('Bot 失败回复模块未加载，请刷新面板后重试');
+    }
+    const raw = {};
+    for (const cmd of lib.COMMANDS) {
+        const chk = document.getElementById('bot-failure-on-' + cmd.id);
+        const el = document.getElementById('bot-failure-' + cmd.id);
+        raw[cmd.id] = { enabled: !!(chk && chk.checked), text: el ? el.value : '' };
+    }
+    const r = lib.validateCommandFailureReplies(raw);
+    if (!r.ok) throw new Error(r.error);
+    return r.value;
+}
+
+/** 读取并严格校验 Bot 配置 → 指令白名单（独立于原版保护白名单，仅通过 /api/ai 的 ai.commandWhitelist 保存） */
+function readCommandWhitelistPayload() {
+    const lib = window.BotCommands;
+    if (!lib || typeof lib.validateCommandWhitelist !== 'function') {
+        throw new Error('Bot 指令白名单模块未加载，请刷新面板后重试');
+    }
+    const enabled = !!((document.getElementById('cfg-bot-cmd-whitelist-enabled') || {}).checked);
+    const ta = document.getElementById('cfg-bot-cmd-whitelist');
+    const entries = parseWhitelistLines(ta ? ta.value : '');
+    const r = lib.validateCommandWhitelist({ enabled, entries });
+    if (!r.ok) throw new Error(r.error);
+    return r.value;
+}
+
+/** Bot 配置 → 指令白名单：独立开关 + 独立名单栏（不读写配置→名单里的保护白名单） */
+function buildCommandWhitelistSection(st) {
+    const ai = st.ai || {};
+    const cw = ai.commandWhitelist && typeof ai.commandWhitelist === 'object' ? ai.commandWhitelist : {};
+    const entries = Array.isArray(cw.entries) ? cw.entries : [];
+    return '<div data-bot-section="command-whitelist" style="margin-top:12px">' +
+        '<div class="sec-title">指令白名单</div>' +
+        '<div class="checks">' + chkHtml('cfg-bot-cmd-whitelist-enabled', '启用指令白名单', cw.enabled === true, '开启后 bot 只执行名单内成员发出的聊天指令（含主人指令与点歌指令）；关闭时保持原行为') + '</div>' +
+        '<div class="field"><label>指令白名单（每行一条：名字 或 名字|Tripcode）</label><textarea id="cfg-bot-cmd-whitelist" rows="6" placeholder="每行一个名字，或 名字|Tripcode（有 Tripcode 时只校验 Tripcode）">' + esc(whitelistToLines(entries)) + '</textarea></div>' +
+        '<div class="hint">独立于「名单 → 保护白名单」：这里的名单只控制 bot 是否执行指令，不影响安保、封禁豁免或 AI 回复筛选；修改这里不会改动原版白名单，反之亦然。开启后，不在名单里的人（包括主人）发来主人指令或点歌指令都会被忽略；留空则谁都不执行指令。有 Tripcode 的条目只校验 Tripcode，无 Tripcode 才按名字完全一致匹配。</div>' +
+    '</div>';
+}
+
+/** 单条自定义事件规则 HTML（默认收起；所有用户值经 esc 转义） */
+function buildCustomEventRuleHtml(rule) {
+    const lib = window.BotEvents;
+    const r = rule && typeof rule === 'object' ? rule : {};
+    const events = (lib && Array.isArray(lib.EVENTS)) ? lib.EVENTS : [];
+    const actions = (lib && Array.isArray(lib.ACTIONS)) ? lib.ACTIONS : [];
+    const ev = (lib && typeof lib.getEvent === 'function' && lib.getEvent(r.event)) || events.find(e => e.key === r.event) || null;
+    const ac = (lib && typeof lib.getAction === 'function' && lib.getAction(r.action)) || actions.find(a => a.key === r.action) || null;
+    const eventKey = ev ? ev.key : String(r.event || 'message');
+    const actionKey = ac ? ac.key : String(r.action || 'say');
+    const eventLabel = ev ? ev.label : eventKey;
+    const actionLabel = ac ? ac.label : actionKey;
+    const enabled = r.enabled !== false;
+    const name = String(r.name == null ? '' : r.name);
+    const id = String(r.id == null ? '' : r.id);
+    const needsText = !!(ac && ac.needsText);
+    const needsTarget = !!(ac && ac.needsTarget);
+    const textLabel = (ac && ac.textLabel) || '文本模板';
+    const textPlaceholder = (ac && ac.textPlaceholder) || '';
+    const targetPlaceholder = (ac && ac.targetPlaceholder) || '';
+    const maxName = (lib && lib.MAX_EVENT_NAME_LENGTH) || 60;
+    const maxPattern = (lib && lib.MAX_EVENT_PATTERN_LENGTH) || 200;
+    const maxText = (lib && lib.MAX_EVENT_TEXT_LENGTH) || 140;
+    const maxTarget = (lib && lib.MAX_EVENT_TARGET_LENGTH) || 140;
+    const hidden = ' style="display:none"';
+    const eventOptions = optionsHtml(events.map(e => [e.key, e.label]), eventKey);
+    const actionOptions = optionsHtml(actions.map(a => [a.key, a.label]), actionKey);
+    return '<details class="bot-event-rule" data-bot-event-row data-event-id="' + esc(id) + '">' +
+        '<summary>' +
+            '<span class="bot-event-name">' + esc(name.trim() || '未命名规则') + '</span>' +
+            '<span class="bot-event-meta"><span class="bot-event-event">' + esc(eventLabel) + '</span> → <span class="bot-event-action">' + esc(actionLabel) + '</span></span>' +
+            '<span class="bot-event-state' + (enabled ? ' on' : '') + '">' + (enabled ? '启用' : '停用') + '</span>' +
+        '</summary>' +
+        '<div class="bot-event-edit">' +
+            '<div class="bot-event-grid">' +
+                '<label class="bot-event-check"><input type="checkbox" data-bot-event-field="enabled"' + (enabled ? ' checked' : '') + '> 启用规则</label>' +
+                '<div class="field"><label>规则名（可选）</label><input type="text" data-bot-event-field="name" maxlength="' + maxName + '" value="' + esc(name) + '" placeholder="例如：欢迎新人"></div>' +
+                '<div class="field"><label>事件</label><select data-bot-event-field="event">' + eventOptions + '</select></div>' +
+                '<div class="field"><label>发送者正则</label><input type="text" data-bot-event-field="userPattern" maxlength="' + maxPattern + '" value="' + esc(r.userPattern || '') + '" placeholder="留空匹配所有人；匹配名字或 Tripcode，如 ^小明$"></div>' +
+                '<div class="field"><label>内容正则</label><input type="text" data-bot-event-field="contentPattern" maxlength="' + maxPattern + '" value="' + esc(r.contentPattern || '') + '" placeholder="留空不限制；如 ^你好|早上好"></div>' +
+                '<div class="field"><label>动作</label><select data-bot-event-field="action">' + actionOptions + '</select></div>' +
+                '<div class="field" data-bot-event-text-field' + (needsText ? '' : hidden) + '><label data-bot-event-text-label>' + esc(textLabel) + '</label><input type="text" data-bot-event-field="text" maxlength="' + maxText + '" value="' + esc(r.text == null ? '' : r.text) + '" placeholder="' + esc(textPlaceholder) + '"' + (needsText ? '' : hidden) + '></div>' +
+                '<div class="field" data-bot-event-target-field' + (needsTarget ? '' : hidden) + '><label data-bot-event-target-label>目标模板（名字或 ID）</label><input type="text" data-bot-event-field="target" maxlength="' + maxTarget + '" value="' + esc(r.target == null ? '' : r.target) + '" placeholder="' + esc(targetPlaceholder) + '"' + (needsTarget ? '' : hidden) + '></div>' +
+            '</div>' +
+            '<div class="hint">可用变量：<code>{user}</code> 发送者 · <code>{text}</code> 事件内容 · <code>{target}</code> 事件目标 · <code>{room}</code> 房间名 · <code>{event}</code> 事件 · <code>{time}</code> · <code>{date}</code> · <code>{1}</code>..<code>{9}</code>（内容正则的捕获组）</div>' +
+            '<div class="bot-event-ops"><button type="button" class="danger" data-bot-event-delete>删除规则</button></div>' +
+        '</div>' +
+    '</details>';
+}
+
+/** Bot 配置 → 自定义事件（总开关 + 规则列表 + 添加按钮；仅 bot 账号渲染） */
+function buildCustomEventsFields(st) {
+    const lib = window.BotEvents;
+    if (!lib || !Array.isArray(lib.EVENTS) || !Array.isArray(lib.ACTIONS)) {
+        return '<div class="hint">自定义事件模块未加载，请刷新面板后重试。</div>';
+    }
+    const ai = st.ai || {};
+    const ce = (typeof lib.sanitizeCustomEvents === 'function')
+        ? lib.sanitizeCustomEvents(ai.customEvents)
+        : (ai.customEvents && typeof ai.customEvents === 'object' ? ai.customEvents : { enabled: false, rules: [] });
+    const rules = Array.isArray(ce.rules) ? ce.rules : [];
+    return '<div class="checks">' +
+            chkHtml('cfg-bot-events-enabled', '启用自定义事件', ce.enabled === true, '纯 Bot 功能，独立于 AI 引擎/自动回复/指令白名单/安保；动作会直接执行，请谨慎授予管理动作') +
+        '</div>' +
+        '<div class="hint">纯 Bot 功能，独立于 AI 引擎、指令白名单和原版保护白名单；可按事件条件自动执行公聊/私聊/房间设置/管理动作（踢出、封禁、解封、转让房主等），请谨慎配置。写入账号 Bot 配置并随 Bot 预设保存，不进入 AI 预设。</div>' +
+        '<div id="botEventRules" class="bot-event-rules">' +
+            (rules.length ? rules.map(r => buildCustomEventRuleHtml(r)).join('') : '<div class="hint bot-event-empty">还没有自定义事件规则，点击下方「添加规则」创建。</div>') +
+        '</div>' +
+        '<div class="bot-event-actions"><button type="button" id="btnAddBotEventRule">＋ 添加规则</button></div>';
+}
+
+function customEventRowField(row, name) {
+    if (!row) return null;
+    return row.querySelector('[data-bot-event-field="' + name + '"]');
+}
+
+function syncCustomEventRuleSummary(row) {
+    if (!row) return;
+    const lib = window.BotEvents;
+    const nameEl = customEventRowField(row, 'name');
+    const nameVal = String(nameEl ? nameEl.value : '').trim() || '未命名规则';
+    const eventEl = customEventRowField(row, 'event');
+    const actionEl = customEventRowField(row, 'action');
+    const ev = lib && typeof lib.getEvent === 'function' ? lib.getEvent(eventEl ? eventEl.value : '') : null;
+    const ac = lib && typeof lib.getAction === 'function' ? lib.getAction(actionEl ? actionEl.value : '') : null;
+    const enabledEl = customEventRowField(row, 'enabled');
+    const enabled = !!(enabledEl && enabledEl.checked);
+    const set = (sel, text) => { const el = row.querySelector(sel); if (el) el.textContent = text; };
+    set('.bot-event-name', nameVal);
+    set('.bot-event-event', ev ? ev.label : '未知事件');
+    set('.bot-event-action', ac ? ac.label : '未知动作');
+    const stEl = row.querySelector('.bot-event-state');
+    if (stEl) {
+        stEl.textContent = enabled ? '启用' : '停用';
+        stEl.classList.toggle('on', enabled);
+    }
+}
+
+/** 根据当前动作切换文本/目标输入显隐与标签/placeholder */
+function syncCustomEventRuleRow(row) {
+    if (!row) return;
+    const lib = window.BotEvents;
+    const actionEl = customEventRowField(row, 'action');
+    const action = lib && typeof lib.getAction === 'function' ? lib.getAction(actionEl ? actionEl.value : '') : null;
+    const needsText = !!(action && action.needsText);
+    const needsTarget = !!(action && action.needsTarget);
+    const show = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
+    const textInput = customEventRowField(row, 'text');
+    const targetInput = customEventRowField(row, 'target');
+    show(row.querySelector('[data-bot-event-text-field]'), needsText);
+    show(textInput, needsText);
+    show(row.querySelector('[data-bot-event-target-field]'), needsTarget);
+    show(targetInput, needsTarget);
+    if (textInput) textInput.placeholder = (action && action.textPlaceholder) || '';
+    if (targetInput) targetInput.placeholder = (action && action.targetPlaceholder) || '';
+    const textLabel = row.querySelector('[data-bot-event-text-label]');
+    if (textLabel) textLabel.textContent = (action && action.textLabel) || '文本模板';
+    syncCustomEventRuleSummary(row);
+}
+
+/** 重渲染规则容器（保持容器上的委托监听不变） */
+function renderCustomEventRules(rules, openId) {
+    const box = $('botEventRules');
+    if (!box) return;
+    const list = Array.isArray(rules) ? rules : [];
+    if (!list.length) {
+        box.innerHTML = '<div class="hint bot-event-empty">还没有自定义事件规则，点击下方「添加规则」创建。</div>';
+        return;
+    }
+    box.innerHTML = list.map(r => buildCustomEventRuleHtml(r)).join('');
+    if (openId) {
+        box.querySelectorAll('[data-bot-event-row]').forEach(row => {
+            if (row.getAttribute('data-event-id') === String(openId)) row.open = true;
+        });
+    }
+}
+
+/** 从当前 DOM 规则行收集宽松对象（用于添加规则时保留未保存编辑） */
+function collectCustomEventRuleObjectsFromDom() {
+    const out = [];
+    const rows = document.querySelectorAll('#botEventRules [data-bot-event-row]');
+    for (const row of Array.from(rows)) {
+        const val = (name) => {
+            const el = customEventRowField(row, name);
+            return el ? String(el.value == null ? '' : el.value) : '';
+        };
+        const chk = customEventRowField(row, 'enabled');
+        out.push({
+            id: row.getAttribute('data-event-id') || '',
+            name: val('name'),
+            enabled: !!(chk && chk.checked),
+            event: val('event'),
+            userPattern: val('userPattern'),
+            contentPattern: val('contentPattern'),
+            action: val('action'),
+            text: val('text'),
+            target: val('target')
+        });
+    }
+    return out;
+}
+
+/** 读取并严格校验自定义事件表单；空容器 = {enabled, rules:[]} */
+function collectCustomEventsFromForm() {
+    const lib = window.BotEvents;
+    if (!lib || typeof lib.validateCustomEvents !== 'function') {
+        throw new Error('自定义事件模块未加载，请刷新面板后重试');
+    }
+    const chk = $('cfg-bot-events-enabled');
+    const enabled = !!(chk && chk.checked);
+    const rules = collectCustomEventRuleObjectsFromDom();
+    const r = lib.validateCustomEvents({ enabled, rules });
+    if (!r.ok) throw new Error(r.error);
+    return r.value;
+}
+
+/** 生成默认新规则（唯一合法 id） */
+function newCustomEventRule() {
+    const taken = new Set();
+    document.querySelectorAll('#botEventRules [data-bot-event-row]').forEach(row => {
+        const id = row.getAttribute('data-event-id');
+        if (id) taken.add(id);
+    });
+    let id = '';
+    for (let tries = 0; tries < 20; tries++) {
+        const candidate = 'evt-' + Date.now().toString(36) + '-' + (Math.random().toString(36).slice(2, 8) || 'x');
+        if (/^[A-Za-z0-9_-]{1,64}$/.test(candidate) && !taken.has(candidate)) { id = candidate; break; }
+    }
+    if (!id) {
+        let n = 1;
+        while (taken.has('evt-' + Date.now().toString(36) + '-' + n)) n++;
+        id = 'evt-' + Date.now().toString(36) + '-' + n;
+    }
+    return { id, name: '', enabled: true, event: 'message', userPattern: '', contentPattern: '', action: 'say', text: '', target: '{user}' };
+}
+
+/** 绑定自定义事件新增/删除/动作切换（容器委托只绑一次，重渲染后仍有效） */
+function bindCustomEvents() {
+    const addBtn = $('btnAddBotEventRule');
+    if (addBtn && addBtn.getAttribute('data-bot-event-bound') !== '1') {
+        addBtn.setAttribute('data-bot-event-bound', '1');
+        addBtn.addEventListener('click', () => {
+            const rules = collectCustomEventRuleObjectsFromDom();
+            const rule = newCustomEventRule();
+            rules.push(rule);
+            renderCustomEventRules(rules, rule.id);
+            const row = document.querySelector('#botEventRules [data-bot-event-row][data-event-id="' + rule.id + '"]');
+            if (row) {
+                row.open = true;
+                const nameInp = customEventRowField(row, 'name');
+                if (nameInp && typeof nameInp.focus === 'function') nameInp.focus();
+            }
+        });
+    }
+    const box = $('botEventRules');
+    if (box && box.getAttribute('data-bot-event-bound') !== '1') {
+        box.setAttribute('data-bot-event-bound', '1');
+        box.addEventListener('click', (ev) => {
+            const t = ev.target;
+            const btn = t && t.closest ? t.closest('[data-bot-event-delete]') : null;
+            if (!btn) return;
+            ev.preventDefault();
+            const row = btn.closest('[data-bot-event-row]');
+            if (!row) return;
+            const parent = row.parentNode;
+            if (parent) parent.removeChild(row);
+            else if (typeof row.remove === 'function') row.remove();
+            if (!box.querySelectorAll('[data-bot-event-row]').length) {
+                box.innerHTML = '<div class="hint bot-event-empty">还没有自定义事件规则，点击下方「添加规则」创建。</div>';
+            }
+        });
+        box.addEventListener('change', (ev) => {
+            const t = ev.target;
+            if (!t || !t.closest) return;
+            const row = t.closest('[data-bot-event-row]');
+            if (!row) return;
+            if (t.getAttribute && t.getAttribute('data-bot-event-field') === 'action') syncCustomEventRuleRow(row);
+            else syncCustomEventRuleSummary(row);
+        });
+        box.addEventListener('input', (ev) => {
+            const t = ev.target;
+            if (!t || !t.closest) return;
+            const row = t.closest('[data-bot-event-row]');
+            if (!row) return;
+            if (t.getAttribute && (t.getAttribute('data-bot-event-field') === 'name' || t.getAttribute('data-bot-event-field') === 'event')) {
+                syncCustomEventRuleSummary(row);
+            }
+        });
+    }
+}
+
+let botPresets = [];
+/** 从当前 Bot 配置表单收集一份独立 Bot 预设（含折叠的触发词/成功回复/失败回复与定时/安保/指令白名单/事件），并做与保存相同的前端校验 */
+function collectBotPresetFromForm() {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    const sched = readScheduleFieldsPayload();
+    const commandAliases = readCommandAliasesPayload();
+    const commandReplies = readCommandRepliesPayload();
+    const commandFailureReplies = readCommandFailureRepliesPayload();
+    const commandWhitelist = readCommandWhitelistPayload();
+    const customEvents = collectCustomEventsFromForm();
+    return {
+        toggles: { ...sched.toggles, guard: checked('cfg-bot-guard') },
+        bannedWords: val('cfg-banned'),
+        hourlyMode: sched.hourlyMode,
+        hourlyIntervalMin: sched.hourlyIntervalMin,
+        hourlyJitterMin: sched.hourlyJitterMin,
+        hourlyMessages: sched.hourlyMessages,
+        commandAliases,
+        commandReplies,
+        commandFailureReplies,
+        commandWhitelist,
+        customEvents
+    };
+}
+function renderBotPresetList() {
+    const box = $('botPresetList');
+    if (!box) return;
+    if (!botPresets.length) {
+        box.innerHTML = '<div class="hint preset-empty">还没有 Bot 预设。填好上面的 Bot 配置后，可以先在这里另存一份，方便以后一键套用。</div>';
+        return;
+    }
+    box.innerHTML = botPresets.map(p => {
+        const when = p.updatedAt ? new Date(Number(p.updatedAt)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+        const meta = [
+            '触发词 ' + (Number(p.aliasCount) || 0),
+            '回复 ' + (Number(p.replyCount) || 0),
+            '失败回复 ' + (Number(p.failureReplyCount) || 0),
+            '指令白名单 ' + (p.whitelistEnabled ? '开(' + (Number(p.whitelistCount) || 0) + ')' : '关'),
+            '事件 ' + (p.eventEnabled ? '开(' + (Number(p.eventCount) || 0) + ')' : '关'),
+            '安保 ' + (p.guard ? '开' : '关'),
+            '播报 ' + (p.hourly ? '开' : '关')
+        ];
+        if (when) meta.push(when);
+        return '<div class="preset-row" data-preset-id="' + esc(p.id || '') + '">' +
+            '<div class="preset-info">' +
+                '<div class="preset-name">' + esc(p.name || '未命名 Bot 预设') + '</div>' +
+                '<div class="preset-meta">' + esc(meta.join(' · ')) + '</div>' +
+            '</div>' +
+            '<div class="preset-ops">' +
+                '<button type="button" class="primary preset-apply">应用</button>' +
+                '<button type="button" class="preset-del">删除</button>' +
+            '</div>' +
+        '</div>';
+    }).join('');
+}
+async function loadBotPresetsIntoDrawer(accountId) {
+    const r = await apiGet('/api/bot/presets');
+    if (cfgDrawerAccountId !== accountId) return;
+    if (r && r.ok) botPresets = Array.isArray(r.presets) ? r.presets : [];
+    else botPresets = [];
+    renderBotPresetList();
+}
+function bindBotPresets() {
+    const saveBtn = $('btnSaveBotPreset');
+    if (saveBtn) saveBtn.onclick = async () => {
+        const nameEl = $('cfg-bot-preset-name');
+        const name = nameEl ? nameEl.value.trim() : '';
+        if (!name) { toast('请填写 Bot 预设名称'); return; }
+        let ai;
+        try { ai = collectBotPresetFromForm(); } catch (e) { toast(e.message); return; }
+        const orig = saveBtn.textContent;
+        saveBtn.disabled = true; saveBtn.textContent = '保存中…';
+        try {
+            const r = await post('/api/bot/presets', { action: 'save', accountId: S.accountId, name, ai });
+            if (!r.ok) { toast('另存 Bot 预设失败：' + (r.error || '')); return; }
+            botPresets = Array.isArray(r.presets) ? r.presets : botPresets;
+            renderBotPresetList();
+            toast('已另存为 Bot 预设「' + name + '」，并同步到当前账号');
+            refreshState();
+            loadAccounts();
+        } finally {
+            saveBtn.disabled = false; saveBtn.textContent = orig;
+        }
+    };
+    const box = $('botPresetList');
+    if (box) box.addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('button');
+        if (!btn) return;
+        const row = btn.closest('.preset-row');
+        const id = row && row.getAttribute('data-preset-id');
+        const item = botPresets.find(p => p && p.id === id);
+        if (!item) return;
+        if (btn.classList.contains('preset-apply')) {
+            if (!(await uiConfirm('应用 Bot 预设「' + item.name + '」会覆盖当前账号的 Bot 配置（脏话安保、定时播报、自定义触发词、成功/失败回复、指令白名单和自定义事件规则），不会修改 AI 配置、API Key、人设、账号房间、原版保护白名单或音乐，确定？', { title: '应用 Bot 预设', okText: '应用' }))) return;
+            btn.disabled = true;
+            const r = await post('/api/bot/presets', { action: 'apply', accountId: S.accountId, id });
+            btn.disabled = false;
+            if (!r.ok) { toast('应用 Bot 预设失败：' + (r.error || '')); return; }
+            toast('已应用 Bot 预设「' + item.name + '」');
+            const st = await apiGet(accountUrl('/api/state'));
+            if (st && st.id) onState(st);
+            await openConfig();
+            return;
+        }
+        if (btn.classList.contains('preset-del')) {
+            if (!(await uiConfirm('删除 Bot 预设「' + item.name + '」？', { title: '删除 Bot 预设', okText: '删除', danger: true }))) return;
+            const r = await post('/api/bot/presets', { action: 'delete', id });
+            if (!r.ok) { toast('删除 Bot 预设失败：' + (r.error || '')); return; }
+            botPresets = Array.isArray(r.presets) ? r.presets : botPresets.filter(p => p.id !== id);
+            renderBotPresetList();
+            toast('已删除 Bot 预设');
+        }
+    });
+}
+
+function buildBotPresetSection() {
+    return '<details class="bot-fold bot-preset-fold" data-bot-section="bot-presets">' +
+        '<summary><span class="bot-fold-title">Bot 预设（另存 / 套用）</span></summary>' +
+        '<div class="bot-fold-body">' +
+            '<div class="hint">把上面填好的 Bot 配置另存为一份快照，方便以后一键套用；另存时也会同步到当前账号，不会改动 AI 配置、API Key、人设、账号房间、原版保护白名单或音乐。上面的修改会自动保存；这里用于另存 / 套用整套配置。</div>' +
+            '<div class="field row2 preset-save-row">' +
+                '<div><label>预设名称</label><input type="text" id="cfg-bot-preset-name" maxlength="60" placeholder="例如：默认守房"></div>' +
+                '<div style="flex:0 0 auto"><button type="button" class="bot-preset-save-btn" id="btnSaveBotPreset" title="把当前表单另存为 Bot 预设并同步到当前账号">另存为预设</button></div>' +
+            '</div>' +
+            '<div id="botPresetList" class="preset-list"><div class="hint">加载中…</div></div>' +
+        '</div>' +
+    '</details>';
+}
+
+/** bot「Bot 配置」：脏话安保 + 定时播报 + 自定义触发词 + 指令白名单 + 自定义事件 + 独立 Bot 预设；修改后自动保存 */
+function buildBotConfigSection(st) {
+    const ai = st.ai || {};
+    const tg = ai.toggles || {};
+    return '<div class="bot-autosave-bar" data-state="idle">' +
+            '<span class="bot-autosave-note">⚡ 输入后自动保存</span>' +
+            '<span class="bot-autosave-state" id="botAutosaveState" role="status" aria-live="polite">修改任意一项后会自动保存</span>' +
+        '</div>' +
+        '<details class="bot-fold" data-bot-section="guard" data-bot-fold="guard">' +
+            '<summary><span class="bot-fold-title">脏话安保</span></summary>' +
+            '<div class="bot-fold-body">' +
+            '<div class="checks">' + chkHtml('cfg-bot-guard', '启用脏话安保', tg.guard !== false, '开启后按下面的违禁词执行安保策略') + '</div>' +
+            '<div class="field"><label>违禁词（安保用，逗号 / 换行分隔）</label><textarea id="cfg-banned" rows="3">' + esc(ai.bannedWords || '') + '</textarea></div>' +
+            '</div>' +
+        '</details>' +
+        '<details class="bot-fold" data-bot-section="schedule" data-bot-fold="schedule">' +
+            '<summary><span class="bot-fold-title">定时播报</span></summary>' +
+            '<div class="bot-fold-body">' +
+            buildScheduleFields(st) +
+            '</div>' +
+        '</details>' +
+        '<div data-bot-section="commands" style="margin-top:12px">' +
+            '<div class="sec-title">自定义触发词</div>' +
+            buildBotCommandsFields(st) +
+        '</div>' +
+        buildCommandWhitelistSection(st) +
+        '<div data-bot-section="custom-events" style="margin-top:12px">' +
+            '<div class="sec-title">自定义事件</div>' +
+            buildCustomEventsFields(st) +
+        '</div>' +
+        buildBotPresetSection();
 }
 
 function buildRulesSection(st) {
@@ -5535,7 +6145,7 @@ function buildConfigHtml(st, isBot) {
         '<div class="ai-tools"><button type="button" id="btnAddAi">＋ 添加 AI</button><span class="hint">API Key 只保存在本机 config.json，面板只显示后四位。</span></div>' : '';
 
     const presetBody = isBot ?
-        '<div class="hint">保存当前表单里的 AI 模型 / API Key / 独立人设 / 触发规则 / 提示词 / AI 行为开关，并同时保存到当前账号；应用预设只覆盖这些 AI 配置，不会改账号、房间、音乐、定时播报和身份白名单。</div>' +
+        '<div class="hint">保存当前表单里的 AI 模型 / API Key / 独立人设 / 触发规则 / 提示词 / AI 行为开关，并同时保存到当前账号；应用预设只覆盖这些 AI 配置，不会改账号、房间、音乐、Bot 配置（脏话安保 / 定时播报）和身份白名单。</div>' +
         '<div class="field row2 preset-save-row">' +
             '<div><label>预设名称</label><input type="text" id="cfg-preset-name" maxlength="60" placeholder="例如：猫娘 · 豆包"></div>' +
             '<div style="flex:0 0 auto"><button type="button" class="primary" id="btnSavePreset">💾 保存为预设</button></div>' +
@@ -5547,10 +6157,12 @@ function buildConfigHtml(st, isBot) {
         '<div class="cfg-ai-tabs" role="tablist" aria-label="AI 配置">' +
             '<button type="button" class="cfg-ai-tab active" data-ai-tab="models">模型</button>' +
             '<button type="button" class="cfg-ai-tab" data-ai-tab="rules">触发</button>' +
+            '<button type="button" class="cfg-ai-tab" data-ai-tab="behavior">行为</button>' +
             '<button type="button" class="cfg-ai-tab" data-ai-tab="presets">预设</button>' +
         '</div>' +
         '<div class="cfg-ai-panel active" data-ai-panel="models">' + aiBody + '</div>' +
         '<div class="cfg-ai-panel" data-ai-panel="rules">' + rulesBody + '</div>' +
+        '<div class="cfg-ai-panel" data-ai-panel="behavior">' + buildAiBehaviorBars(st) + '</div>' +
         '<div class="cfg-ai-panel" data-ai-panel="presets">' + presetBody + '</div>' +
         '<div class="cfg-mod-actions"><button type="button" class="primary" data-cfg-save="ai">💾 保存 AI 配置</button></div>' : '';
 
@@ -5575,9 +6187,13 @@ function buildConfigHtml(st, isBot) {
         '</div>' +
         '<div class="hint">全局设置（所有账号共用，立即生效并写入 config.json）。引用格式为 DRRR Markdown：每行行首一个 <code>&gt;</code>，官方网页会显示为灰框。单击头像插入 @、双击头像进入私聊的行为不受影响。</div>';
     mods.push(cfgModule('chat', cfgModuleHead(num++, '聊天（全局）', 'chat'), chatQuoteBody));
-    if (isBot) mods.push(cfgModule('ai', cfgModuleHead(num++, 'AI 配置', 'ai'), aiConfigBody));
-    mods.push(cfgModule('schedule', cfgModuleHead(num++, '定时播报', 'schedule'), buildScheduleSection(st)));
-    mods.push(cfgModule('features', cfgModuleHead(num++, '功能', 'features'), buildFeatureBars(st, isBot)));
+    if (isBot) {
+        mods.push(cfgModule('ai', cfgModuleHead(num++, 'AI 配置', 'ai'), aiConfigBody));
+        mods.push(cfgModule('bot', cfgModuleHead(num++, 'Bot 配置', 'bot'), buildBotConfigSection(st)));
+    } else {
+        mods.push(cfgModule('schedule', cfgModuleHead(num++, '定时播报', 'schedule'), buildScheduleSection(st)));
+        mods.push(cfgModule('features', cfgModuleHead(num++, '功能', 'features'), buildFeatureBars(st, isBot)));
+    }
     mods.push(cfgModule('lists', cfgModuleHead(num++, '名单（封禁' + (isBot ? ' / 白名单 / 身份' : '') + '）', 'lists'), buildListSection(st, isBot)));
     const updateBody =
         '<div class="update-box">' +
@@ -5660,6 +6276,7 @@ async function loadBanlistIntoDrawer(accountId) {
 }
 async function openConfig() {
     if (!S.accountId) return;
+    resetBotAutoSave();
     if (cfgDrawerAccountId !== S.accountId || !S.state || S.state.id !== S.accountId) {
         const st = await apiGet(accountUrl('/api/state'));
         if (!st || !st.id) { toast('读取账号配置失败：' + ((st && st.error) || '账号不存在')); return; }
@@ -5672,6 +6289,7 @@ async function openConfig() {
     S.nicknames = Array.isArray(st.ai && st.ai.nicknames) ? st.ai.nicknames.slice() : [];
     S.aiDraft = Array.isArray(st.ai && st.ai.ais) ? JSON.parse(JSON.stringify(st.ai.ais)) : [];
     aiPresets = [];
+    botPresets = [];
     S.banlistDirty = false;
     $('drawerTitle').textContent = isBot ? '⚙ 配置 · bot账号' : '⚙ 配置 · 聊天账号';
     const body = $('drawerBody');
@@ -5684,6 +6302,9 @@ async function openConfig() {
     if (isBot) bindAiEditor();
     if (isBot) bindAiPresets();
     if (isBot) loadAiPresetsIntoDrawer(S.accountId);
+    if (isBot) bindBotPresets();
+    if (isBot) bindCustomEvents();
+    if (isBot) loadBotPresetsIntoDrawer(S.accountId);
 
     // 效果音开关（全局，点击即保存）
     const sfxChk = $('cfg-sound-effects');
@@ -5769,15 +6390,334 @@ async function openConfig() {
     body.querySelectorAll('[data-cfg-save]').forEach(b => {
         b.onclick = () => saveConfigModule(b.getAttribute('data-cfg-save'), st, isBot);
     });
+    if (isBot) {
+        const botMod = body.querySelector('.cfg-mod[data-cfg-mod="bot"]');
+        if (botMod) bindBotAutoSave(botMod);
+    }
 
     $('cfgRelogin').onclick = async () => {
         if (!(await uiConfirm('确定让当前账号重新登录并回房？', { title: '重新登录', okText: '重新登录' }))) return;
         const r = await post('/api/ai', { action: 'relogin', accountId: S.accountId });
         if (!r.ok) toast('重新登录失败：' + (r.error || '')); else toast('已触发重新登录');
     };
-    $('cfgCloseBtn').onclick = () => $('drawer').classList.remove('open');
+    $('cfgCloseBtn').onclick = () => {
+        $('drawer').classList.remove('open');
+        flushPendingBotAutoSaves();
+        aiPresets = [];
+        botPresets = [];
+    };
     bindUpdateControls();
     loadBanlistIntoDrawer(S.accountId);
+}
+
+const BOT_SECTION_LABELS = {
+    guard: '脏话安保',
+    schedule: '定时播报',
+    commands: '触发词与回复',
+    whitelist: '指令白名单',
+    events: '自定义事件'
+};
+
+const BOT_SECTION_KEYS = Object.keys(BOT_SECTION_LABELS);
+const BOT_AUTOSAVE_DELAY_MS = 700;
+const botAutoSave = {
+    session: 0,
+    accountId: null,
+    timers: Object.create(null),
+    inFlight: Object.create(null),
+    queued: Object.create(null),
+    errors: Object.create(null),
+    errorSeq: Object.create(null),
+    rev: Object.create(null),
+    lastSavedPayload: Object.create(null),
+    lastSavedAt: 0,
+    seq: 0
+};
+
+/** 读取并校验某个 Bot 大项的当前表单，返回只含该大项的 ai 局部对象 */
+function readBotSectionPayload(scope) {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    if (scope === 'guard') {
+        return { bannedWords: val('cfg-banned'), toggles: { guard: checked('cfg-bot-guard') } };
+    }
+    if (scope === 'schedule') return readScheduleFieldsPayload();
+    if (scope === 'commands') {
+        return {
+            commandAliases: readCommandAliasesPayload(),
+            commandReplies: readCommandRepliesPayload(),
+            commandFailureReplies: readCommandFailureRepliesPayload()
+        };
+    }
+    if (scope === 'whitelist') return { commandWhitelist: readCommandWhitelistPayload() };
+    if (scope === 'events') return { customEvents: collectCustomEventsFromForm() };
+    throw new Error('未知的 Bot 配置项');
+}
+
+/** 停止待执行的自动保存定时器，并让旧会话的请求结果失效（关闭/重开配置时调用） */
+function resetBotAutoSave() {
+    botAutoSave.session++;
+    botAutoSave.accountId = null;
+    for (const scope of BOT_SECTION_KEYS) {
+        const t = botAutoSave.timers[scope];
+        if (t) clearTimeout(t);
+    }
+    botAutoSave.timers = Object.create(null);
+    botAutoSave.inFlight = Object.create(null);
+    botAutoSave.queued = Object.create(null);
+    botAutoSave.errors = Object.create(null);
+    botAutoSave.errorSeq = Object.create(null);
+    botAutoSave.rev = Object.create(null);
+    botAutoSave.lastSavedPayload = Object.create(null);
+    botAutoSave.lastSavedAt = 0;
+    botAutoSave.seq = 0;
+}
+
+/** 根据各自动保存项的状态刷新顶部提示（错误优先，其次保存中/等待中/已保存） */
+function renderBotAutoSaveStatus() {
+    const el = $('botAutosaveState');
+    if (!el) return;
+    let kind = 'idle';
+    let text = '修改任意一项后会自动保存';
+    let errScope = '';
+    let errSeq = -1;
+    for (const scope of BOT_SECTION_KEYS) {
+        if (botAutoSave.errors[scope] && (botAutoSave.errorSeq[scope] || 0) > errSeq) {
+            errSeq = botAutoSave.errorSeq[scope] || 0;
+            errScope = scope;
+        }
+    }
+    if (errScope) {
+        kind = 'error';
+        text = '未保存（' + BOT_SECTION_LABELS[errScope] + '）：' + botAutoSave.errors[errScope];
+    } else if (BOT_SECTION_KEYS.some(s => botAutoSave.inFlight[s])) {
+        kind = 'saving';
+        text = '正在自动保存…';
+    } else if (BOT_SECTION_KEYS.some(s => botAutoSave.timers[s])) {
+        kind = 'pending';
+        text = '等待自动保存…';
+    } else if (botAutoSave.lastSavedAt) {
+        kind = 'saved';
+        text = '已自动保存 ' + new Date(botAutoSave.lastSavedAt).toLocaleTimeString('zh-CN', { hour12: false });
+    }
+    el.textContent = text;
+    el.setAttribute('data-state', kind);
+    const bar = el.closest ? el.closest('.bot-autosave-bar') : null;
+    if (bar) bar.setAttribute('data-state', kind);
+}
+
+/** 登记一次编辑：重置该大项的防抖计时器，延迟后只保存该大项 */
+function scheduleBotAutoSave(scope, delayMs) {
+    if (!BOT_SECTION_LABELS[scope]) return;
+    const timers = botAutoSave.timers;
+    if (timers[scope]) clearTimeout(timers[scope]);
+    delete botAutoSave.errors[scope];
+    botAutoSave.rev[scope] = (botAutoSave.rev[scope] || 0) + 1;
+    const wait = delayMs === undefined ? BOT_AUTOSAVE_DELAY_MS : Math.max(0, Number(delayMs) || 0);
+    const session = botAutoSave.session;
+    timers[scope] = setTimeout(() => {
+        timers[scope] = null;
+        if (session !== botAutoSave.session) return;
+        flushBotAutoSave(scope, session);
+    }, wait);
+    renderBotAutoSaveStatus();
+}
+
+/** 真正提交一个大项的自动保存；保存期间的新编辑会被保留并在响应后继续保存 */
+async function flushBotAutoSave(scope, session) {
+    if (session !== botAutoSave.session || !BOT_SECTION_LABELS[scope]) return;
+    if (botAutoSave.inFlight[scope]) { botAutoSave.queued[scope] = true; return; }
+    let ai;
+    try {
+        ai = readBotSectionPayload(scope);
+    } catch (e) {
+        botAutoSave.errors[scope] = (e && e.message) || String(e);
+        botAutoSave.errorSeq[scope] = ++botAutoSave.seq;
+        renderBotAutoSaveStatus();
+        return;
+    }
+    const serialized = JSON.stringify(ai);
+    if (botAutoSave.lastSavedPayload[scope] === serialized) {
+        delete botAutoSave.errors[scope];
+        renderBotAutoSaveStatus();
+        return;
+    }
+    botAutoSave.inFlight[scope] = true;
+    botAutoSave.queued[scope] = false;
+    delete botAutoSave.errors[scope];
+    const revAtStart = botAutoSave.rev[scope] || 0;
+    const accountId = botAutoSave.accountId || S.accountId;
+    renderBotAutoSaveStatus();
+    let r;
+    try {
+        r = await post('/api/ai', { action: 'save', accountId, payload: { ai } });
+    } catch (e) {
+        r = { ok: false, error: (e && e.message) || String(e) };
+    }
+    if (session !== botAutoSave.session || S.accountId !== accountId) return;
+    botAutoSave.inFlight[scope] = false;
+    if (!r || !r.ok) {
+        botAutoSave.errors[scope] = (r && r.error) || '未知错误';
+        botAutoSave.errorSeq[scope] = ++botAutoSave.seq;
+        if (botAutoSave.queued[scope]) {
+            botAutoSave.queued[scope] = false;
+            scheduleBotAutoSave(scope);
+        } else {
+            renderBotAutoSaveStatus();
+        }
+        return;
+    }
+    delete botAutoSave.errors[scope];
+    botAutoSave.lastSavedPayload[scope] = serialized;
+    botAutoSave.lastSavedAt = Date.now();
+    const newerDraft = (botAutoSave.rev[scope] || 0) !== revAtStart || !!botAutoSave.timers[scope] || !!botAutoSave.queued[scope];
+    syncBotSectionAfterSave(scope, ai, !newerDraft);
+    if (botAutoSave.queued[scope]) {
+        botAutoSave.queued[scope] = false;
+        scheduleBotAutoSave(scope, 0);
+    } else {
+        renderBotAutoSaveStatus();
+    }
+    await loadAccounts();
+    if (session === botAutoSave.session && S.accountId === accountId) {
+        setTimeout(() => { if (session === botAutoSave.session) refreshState(); }, 500);
+    }
+}
+
+/** 在 Bot 配置模块上绑定输入/选择/自定义事件增删的自动保存委托监听 */
+function bindBotAutoSave(root) {
+    resetBotAutoSave();
+    botAutoSave.accountId = S.accountId;
+    for (const scope of BOT_SECTION_KEYS) {
+        try { botAutoSave.lastSavedPayload[scope] = JSON.stringify(readBotSectionPayload(scope)); } catch { /* 初始表单不合法时暂不设基线 */ }
+    }
+    renderBotAutoSaveStatus();
+    if (!root) return;
+    const scopeFromTarget = (target) => {
+        if (!target || !target.closest) return '';
+        const sec = target.closest('[data-bot-section]');
+        if (!sec || (root.contains && !root.contains(sec))) return '';
+        const key = sec.getAttribute('data-bot-section');
+        if (key === 'guard') return 'guard';
+        if (key === 'schedule') return 'schedule';
+        if (key === 'commands') return 'commands';
+        if (key === 'command-whitelist') return 'whitelist';
+        if (key === 'custom-events') return 'events';
+        return '';
+    };
+    const onEdit = (ev) => {
+        const scope = scopeFromTarget(ev.target);
+        if (scope) scheduleBotAutoSave(scope);
+    };
+    root.addEventListener('input', onEdit);
+    root.addEventListener('change', onEdit);
+    root.addEventListener('click', (ev) => {
+        const t = ev.target;
+        if (!t || !t.closest) return;
+        if (t.closest('#btnAddBotEventRule') || t.closest('[data-bot-event-delete]')) scheduleBotAutoSave('events');
+    });
+}
+
+/** 关闭配置/切换账号前，把还在防抖等待中的修改立即提交，避免刚输入就关闭而丢改动 */
+function flushPendingBotAutoSaves() {
+    const timers = botAutoSave.timers;
+    const session = botAutoSave.session;
+    for (const scope of BOT_SECTION_KEYS) {
+        if (!timers[scope]) continue;
+        clearTimeout(timers[scope]);
+        timers[scope] = null;
+        flushBotAutoSave(scope, session);
+    }
+}
+
+/** 分项自动保存成功后：更新内存状态；仅在当前没有更新草稿时回填本项规范化后的控件值 */
+function syncBotSectionAfterSave(scope, ai, refill) {
+    // 用户还在该大项里输入时不回写输入框，避免防抖保存打断光标/删掉刚输入的换行；
+    // 服务端已经保存的是规范化值，重新打开配置时会按 S.state.ai 回填。
+    let activeInScope = false;
+    if (document.activeElement && document.querySelector) {
+        const secKey = scope === 'whitelist' ? 'command-whitelist' : scope === 'events' ? 'custom-events' : scope;
+        const sec = document.querySelector('[data-bot-section="' + secKey + '"]');
+        activeInScope = !!(sec && sec.contains && sec.contains(document.activeElement));
+    }
+    const shouldRefill = refill !== false && !activeInScope;
+    const stateAi = S.state && S.state.ai;
+    if (scope === 'guard') {
+        if (stateAi) {
+            stateAi.bannedWords = String(ai.bannedWords || '');
+            stateAi.toggles = { ...(stateAi.toggles || {}), guard: !!(ai.toggles && ai.toggles.guard) };
+        }
+        return;
+    }
+    if (scope === 'schedule') {
+        const hourly = !!(ai.toggles && ai.toggles.hourly);
+        const jitter = Math.max(0, Math.min(10080, Number(ai.hourlyJitterMin) || 0));
+        const messages = Array.isArray(ai.hourlyMessages) ? ai.hourlyMessages.slice() : [];
+        if (stateAi) {
+            stateAi.toggles = { ...(stateAi.toggles || {}), hourly };
+            stateAi.hourlyMode = ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
+            stateAi.hourlyIntervalMin = ai.hourlyIntervalMin;
+            stateAi.hourlyJitterMin = jitter;
+            stateAi.hourlyMessages = messages;
+        }
+        if (shouldRefill) {
+            const enabledEl = $('cfg-schedule-enabled');
+            if (enabledEl) enabledEl.checked = hourly;
+            const modeEl = $('cfg-schedule-mode');
+            if (modeEl) modeEl.value = ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
+            const intervalEl = $('cfg-hourly-min');
+            if (intervalEl && ai.hourlyIntervalMin !== undefined) intervalEl.value = String(ai.hourlyIntervalMin);
+            const jitterEl = $('cfg-schedule-jitter');
+            if (jitterEl) jitterEl.value = String(jitter);
+            const msgEl = $('cfg-schedule-messages');
+            if (msgEl) msgEl.value = messages.join('\n');
+        }
+        return;
+    }
+    if (scope === 'commands') {
+        const lib = window.BotCommands;
+        const normalized = ai.commandAliases || {};
+        const normalizedReplies = ai.commandReplies || {};
+        const normalizedFailureReplies = ai.commandFailureReplies || {};
+        if (shouldRefill && lib && Array.isArray(lib.COMMANDS)) {
+            for (const cmd of lib.COMMANDS) {
+                const el = $('bot-cmd-' + cmd.id);
+                if (el) el.value = (normalized[cmd.id] || []).join(', ');
+                const rel = $('bot-reply-' + cmd.id);
+                if (rel) rel.value = typeof normalizedReplies[cmd.id] === 'string' ? normalizedReplies[cmd.id] : '';
+                const fOn = $('bot-failure-on-' + cmd.id);
+                if (fOn) fOn.checked = !!(normalizedFailureReplies[cmd.id] && normalizedFailureReplies[cmd.id].enabled === true);
+                const fEl = $('bot-failure-' + cmd.id);
+                if (fEl) fEl.value = normalizedFailureReplies[cmd.id] && typeof normalizedFailureReplies[cmd.id].text === 'string' ? normalizedFailureReplies[cmd.id].text : '';
+            }
+        }
+        if (stateAi) {
+            stateAi.commandAliases = JSON.parse(JSON.stringify(normalized));
+            stateAi.commandReplies = JSON.parse(JSON.stringify(normalizedReplies));
+            stateAi.commandFailureReplies = JSON.parse(JSON.stringify(normalizedFailureReplies));
+        }
+        return;
+    }
+    if (scope === 'whitelist') {
+        const normalizedWhitelist = ai.commandWhitelist || { enabled: false, entries: [] };
+        if (shouldRefill) {
+            const cwChk = $('cfg-bot-cmd-whitelist-enabled');
+            if (cwChk) cwChk.checked = normalizedWhitelist.enabled === true;
+            const cwTa = $('cfg-bot-cmd-whitelist');
+            if (cwTa) cwTa.value = whitelistToLines(normalizedWhitelist.entries || []);
+        }
+        if (stateAi) stateAi.commandWhitelist = JSON.parse(JSON.stringify(normalizedWhitelist));
+        return;
+    }
+    if (scope === 'events') {
+        const normalizedEvents = ai.customEvents || { enabled: false, rules: [] };
+        if (shouldRefill) {
+            const evChk = $('cfg-bot-events-enabled');
+            if (evChk) evChk.checked = normalizedEvents.enabled === true;
+            // 不重渲染规则列表：自动保存不应把正在编辑的规则折叠起来
+        }
+        if (stateAi) stateAi.customEvents = JSON.parse(JSON.stringify(normalizedEvents));
+    }
 }
 
 async function saveFeatureToggle(key, on, el) {
@@ -5798,9 +6738,12 @@ async function saveFeatureToggle(key, on, el) {
 async function saveConfigModule(module, st, isBot) {
     const val = (id) => { const e = $(id); return e ? e.value : ''; };
     const checked = (id) => { const e = $(id); return !!(e && e.checked); };
-    const btn = document.querySelector('[data-cfg-save="' + module + '"]');
-    const orig = btn ? btn.textContent : '';
-    const setBusy = (busy) => { if (btn) { btn.disabled = busy; btn.textContent = busy ? '保存中…' : orig; } };
+    // 同一模块的保存按钮统一进入忙碌态并恢复各自原文案
+    const btns = Array.from(document.querySelectorAll('[data-cfg-save="' + module + '"]'));
+    const origs = btns.map(b => b.textContent);
+    const setBusy = (busy) => {
+        btns.forEach((b, i) => { b.disabled = busy; b.textContent = busy ? '保存中…' : origs[i]; });
+    };
 
     let payload;
     if (module === 'account') {
@@ -5812,11 +6755,12 @@ async function saveConfigModule(module, st, isBot) {
         };
         if (isBot) payload.ai = { nicknames: S.nicknames.slice() };
     } else if (module === 'ai') {
-        let list, rules;
+        let list, rules, behavior;
         try { list = validateAiListForSave(collectAiCards()); } catch (e) { toast(e.message); return; }
         try { rules = readRulesPayload(); } catch (e) { toast(e.message); return; }
+        try { behavior = readAiBehaviorPayload(); } catch (e) { toast(e.message); return; }
         S.aiDraft = JSON.parse(JSON.stringify(list));
-        payload = { ai: { ais: list, persona: val('cfg-persona'), ...rules } };
+        payload = { ai: { ais: list, persona: val('cfg-persona'), ...rules, ...behavior } };
     } else if (module === 'features') {
         const chance = Number(val('cfg-interject-chance'));
         const meLight = document.querySelector('.feat-light[data-feat-toggle="meMode"]');
@@ -5838,24 +6782,12 @@ async function saveConfigModule(module, st, isBot) {
         }
         payload = { ai: aiP };
     } else if (module === 'schedule') {
-        const interval = Number(val('cfg-hourly-min'));
-        const jitter = Number(val('cfg-schedule-jitter') || 0);
-        if (!Number.isFinite(interval) || interval < 1) { toast('播报间隔需为不小于 1 的分钟数'); return; }
-        if (!Number.isFinite(jitter) || jitter < 0) { toast('随机抖动需为不小于 0 的分钟数'); return; }
-        const messages = String(val('cfg-schedule-messages') || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-        const enabled = checked('cfg-schedule-enabled');
-        if (enabled && !messages.length) {
-            toast('启用定时播报时，至少填写一条播报内容'); return;
+        try {
+            payload = { ai: readScheduleFieldsPayload() };
+        } catch (e) {
+            toast(e.message);
+            return;
         }
-        payload = {
-            ai: {
-                toggles: { hourly: enabled },
-                hourlyMode: val('cfg-schedule-mode') === 'interval' ? 'interval' : 'fixed',
-                hourlyIntervalMin: interval,
-                hourlyJitterMin: jitter,
-                hourlyMessages: messages
-            }
-        };
     } else if (module === 'lists') {
         setBusy(true);
         let err = '';

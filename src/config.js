@@ -6,6 +6,8 @@
 const { DEFAULT_PERSONA, DEFAULT_API_BASE } = require('./ai');
 const personal = require('./personal');
 const { isAvatarPaletteId } = require('./public/avatar-palettes.js');
+const BotCommands = require('./public/bot-commands.js');
+const BotEvents = require('./public/bot-events.js');
 
 /** 头像配色预设 id（空 = 默认配色「深海」；非法值归一化为空） */
 function normalizeAvatarPalette(v) {
@@ -126,7 +128,12 @@ function defaultBotAI() {
         meMode: true,
         composeMode: 'quiet',   // 输入框左下角发言模式；旧配置缺省时跟随 meMode
         autoSend: true,
-        enabled: true
+        enabled: true,
+        commandAliases: {},      // 自定义触发词：{ [commandId]: ['/custom', ...] }，空 = 使用默认指令
+        commandReplies: BotCommands.defaultCommandReplies(), // 自定义指令回复：{ [commandId]: 模板字符串 }，空 = 使用默认回执
+        commandFailureReplies: BotCommands.defaultCommandFailureReplies(), // 失败回复：{ [commandId]: {enabled,text} }，默认全关留白
+        commandWhitelist: BotCommands.defaultCommandWhitelist(), // 指令白名单：{ enabled, entries:[{name,tripcode}] }；与原版保护白名单独立
+        customEvents: BotEvents.defaultCustomEvents() // 自定义事件：{ enabled, rules:[...] }；纯 Bot，独立于 AI 引擎/指令白名单/安保
     };
 }
 
@@ -298,6 +305,16 @@ function normalizeAccountConfig(raw) {
         }
         acc.ai.contextMessages = Math.max(0, Math.min(200, Number(acc.ai.contextMessages ?? 10) || 0));
         acc.ai.maxReplyChars = Math.max(1, Math.min(4000, Number(acc.ai.maxReplyChars ?? 200) || 200));
+        // 自定义触发词：加载旧配置时宽容规范化（丢弃非法/未知/冲突项，不阻塞加载）；只在有内容时保留键
+        acc.ai.commandAliases = BotCommands.sanitizeCommandAliases(acc.ai.commandAliases);
+        // 自定义指令回复：仅可回复指令保留字符串键；显式空字符串保持为空，不填回默认
+        acc.ai.commandReplies = BotCommands.sanitizeCommandReplies(acc.ai.commandReplies);
+        // 自定义失败回复：22 条指令逐项开关 + 模板；默认全部关闭留白，加载时宽容清洗
+        acc.ai.commandFailureReplies = BotCommands.sanitizeCommandFailureReplies(acc.ai.commandFailureReplies);
+        // Bot 指令白名单（独立于 acc.whitelist 保护白名单）：加载时宽容清洗
+        acc.ai.commandWhitelist = BotCommands.sanitizeCommandWhitelist(acc.ai.commandWhitelist);
+        // 自定义事件（仅 bot；声明式安全子集）：加载旧配置时宽容清洗
+        acc.ai.customEvents = BotEvents.sanitizeCustomEvents(acc.ai.customEvents);
     }
     acc.ai.hourlyMode = acc.ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
     acc.ai.hourlyJitterMin = Math.max(0, Math.min(10080, Number(acc.ai.hourlyJitterMin ?? 2) || 0));
@@ -355,6 +372,11 @@ function normalizeAccountConfig(raw) {
         delete acc.ai.interjectChance;
         delete acc.ai.interjectAdaptive;
         delete acc.ai.diaryTime;
+        delete acc.ai.commandAliases;   // 自定义触发词仅 bot 账号
+        delete acc.ai.commandReplies;   // 自定义指令回复仅 bot 账号
+        delete acc.ai.commandFailureReplies; // 自定义失败回复仅 bot 账号
+        delete acc.ai.commandWhitelist; // 指令白名单仅 bot 账号
+        delete acc.ai.customEvents;    // 自定义事件仅 bot 账号
         acc.ai.meMode = acc.ai.meMode === true;   // 聊天账号也保留轻言轻语开关（默认关闭）
         delete acc.ai.autoSend;
         delete acc.ai.prompts;

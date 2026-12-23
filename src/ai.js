@@ -8,6 +8,8 @@ const { BanEnforcer, isUserId, isWhitelisted } = require('./banlist');
 const { normalizeAttachmentUrl, findMentionIds, parseDrrrCommand } = require('./talk');
 const { callProvider } = require('./providers');
 const personal = require('./personal');
+const BotCommands = require('./public/bot-commands.js');
+const BotEvents = require('./public/bot-events.js');
 
 // ================= 常量 =================
 const DEFAULT_PERSONA = personal.DEFAULT_PERSONA;
@@ -32,14 +34,14 @@ function resolveAlias(name) { return name; }
 
 // 开发者指令表：主人在聊天里发送即可（带不带 / 都行）
 const DEV_COMMANDS = [
-    { re: /^[/／]?\s*开启\s*模型$/, target: 'model', on: true, reply: '🤖 AI 模型已开启' },
-    { re: /^[/／]?\s*关闭\s*模型$/, target: 'model', on: false, reply: '🤖 AI 模型已关闭' },
-    { re: /^[/／]?\s*开启\s*报时$/, target: 'hourly', on: true, reply: '⏰ 定时播报已开启' },
-    { re: /^[/／]?\s*关闭\s*报时$/, target: 'hourly', on: false, reply: '⏰ 定时播报已关闭' },
-    { re: /^[/／]?\s*开启\s*欢迎$/, target: 'welcome', on: true, reply: '👋 欢迎/送别已开启' },
-    { re: /^[/／]?\s*关闭\s*欢迎$/, target: 'welcome', on: false, reply: '👋 欢迎/送别已关闭' },
-    { re: /^[/／]?\s*开启\s*插嘴$/, target: 'interject', on: true, reply: '💬 概率插嘴已开启' },
-    { re: /^[/／]?\s*关闭\s*插嘴$/, target: 'interject', on: false, reply: '💬 概率插嘴已关闭' }
+    { id: 'model-on', re: /^[/／]?\s*开启\s*模型$/, target: 'model', on: true, reply: '🤖 AI 模型已开启' },
+    { id: 'model-off', re: /^[/／]?\s*关闭\s*模型$/, target: 'model', on: false, reply: '🤖 AI 模型已关闭' },
+    { id: 'hourly-on', re: /^[/／]?\s*开启\s*报时$/, target: 'hourly', on: true, reply: '⏰ 定时播报已开启' },
+    { id: 'hourly-off', re: /^[/／]?\s*关闭\s*报时$/, target: 'hourly', on: false, reply: '⏰ 定时播报已关闭' },
+    { id: 'welcome-on', re: /^[/／]?\s*开启\s*欢迎$/, target: 'welcome', on: true, reply: '👋 欢迎/送别已开启' },
+    { id: 'welcome-off', re: /^[/／]?\s*关闭\s*欢迎$/, target: 'welcome', on: false, reply: '👋 欢迎/送别已关闭' },
+    { id: 'interject-on', re: /^[/／]?\s*开启\s*插嘴$/, target: 'interject', on: true, reply: '💬 概率插嘴已开启' },
+    { id: 'interject-off', re: /^[/／]?\s*关闭\s*插嘴$/, target: 'interject', on: false, reply: '💬 概率插嘴已关闭' }
 ];
 
 function escapeHtml(str) {
@@ -48,6 +50,13 @@ function escapeHtml(str) {
 
 function nowTime() { return new Date().toLocaleTimeString('zh-CN', { hour12: false }); }
 function nowDate() { return new Date().toLocaleDateString('zh-CN'); }
+/**
+ * 聊天记录要保留正文内部换行：历史消息的普通多行文本和 DRRR 引用（行首 >）都靠它还原。
+ * 统一 CRLF/CR 为 LF，只去掉整条消息首尾空白；不要把内部换行压成空格。
+ */
+function normalizeChatLogText(value) {
+    return String(value == null ? '' : value).replace(/\r\n?/g, '\n').trim();
+}
 
 // ================= AI 大脑 =================
 class AIBrain {
@@ -103,6 +112,7 @@ class AIBrain {
         this._schedNextAt = 0;
         this._schedSig = '';
         this._lastHourlyMessage = '';
+        this._customEventMutedUntil = Object.create(null); // 自定义事件管理动作触发的短期防循环抑制：eventKey -> 截止时间戳
 
         // 音乐模块（由 index.js 注入）
         this.music = opts.music || null;
@@ -320,34 +330,286 @@ class AIBrain {
     // ---------- 主人开发者指令 ----------
     async _handleMasterCommand(text, talk) {
         const t = String(text || '').trim();
-        const slash = /^[/／]/.test(t);
-        const body = t.replace(/^[/／]\s*/, '');
+        // 触发词解析（含旧默认宽松写法与自定义别名）统一由共享 bot-commands 模块完成；
+        // 自定义了某条指令的别名后，该指令的旧默认写法全部停用，命中后复用原有处理函数。
+        const hit = BotCommands.matchCommand(t, this.cfg.commandAliases, 'master');
+        if (!hit) return false;
+        // Bot 指令白名单（独立于保护白名单）：开启后主人指令也必须由名单内成员发出；未开启时行为不变。
+        if (!BotCommands.isCommandAllowed(talk, this.cfg.commandWhitelist)) {
+            this.logLine(`🚫 指令白名单已开启，忽略 ${String((talk && talk.from && talk.from.name) || '未知用户')} 的主人指令`);
+            return true;
+        }
 
         // /房主 —— 把房主移交给发送指令的开发者（仅主人）
-        if (slash && /^房主$/.test(body)) return this._handoverHost(talk);
+        if (hit.id === 'host-handover') return this._handoverHost(talk);
 
         // /房名 <名> /简介 <简介> /人数 <n> —— 房主时修改房间设置（仅主人）
-        const m = body.match(/^(房名|简介|人数)(?:\s+([\s\S]+))?$/);
-        if (m) return this._roomSetting(m[1], m[2]);
+        if (hit.id === 'room-name') return this._roomSetting('房名', hit.arg, 'room-name', talk);
+        if (hit.id === 'room-desc') return this._roomSetting('简介', hit.arg, 'room-desc', talk);
+        if (hit.id === 'room-limit') return this._roomSetting('人数', hit.arg, 'room-limit', talk);
 
         // /封禁 <名字|ID> /解封 <名字|ID> /黑名单 /查ID <名字> —— 黑名单（仅主人）
-        if (this.banlist) {
-            const mb = body.match(/^(封禁|解封)(?:\s+([\s\S]+))?$/);
-            if (mb) return this._handleBanCommand(mb[1], mb[2], talk);
-            if (/^黑名单$/.test(body)) return this._showBanList();
-            const mi = body.match(/^(?:查|找)\s*id(?:\s+([\s\S]+))?$/i);
-            if (mi) return this._lookupId(mi[1]);
+        if (hit.id === 'ban' || hit.id === 'unban' || hit.id === 'ban-list' || hit.id === 'lookup-id') {
+            if (!this.banlist) return false;
+            if (hit.id === 'ban') return this._handleBanCommand('封禁', hit.arg, talk);
+            if (hit.id === 'unban') return this._handleBanCommand('解封', hit.arg, talk);
+            if (hit.id === 'ban-list') return this._showBanList();
+            return this._lookupId(hit.arg, talk);
         }
 
-        if (!slash) {
-            // 指令允许不带斜杠，但必须是纯指令（避免误伤普通聊天）
-            const bare = DEV_COMMANDS.find(c => c.re.test(t));
-            if (!bare) return false;
-            return this._execDevCommand(bare);
+        // /开启模型 等开发者开关指令（默认也兼容不带斜杠 / 全角斜杠写法）
+        const dev = DEV_COMMANDS.find(c => c.id === hit.id);
+        if (dev) return this._execDevCommand(dev, talk);
+        return false;
+    }
+
+    // ---------- Bot 自定义事件（声明式安全子集，纯 Bot 运行，独立于 AI 引擎） ----------
+    _muteCustomEvent(keys, ms = 4000) {
+        const muted = this._customEventMutedUntil || (this._customEventMutedUntil = Object.create(null));
+        const until = Date.now() + Math.max(0, Number(ms) || 0);
+        for (const k of keys || []) {
+            if (k) muted[k] = until;
         }
-        const cmd = DEV_COMMANDS.find(c => c.re.test(t));
-        if (!cmd) return false;
-        return this._execDevCommand(cmd);
+    }
+
+    /**
+     * 按存储顺序执行所有匹配的自定义事件规则。
+     * @param {object} talk 归一化 talk
+     * @param {string} eventKey 事件 key
+     * @param {object} [room] 当前房间
+     */
+    async _runCustomEvents(talk, eventKey, room) {
+        const cfg = this.cfg;
+        const ce = cfg && cfg.customEvents;
+        if (!ce || ce.enabled !== true || !Array.isArray(ce.rules) || !ce.rules.length) return;
+
+        const muted = this._customEventMutedUntil || (this._customEventMutedUntil = Object.create(null));
+        if (muted[eventKey] && muted[eventKey] > Date.now()) return;
+
+        const from = (talk && talk.from) || {};
+        const userName = String(from.name || '');
+        const tripcode = String(from.tripcode || (talk && talk.tripcode) || '');
+        const text = String((talk && (
+            (talk.type === 'me' && typeof talk.content === 'string' && talk.content.trim())
+            || talk.message || talk.rawMessage || talk.content
+        )) || '');
+        const toUser = (talk && talk.toUser && typeof talk.toUser === 'object') ? talk.toUser : null;
+        const to = talk && talk.to;
+        const targetName = String(
+            (toUser && toUser.name)
+            || (talk && talk.toName)
+            || (typeof to === 'string' ? to : (to && to.name))
+            || ''
+        ).trim();
+        const targetId = String((toUser && toUser.id) || '').trim();
+        const r = room || (this.client && this.client.room) || null;
+        const roomName = String((r && r.name) || '');
+        const d = new Date();
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const baseVars = {
+            user: userName,
+            text,
+            target: targetName,
+            room: roomName,
+            event: eventKey,
+            time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`,
+            date: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+        };
+
+        for (const rule of ce.rules) {
+            if (!rule || rule.enabled !== true) continue;
+            const ruleName = String((rule && rule.name) || (rule && rule.id) || '未命名规则');
+            let matched;
+            try {
+                matched = BotEvents.matchesCustomEventRule(rule, { event: eventKey, userName, tripcode, text });
+            } catch (e) {
+                this.logLine(`⚠️ 自定义事件「${ruleName}」匹配异常: ${String((e && e.message) || e).slice(0, 120)}`);
+                continue;
+            }
+            if (!matched) continue;
+            const captures = Array.isArray(matched.captures) ? matched.captures : [];
+            const vars = Object.assign({}, baseVars);
+            for (let i = 0; i < 9; i++) vars[String(i + 1)] = captures[i] == null ? '' : String(captures[i]);
+            try {
+                await this._executeCustomEventAction(rule, {
+                    talk, eventKey, room: r, roomName, userName, tripcode, text,
+                    targetName, targetId, from, vars, captures
+                });
+            } catch (e) {
+                this.logLine(`⚠️ 自定义事件「${ruleName}」→ ${String((rule && rule.action) || '?')}（${eventKey}）执行失败: ${String((e && e.message) || e).slice(0, 120)}`);
+            }
+        }
+    }
+
+    /** 执行单条已命中的自定义事件动作；不抛异常时由调用方统一 try/catch 并继续后续规则 */
+    async _executeCustomEventAction(rule, ctx) {
+        const action = BotEvents.getAction(rule && rule.action);
+        const name = String((rule && rule.name) || (rule && rule.id) || '未命名规则');
+        if (!action) {
+            this.logLine(`⚠️ 自定义事件「${name}」动作未知：${String((rule && rule.action) || '')}`);
+            return;
+        }
+        const template = action.needsText ? rule.text : (action.needsTarget ? rule.target : '');
+        const out = BotEvents.renderEventTemplate(template, (ctx && ctx.vars) || {}).trim();
+        if (!out) {
+            this.logLine(`⚠️ 自定义事件「${name}」→ ${action.label}（${ctx.eventKey}）模板渲染为空，跳过`);
+            return;
+        }
+        const logDone = () => this.logLine(`⚡ 自定义事件「${name}」→ ${action.label}（${ctx.eventKey}）`);
+        const mute = (keys) => this._muteCustomEvent(keys, 4000);
+
+        switch (rule.action) {
+            case 'say':
+                logDone();
+                await this.sendAsBot(out);
+                return;
+            case 'me':
+                logDone();
+                await this.sendMeAsBot(out);
+                return;
+            case 'dm': {
+                const from = (ctx && ctx.from) || (ctx && ctx.talk && ctx.talk.from) || {};
+                const fromId = String(from.id || '').trim();
+                if (!fromId) {
+                    this.logLine(`⚠️ 自定义事件「${name}」→ 私聊：发送者没有 ID，跳过`);
+                    return;
+                }
+                logDone();
+                await this.sendAsBot(out, { to: fromId, toName: String(from.name || '') });
+                return;
+            }
+            case 'room-name':
+                logDone();
+                mute(['new-description', 'room-profile']);
+                await this.client.updateRoom({ name: out });
+                this.requestStateRefresh?.();
+                return;
+            case 'room-desc':
+                logDone();
+                mute(['new-description', 'room-profile']);
+                await this.client.updateRoom({ description: out });
+                this.requestStateRefresh?.();
+                return;
+            case 'room-limit': {
+                if (!/^\d+$/.test(out)) {
+                    this.logLine(`⚠️ 自定义事件「${name}」→ 修改人数上限：不是 2~50 的整数，跳过`);
+                    return;
+                }
+                const n = Number(out);
+                if (!Number.isInteger(n) || n < 2 || n > 50) {
+                    this.logLine(`⚠️ 自定义事件「${name}」→ 修改人数上限：${out.slice(0, 20)} 不是 2~50 的整数，跳过`);
+                    return;
+                }
+                logDone();
+                mute(['new-description', 'room-profile']);
+                await this.client.updateRoom({ limit: n });
+                this.requestStateRefresh?.();
+                return;
+            }
+            case 'kick':
+            case 'ban':
+            case 'unban':
+            case 'handover': {
+                const target = out;
+                if (rule.action === 'kick' || rule.action === 'ban') {
+                    // 保护白名单原有语义不能被自定义事件绕过：按房间成员解析身份后检查
+                    const users = (this.client && this.client.room && Array.isArray(this.client.room.users)) ? this.client.room.users : [];
+                    const low = target.toLowerCase();
+                    const targetUser = users.find(u => u && (
+                        (u.name && String(u.name).trim() === target)
+                        || (u.id && String(u.id).toLowerCase() === low)
+                    )) || null;
+                    const who = targetUser || { name: target };
+                    if (this.isWhitelisted(who)) {
+                        this.logLine(`🛡 自定义事件「${name}」→ ${rule.action}：${target.slice(0, 40)} 在白名单内，跳过`);
+                        return;
+                    }
+                }
+                logDone();
+                if (rule.action === 'kick') {
+                    mute(['kick']);
+                    await this.client.kick(target);
+                } else if (rule.action === 'ban') {
+                    mute(['ban']);
+                    await this.client.ban(target);
+                } else if (rule.action === 'unban') {
+                    mute(['unban']);
+                    await this.client.unban(target);
+                } else {
+                    mute(['new-host']);
+                    await this.client.handover(target);
+                }
+                this.requestStateRefresh?.();
+                return;
+            }
+            default:
+                this.logLine(`⚠️ 自定义事件「${name}」动作不受支持：${String((rule && rule.action) || '')}`);
+        }
+    }
+
+    /** 取渲染后的自定义指令回复；不可回复、未配置或渲染后为空返回 '' */
+    _commandReplyText(commandId, talk) {
+        if (!BotCommands.isReplyable(commandId)) return '';
+        const replies = this.cfg && this.cfg.commandReplies;
+        if (!replies || typeof replies !== 'object' || Array.isArray(replies)) return '';
+        const tpl = replies[commandId];
+        if (typeof tpl !== 'string') return '';
+        const trimmed = tpl.trim();
+        if (!trimmed) return '';
+        const userName = String((talk && talk.from && talk.from.name) || '');
+        return BotCommands.renderCommandReply(trimmed, userName).trim();
+    }
+
+    /** 取渲染后的自定义失败回复；未开启、不可配置或模板留空返回 '' */
+    _commandFailureReplyText(commandId, talk) {
+        if (!BotCommands.isFailureReplyable(commandId)) return '';
+        const all = this.cfg && this.cfg.commandFailureReplies;
+        const item = all && typeof all === 'object' && !Array.isArray(all) ? all[commandId] : null;
+        if (!item || typeof item !== 'object' || item.enabled !== true || typeof item.text !== 'string') return '';
+        const trimmed = item.text.trim();
+        if (!trimmed) return '';
+        const userName = String((talk && talk.from && talk.from.name) || '');
+        return BotCommands.renderCommandReply(trimmed, userName).trim();
+    }
+
+    /**
+     * 指令失败/无权限/用法错误等非成功回执：
+     * - 单条指令未开启失败回复：完全静默（连原默认错误提示也不发）
+     * - 已开启且模板非空：用普通消息发送自定义失败回复（同成功回复，遵守 ai.meMode）
+     * - 已开启但模板留空/渲染为空：沿用原 fallbackText（/me），没有原提示则保持静默
+     * @returns {Promise<boolean>} 是否实际发送了任意失败回复
+     */
+    async _sendCommandFailure(commandId, talk, fallbackText) {
+        const all = this.cfg && this.cfg.commandFailureReplies;
+        const item = all && typeof all === 'object' && !Array.isArray(all) ? all[commandId] : null;
+        if (!item || typeof item !== 'object' || item.enabled !== true) return false;
+        const custom = this._commandFailureReplyText(commandId, talk);
+        if (custom && this._cleanReply(custom)) {
+            try {
+                await this.sendAsBot(custom);
+            } catch (e) {
+                this.logLine(`⚠️ 自定义失败回复发送失败: ${e.message}`);
+            }
+            return true;
+        }
+        const fb = String(fallbackText == null ? '' : fallbackText);
+        if (!fb) return false;
+        await this.sendMeAsBot(fb).catch(() => { });
+        return true;
+    }
+
+    /** 成功回执：有非空自定义模板则用普通消息（遵守 meMode）替代默认 /me 回执；否则原回执 */
+    async _sendCommandResult(commandId, talk, fallbackText) {
+        const custom = this._commandReplyText(commandId, talk);
+        if (custom && this._cleanReply(custom)) {
+            try {
+                await this.sendAsBot(custom);
+            } catch (e) {
+                this.logLine(`⚠️ 自定义指令回复发送失败: ${e.message}`);
+            }
+            return;
+        }
+        await this.sendMeAsBot(fallbackText).catch(() => { });
     }
 
     /** /房主：我是房主时移交给我主人（开发者） */
@@ -358,31 +620,32 @@ class AIBrain {
         const hostId = room && room.host && room.host.id;
         const me = this.profile && this.profile.id;
         if (hostId !== me) {
-            await this.sendMeAsBot('我现在不是房主，交接不了').catch(() => { });
+            await this._sendCommandFailure('host-handover', talk, '我现在不是房主，交接不了');
             return true;
         }
         if (hostId === from.id) {
-            await this.sendMeAsBot('你已经是房主啦').catch(() => { });
+            await this._sendCommandFailure('host-handover', talk, '你已经是房主啦');
             return true;
         }
         try {
             await this.client.handover(from.id);
             this.logLine(`👑 房主已移交给 ${from.name}`);
-            await this.sendMeAsBot(`👑 房主已移交给 ${from.name}`);
+            await this._sendCommandResult('host-handover', talk, `👑 房主已移交给 ${from.name}`);
         } catch (e) {
             this.logLine(`⚠️ 房主移交失败: ${e.message}`);
-            await this.sendMeAsBot(`房主移交失败：${String(e.message).slice(0, 80)}`).catch(() => { });
+            await this._sendCommandFailure('host-handover', talk, `房主移交失败：${String(e.message).slice(0, 80)}`);
         }
         this.requestStateRefresh();
         return true;
     }
 
     /** /房名 /简介 /人数：我是房主时修改房间设置（无参数 = 报当前值） */
-    async _roomSetting(kind, val) {
+    async _roomSetting(kind, val, commandId, talk) {
+        const cmdId = commandId || (kind === '房名' ? 'room-name' : (kind === '简介' ? 'room-desc' : 'room-limit'));
         const room = this.client.room;
         const isHost = room && room.host && room.host.id === (this.profile && this.profile.id);
         if (!isHost) {
-            await this.sendMeAsBot('我只有当上房主才能改房间设置').catch(() => { });
+            await this._sendCommandFailure(cmdId, talk, '我只有当上房主才能改房间设置');
             return true;
         }
         val = String(val || '').trim();
@@ -399,10 +662,10 @@ class AIBrain {
                     : { limit: val };
             const r = await this.client.updateRoom(patch);
             this.logLine(`🛠️ 房间设置已修改（${kind}）: ${r.replies.join(' | ')}`);
-            await this.sendMeAsBot(`✅ ${kind}已修改：${val.slice(0, 40)}`).catch(() => { });
+            await this._sendCommandResult(cmdId, talk, `✅ ${kind}已修改：${val.slice(0, 40)}`);
         } catch (e) {
             this.logLine(`⚠️ 房间设置修改失败（${kind}）: ${e.message}`);
-            await this.sendMeAsBot(`${kind}修改失败：${String(e.message).slice(0, 80)}`).catch(() => { });
+            await this._sendCommandFailure(cmdId, talk, `${kind}修改失败：${String(e.message).slice(0, 80)}`);
         }
         this.requestStateRefresh();
         return true;
@@ -411,8 +674,9 @@ class AIBrain {
     /** /封禁 <名字|32位ID>、/解封 <名字|32位ID>：维护黑名单（仅主人） */
     async _handleBanCommand(action, arg, talk) {
         const raw = String(arg || '').trim();
+        const cmdId = action === '解封' ? 'unban' : 'ban';
         if (!raw) {
-            await this.sendMeAsBot(`用法：/${action} 名字 或 32位用户ID`).catch(() => { });
+            await this._sendCommandFailure(cmdId, talk, `用法：/${action} 名字 或 32位用户ID`);
             return true;
         }
 
@@ -431,26 +695,32 @@ class AIBrain {
             const isBanned = !!(who.id && banned.some(x => x.id.toLowerCase() === who.id.toLowerCase()));
 
             let msg;
+            let customOk = false;
             if (!isHost) {
                 msg = (removed ? `✅ 已从本地名单移除：${who.name || raw}` : `ℹ️ ${who.name || raw} 不在本地名单里`)
                     + '；我当前不是房主，房间封禁要房主才能解';
+                customOk = removed;
             } else if (!who.id) {
                 msg = `ℹ️ 没找到 ${raw} 对应的 ID（只有客户端在线期间进过房/说过话的人才有记录）`;
             } else if (!who.name) {
                 msg = `✅ 已从本地名单移除${removed ? '' : '（本来就不在）'}；但找不到该 ID 的名字，房间解封需要名字，请用 /解封 名字`;
+                customOk = removed;
             } else if (hasBannedField && !isBanned) {
                 msg = removed ? `✅ 已从本地名单移除：${who.name}（房间封禁列表里没有这个人）` : `ℹ️ ${who.name} 不在本地名单，也不在房间封禁列表里`;
+                customOk = removed;
             } else {
                 try {
                     await this.client.unbanUser(who.id, who.name);
                     msg = `✅ 已解封 ${who.name}（本地名单 + 房间封禁）`;
+                    customOk = true;
                 } catch (e) {
                     msg = `✅ 已从本地名单移除；房间解封失败：${String(e.message).slice(0, 50)}`;
                 }
             }
 
             this.logLine(`📋 黑名单解封：${raw}（${who.id ? 'id=' + who.id : '无ID'}${who.name ? '，名字=' + who.name : ''}）`);
-            await this.sendMeAsBot(msg).catch(() => { });
+            if (customOk) await this._sendCommandResult('unban', talk, msg);
+            else await this._sendCommandFailure('unban', talk, msg);
             this.requestStateRefresh();
             return true;
         }
@@ -462,23 +732,28 @@ class AIBrain {
         if (target && this.isWhitelisted(target)) {
             // 白名单内的人：不加入黑名单、不封禁
             this.banlist.remove(raw);
-            await this.sendMeAsBot(`🛡 ${target.name || raw} 在白名单内，不能封禁`).catch(() => { });
+            await this._sendCommandFailure('ban', talk, `🛡 ${target.name || raw} 在白名单内，不能封禁`);
             return true;
         }
         const isHost = this.banEnforcer ? this.banEnforcer.isHost() : false;
         let msg;
+        let customOk = false;
         if (!r.ok && !target) {
             msg = `ℹ️ ${raw} 已在黑名单里`;
         } else if (target && isHost) {
             const ok = await this.banEnforcer.banUser(target, '主人指令');
             msg = ok ? `⛔ 已封禁 ${target.name}` : '⚠️ 已加入黑名单，但封禁失败（详见日志）';
+            customOk = !!ok;
         } else if (target) {
             msg = `📋 已加入黑名单：${raw}（我当前不是房主，暂时封不了）`;
+            customOk = !!r.ok;
         } else {
             msg = `📋 已加入黑名单：${raw}（不在房间，进房即封）`;
+            customOk = !!r.ok;
         }
         this.logLine(`📋 黑名单${r.ok ? '加入' : '已存在'}：${raw}${target ? '（目标在房间）' : ''}`);
-        await this.sendMeAsBot(msg).catch(() => { });
+        if (customOk) await this._sendCommandResult('ban', talk, msg);
+        else await this._sendCommandFailure('ban', talk, msg);
         this.requestStateRefresh();
         return true;
     }
@@ -549,10 +824,10 @@ class AIBrain {
     }
 
     /** /查ID <名字>：查 32 位用户 ID（人退房后也能从记录里查到） */
-    async _lookupId(arg) {
+    async _lookupId(arg, talk) {
         const raw = String(arg || '').trim();
         if (!raw) {
-            await this.sendMeAsBot('用法：/查ID 名字').catch(() => { });
+            await this._sendCommandFailure('lookup-id', talk, '用法：/查ID 名字');
             return true;
         }
         const key = raw.toLowerCase();
@@ -579,7 +854,7 @@ class AIBrain {
         }
 
         if (!results.length) {
-            await this.sendMeAsBot(`🔍 没找到 ${raw} 的 ID（只有客户端在线期间进过房/说过话的人才有记录）`).catch(() => { });
+            await this._sendCommandFailure('lookup-id', talk, `🔍 没找到 ${raw} 的 ID（只有客户端在线期间进过房/说过话的人才有记录）`);
             return true;
         }
         const first = results[0];
@@ -597,7 +872,7 @@ class AIBrain {
         this.banEnforcer.scan(room).catch(e => this.logLine(`⚠️ 黑名单扫描失败：${e.message}`));
     }
 
-    async _execDevCommand(cmd) {
+    async _execDevCommand(cmd, talk) {
         const cfg = this.cfg;
         if (cmd.target === 'model') {
             cfg.enabled = cmd.on;
@@ -611,8 +886,8 @@ class AIBrain {
         }
         this.saveConfigNow();
         this.logLine(`🛠️ 主人指令已执行：${cmd.reply}`);
-        // 回执用 /me 动作样式发送
-        try { await this.sendMeAsBot(cmd.reply); } catch { }
+        // 有自定义回复时用普通消息替代默认 /me 回执（遵守 meMode）；否则保留原回执
+        try { await this._sendCommandResult(cmd.id, talk, cmd.reply); } catch { }
         this.requestStateRefresh();
         return true;
     }
@@ -798,7 +1073,8 @@ class AIBrain {
         // 记录（AI 关闭/聊天账号也照常记录 —— 聊天记录是客户端本职，所有可见类型都记）
         // join/leave/timeout 的原始 message 经常为空，面板会显示成空行；这里补成可读文案，
         // 保证「喊名字/插嘴/欢迎」等会触发 AI 的事件在记录面板里有完整上下文。
-        let logText = String(text || talk.rawMessage || '').replace(/\n+/g, ' ').trim();
+        // 只有给模型/日志摘要等单行场景才压换行；落盘聊天记录必须保留原始换行。
+        let logText = normalizeChatLogText(text || talk.rawMessage || '');
         if (type === 'join' && from && from.name) logText = logText || `👉 ${from.name} 加入了房间`;
         else if (type === 'leave' && from && from.name) logText = logText || `👈 ${from.name} 离开了房间`;
         else if (type === 'timeout' && from && from.name) logText = logText || `⏱️ ${from.name} 连接超时`;
@@ -832,6 +1108,19 @@ class AIBrain {
 
         // 系统 /me（没有真实 content，只有 {1} 之类的模板）不需要回复
         if (type === 'me' && (talk.systemMe || !from || !from.name || (!meContent && /^\s*\{\d+\}/.test(text)))) return;
+
+        // ---- Bot 自定义事件（声明式安全子集；独立于 AI 开关/自动回复/指令白名单/安保） ----
+        // 在聊天记录之后执行；recordOnly/历史回放已在上方提前返回，不会触发事件。
+        if (!(opts && opts.history)) {
+            const eventKey = BotEvents.eventKeyForTalk(talk);
+            if (eventKey) {
+                try {
+                    await this._runCustomEvents(talk, eventKey, room);
+                } catch (e) {
+                    this.logLine(`⚠️ 自定义事件异常: ${String((e && e.message) || e).slice(0, 120)}`);
+                }
+            }
+        }
 
         const isMaster = this.isMaster(talk);
 
@@ -1544,7 +1833,7 @@ class AIBrain {
         this.isSendingAI = true;
         this.mySentHistory.push(String(text).replace(/\s+/g, ''));
         if (this.mySentHistory.length > 10) this.mySentHistory.shift();
-        this.pushChatLog(this.profile.name, message.replace(/\n+/g, ' ').trim(), true, {
+        this.pushChatLog(this.profile.name, normalizeChatLogText(message), true, {
             id: talkId,
             ts: now,
             type: 'message',
@@ -1598,11 +1887,13 @@ class AIBrain {
 
     /** 手动 /me 动作消息（最小号字样式：定时播报、指令回执等） */
     async sendMeAsBot(text) {
-        const clean = String(text).replace(/\n+/g, ' ').trim();
+        const rawText = String(text);
+        const logText = normalizeChatLogText(rawText);
+        const clean = logText.replace(/\n+/g, ' ');
         const now = Date.now();
         const talkId = 'self-me-' + now + '-' + Math.random().toString(36).slice(2, 6);
         const from = this._selfProfile();
-        this.pushChatLog(this.profile.name, clean, true, {
+        this.pushChatLog(this.profile.name, logText, true, {
             id: talkId,
             ts: now,
             type: 'me',

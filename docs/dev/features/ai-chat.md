@@ -10,12 +10,16 @@
 - 消息入口：`handleTalk(talk, room, opts={})`（`recordOnly` = 半静默只记录；`history` = 历史载入）。它先 `pushChatLog` 记录所有可见事件；随后 `recordOnly` 直接返回；然后处理主人指令、黑名单安保、欢迎/送别/音乐指令/原生指令/AI 触发等。
 - 触发/限流：`_aiReplyAllowed(talk)`、`_canReplyNow(talk)`、`_mentionsMe(text)`、`_cleanIncoming`、`_myNames()`、`_guardState/_guard`（违禁词/安保策略，配合 `banlist.js`）。
 - 生成/发送：`_chatOnce(messages, ai=null, meta={})`（选 Provider、调用、错误包装、日志/超时）、`askAPI(userMessage,type,senderName)`（构造提示词→调用→发送）、`_buildPrompt`、`_limitReply`、`_cleanReply`、`splitReply`、`sendSplitMessage`、`_sendNativeCommand`、`sendAsBot(...)`、`sendMeAsBot(...)`。
-- 其他：`_welcome`/`_farewell`/插嘴；`checkHourlyBroadcast`；`checkDailySummary` 等（见 `memory.md`）；`_execDevCommand`、`_handleMasterCommand`、`_handoverHost`、`_roomSetting`、`_handleBanCommand`、`_showBanList`、`_lookupId`、`enforceBanlist`。
+- 其他：`_welcome`/`_farewell`/插嘴；`checkHourlyBroadcast`；`checkDailySummary` 等（见 `memory.md`）；`_execDevCommand`、`_handleMasterCommand`、`_handoverHost`、`_roomSetting`、`_handleBanCommand`、`_showBanList`、`_lookupId`、`enforceBanlist`、`_commandReplyText`、`_sendCommandResult`。
+- 主人指令触发词：`_handleMasterCommand(text, talk)` 统一走 `src/public/bot-commands.js` 的 `BotCommands.matchCommand(t, this.cfg.commandAliases, 'master')`，命中 `id` 后先检查独立 `ai.commandWhitelist`（`BotCommands.isCommandAllowed`，开启时名单外包括主人也被忽略，返回 true 不再进后续流程/不执行），通过后分派上述原处理函数（`DEV_COMMANDS` 带 `id` 对应匹配），并把 `commandId`/`talk` 传给相关处理函数。未自定义的指令保留旧默认宽松写法；某条指令配置了自定义别名后旧默认写法全部停用，只按自定义别名匹配；权限仍由 `handleTalk` 的 `isMaster && type==='message'` 控制，白名单只是额外门槛不会授予主人权限。字段与校验详见 [`bot-commands.md`](bot-commands.md)。
+- 主人指令自定义回复（`ai.commandReplies`，仅 bot，共 20 条可回复：14 主人 + 6 点歌；主人侧见本卡，点歌侧见 `music.md`）：成功回执统一走 `_sendCommandResult(commandId, talk, fallbackText)`——`_commandReplyText` 取模板（须 `BotCommands.isReplyable` 且非空）并按 `{user}`→`talk.from.name` 渲染；非空渲染结果用 `sendAsBot(custom)`（不传 `forceQuiet`，遵守 `ai.meMode`，不使用 `sendMeAsBot`）替代原默认 `/me` 回执；模板空/渲染后为空则 `sendMeAsBot(fallbackText)`，不会重复发两条。只有动作成功才替换：`_handoverHost` 移交成功、`_roomSetting` 房名/简介/人数修改成功（无参数查询仍原回复；非房主/失败归失败回复开关）、`_handleBanCommand` 的 `ban`/`unban` 在本地名单真实增删成功或房间封禁/解封成功时（其余 `customOk===false` 分支归失败回复开关管）、`_execDevCommand` 8 条开关执行成功；`ban-list` 始终原回执，`lookup-id` 成功查询原回执、失败分支归失败回复开关。失败/无权限/用法错误等非成功路径改由失败回复开关决定（见下条），`sendAsBot` 默认语义未改。
+- 主人指令失败回复（`ai.commandFailureReplies`，22 条指令各自 `{enabled,text}`，默认关闭留白）：`_commandFailureReplyText` 取开启指令的非空 `{user}` 模板；`_sendCommandFailure(commandId,talk,fallbackText)` 关闭时直接静默（连原默认 `/me` 错误也不发）、开启且自定义非空时 `sendAsBot(custom)`（不传 forceQuiet，遵守 meMode）、开启但空白回退 `sendMeAsBot(fallbackText)`。替换点：`_handoverHost` 非房主/已是房主/移交异常；`_roomSetting` 非房主/updateRoom 异常（无参数查询保留原回复）；`_handleBanCommand` 用法缺失/保护白名单拒绝/已在名单/封禁失败/解封无 ID 或不在名单/解封房间操作失败等 `customOk===false` 分支；`_lookupId` 用法缺失/没找到（签名 `_lookupId(arg,talk)`，找到的成功查询仍原 `/me`）。成功/部分成功仍走 `_sendCommandResult`；`_showBanList` 查询、`_execDevCommand` 成功、查询当前房间字段均不受失败开关影响。原始失败提示仅作开启且模板留空的默认回退；成功与失败模板互斥。详见 [`bot-commands.md`](bot-commands.md)。
 
 ## 触发规则（`accounts[].ai.trigger` + 字段；配置保存见 `server.js _applySave` / `config.js`）
 - `trigger.mention`（默认 true，@ 我/昵称触发）、`trigger.prefixes`（默认 `['/聊']`）、`trigger.all`、`trigger.probability`（0–1）。
 - `mentionOnly`、`replyOnly`（只回复保护白名单 `whitelist`）、`cooldownSec`、`globalCooldownSec`、`contextMessages`、`maxReplyChars`、`ignoreStaleSec`、`ignoreBots`、`ignoreDM`、`masterTripcode`、`nicknames`、`guestTripcodes`（旧字段会清理/兼容）、`toggles.*`、`interjectChance`、`interjectAdaptive`、`prompts.*`、`hourly*`、`diaryTime`。
 - 多 AI：`ais[] = { id,name,enabled,persona,provider:{type:'openai'|'anthropic'|'gemini'|'webhook'|'custom', baseUrl/url/module, model, apiKey, options, headers, temperature?, maxTokens? } }`；旧单模型字段 `apiKey/apiBase/model/options/persona` 保留兼容（`config.js normalizeAiList`）。
+- AI 预设（`/api/ai/presets`，`_preparePresetAi`）：只收集/应用 AI 配置（模型、人设、触发规则、提示词、`enabled/autoSend/meMode`、`toggles.{welcome,leave,interject}`、`interjectChance/interjectAdaptive`、`diaryTime`、`nicknames` 等）；不包含脏话安保/播报/自定义触发词/成功或失败指令回复/指令白名单/自定义事件字段，旧预设里遗留的 `bannedWords`、`toggles.guard`、`commandAliases`、`commandReplies`、`commandFailureReplies`、`commandWhitelist`、`customEvents` 会被忽略，应用预设不会改动这些 Bot 配置。Bot 专属配置由独立 `/api/bot/presets`（`_prepareBotPreset`）管理。
 - Provider 分派在 `src/providers.js callProvider(rawProvider,{system,messages,meta,signal})`；`env:VAR` 在请求时展开（`expandEnv`），custom 模块需导出 `chat({provider,system,messages,meta,signal})`。API Key 只在后端读取，快照用 `maskKey` 只显示后四位/掩码。
 
 ## 发送路径
@@ -23,6 +27,7 @@
 - 面板手动发言的 `mode`（`normal`/`quiet`/`action`）：`normal`/`quiet` 分别强制 `forceQuiet=false/true`；`action` 对非原生命令的公开纯文字在 `server.js /api/send` 自动转成 `/me <text>`，再走 `sendAsBot`→`_sendNativeCommand` 的原生可靠发送/真实回显，不在客户端乐观塞普通气泡。`action` 不接受私聊 `to` 或图片/附件 URL；手动输入的原生命令（如 `/roll`、已写好的 `/me`）原样发送。不带 `mode` 的旧 API 调用仍按 `quiet`/`ai.meMode` 兼容。
 - 输入框三态按钮状态 `ai.composeMode` 只影响面板手动发言；`ai.meMode` 仍控制 AI 回复、定时播报等自动消息是否轻言轻语，两者独立保存。旧配置缺 `composeMode` 时在 `normalizeAccountConfig` 里按旧 `meMode` 初始化为 `quiet`/`normal`。
 - 原生命令（`/roll`、`/me`、`/mc`、`/share`、`/leave` 等）：`talk.parseDrrrCommand` 识别，`processTalk`/`claimNativeEcho` 统一显示，`/leave` 走 `nativeLeave` 不自动回房；细节见 `drrr-protocol.md`。
+- 聊天记录正文保留内部换行：`normalizeChatLogText` 只把 CRLF/CR 统一为 LF 并去掉整条首尾空白；`handleTalk` 收消息、`sendAsBot` 记自己发送的消息、`sendMeAsBot` 记动作消息都不得把内部换行压成空格。面板的普通多行文本与行首 `>` 引用渲染依赖记录里的原始分行；只有确实需要单行的 AI 提示词/日志摘要才另外压缩。此次修复前已落盘的压平记录不可逆，不做恢复。
 
 ## 依赖与共享状态
 - `this.client`（`DrrrClient`）、`this.config`/`this.cfg`（可变引用）、`this.chatLogs`（由 accounts 切房时通过 `setChatLogTarget` 指向当前房间日志数组）、`this._mem`、`this.dailyLogs`、`this.aiDiaries`、`this.music`、`this.banlist`/`this.banEnforcer`。
@@ -35,4 +40,4 @@
 - `_chatOnce` 的异常/超时不要直接吞掉关键日志；`logLine` 是面板日志来源。
 - 改 Provider 格式只动 `providers.js` 对应适配函数并保持 `callProvider` 出口；不要在前端处理密钥。
 - 改 `sendAsBot` 签名/返回值会影响 `/api/send`、定时播报、欢迎、音乐通知与原生指令测试；`sendMeAsBot` 与 `sendAsBot` 的 `reliable` 行为不同。
-- 验证：`node --check src/ai.js src/providers.js`；离线 stub `client` 与 `_chatOnce` 测触发/发送；不连真实 AI API。
+- 验证：`node --check src/ai.js src/providers.js`；离线 stub `client` 与 `_chatOnce` 测触发/发送；多行/引用/CRLF/`/me` 与 `sendAsBot`、`sendMeAsBot` 的落盘换行回归用假账号对象，不连真实 AI API、不写真实记录。

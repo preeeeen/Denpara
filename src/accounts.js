@@ -21,6 +21,8 @@ const {
     normalizeAccountConfig, deepMerge,
     normalizeBackground, normalizeAvatarPalette, isAvatarPaletteId, normalizeComposeMode
 } = require('./config');
+const BotCommands = require('./public/bot-commands.js');
+const BotEvents = require('./public/bot-events.js');
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const DEBUG_SOCKET = process.env.DRRR_DEBUG_SOCKET === '1';
@@ -35,6 +37,62 @@ const HISTORY_SKIP_TYPES = new Set([
 ]);
 // AIBrain.handleTalk 会为这些原始 message 可能为空的房间动态补出可读文案，不能在上游按空正文丢弃
 const HISTORY_FALLBACK_TEXT_TYPES = new Set(['join', 'leave', 'timeout', 'new-host']);
+// 自己账号作为 from 的房间动态/管理事件：必须像其他成员的事件一样写入自己的账号聊天并显示系统提示；
+// 只记录/推送，不交给 AI/主人指令/音乐（避免自己欢迎自己、自己对自己说送别或重复执行指令）。
+const SELF_VISIBLE_EVENT_TYPES = new Set(['new-host', 'leave', 'timeout', 'kick', 'ban', 'unban', 'knock']);
+// 乐观记录（自己发送时本地先写入的 self-* 记录）与服务器回显去重：
+// DRRR 重新登录/重进房间后自己账号的 user id 可能变化，历史里旧 id 的自己的消息会被误当成“别人”重新载入，
+// 与之前保存的乐观记录重复。用 from.id + type + message + 时间窗口匹配，去掉服务器回显副本（保留乐观记录）。
+const OPTIMISTIC_SELF_ID_RE = /^self-(me-)?\d+-/;
+const OPTIMISTIC_ECHO_WINDOW_MS = 120000;   // 服务器回显最多晚于本地乐观记录 2 分钟
+const OPTIMISTIC_ECHO_SKEW_MS = 5000;       // 允许本地/服务器时钟小偏差
+function isOptimisticSelfEntry(l) {
+    return !!(l && l.self === true && OPTIMISTIC_SELF_ID_RE.test(String(l.id || '')));
+}
+/**
+ * 去重已保存聊天记录里“自己的乐观记录 + 服务器历史回显”重复对（原地修改 logs，保留乐观记录与原始顺序）。
+ * 只处理 type=message/me、from 是同一旧账号 id、正文完全相同、ts 在容差/窗口内的 non-self 回显；
+ * 不合并用户真正连续发送的相同消息（每条乐观记录都保留），也不碰其他用户的消息。
+ * @returns {number} 移除的重复回显条数
+ */
+function dedupeOptimisticEchoes(logs, { windowMs = OPTIMISTIC_ECHO_WINDOW_MS, skewMs = OPTIMISTIC_ECHO_SKEW_MS } = {}) {
+    if (!Array.isArray(logs) || logs.length < 2) return 0;
+    const index = new Map();
+    for (const l of logs) {
+        if (!isOptimisticSelfEntry(l)) continue;
+        const fromId = l.from && l.from.id ? String(l.from.id).toLowerCase() : '';
+        if (!fromId) continue;
+        const type = String(l.type || 'message');
+        if (type !== 'message' && type !== 'me') continue;
+        const ts = Number(l.ts) || 0;
+        if (!ts) continue;
+        const key = fromId + '\u0000' + type + '\u0000' + String(l.message == null ? '' : l.message);
+        let arr = index.get(key);
+        if (!arr) { arr = []; index.set(key, arr); }
+        arr.push(ts);
+    }
+    if (!index.size) return 0;
+    let removed = 0;
+    const out = [];
+    for (const l of logs) {
+        if (!l) continue;
+        if (l.self !== true) {
+            const type = String(l.type || 'message');
+            if (type === 'message' || type === 'me') {
+                const fromId = l.from && l.from.id ? String(l.from.id).toLowerCase() : '';
+                const ts = Number(l.ts) || 0;
+                const times = fromId ? index.get(fromId + '\u0000' + type + '\u0000' + String(l.message == null ? '' : l.message)) : null;
+                if (times && ts && times.some(t => ts >= t - skewMs && ts <= t + windowMs)) {
+                    removed++;
+                    continue;
+                }
+            }
+        }
+        out.push(l);
+    }
+    if (removed) logs.splice(0, logs.length, ...out);
+    return removed;
+}
 
 function nowTimeStr() {
     return new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -262,6 +320,7 @@ class AccountRuntime {
         this.chatIndex = rawIndex && typeof rawIndex === 'object' ? rawIndex : { rooms: {} };
         if (!this.chatIndex.rooms || typeof this.chatIndex.rooms !== 'object') this.chatIndex.rooms = {};
         this.roomLogs = new Map();          // roomKey -> 日志数组
+        this._knownSelfIds = new Set();     // 本账号用过的 user id（含重登/重进房间前的旧 id），用于识别自己的旧回显
         this.activeRoomKey = '';
         this.activeRoomName = '';
         this._liveRoomKey = '';             // 本次运行中该账号实际待过的房间键（用于判断是否真的换了房间）
@@ -345,6 +404,7 @@ class AccountRuntime {
         });
         this.music.log = (line) => this.ai.logLine(line);
         this.music._sendMe = (text) => this.ai.sendMeAsBot(text);   // FM 通知走 /me 小字并进消息记录
+        this.music._sendAsBot = (text) => this.ai.sendAsBot(text);  // 点歌指令自定义回复走普通消息并遵守轻言轻语
         this.music._onShared = (song) => {
             try {
                 const rid = this.colorRoomId();
@@ -353,7 +413,7 @@ class AccountRuntime {
             try { this.pushSelfMusicShare(song); } catch (e) { this._logLine(`记录点歌分享失败：${e.message}`); }
         };
         // 聊天记录按房间落盘 + 索引更新
-        this.ai.onChatLogPush = () => this._onChatLogPushed();
+        this.ai.onChatLogPush = (entry) => this._onChatLogPushed(entry);
         {
             const lastKey = this.chatIndex.lastRoomKey;
             const meta = lastKey && this.chatIndex.rooms[lastKey];
@@ -424,12 +484,22 @@ class AccountRuntime {
 
     // ---------------- 按房间分文件的聊天记录 ----------------
     _loadRoomLogs() {
+        if (!this._knownSelfIds) this._knownSelfIds = new Set();
+        const rememberSelfIds = (arr) => {
+            if (!Array.isArray(arr)) return;
+            for (const l of arr) {
+                if (l && l.self && l.from && l.from.id) this._knownSelfIds.add(String(l.from.id).toLowerCase());
+            }
+        };
+        let cleanedAny = false;
         // 旧版单文件 chatlogs.json → 迁移为「旧记录（未分房间）」房间桶（保留原文件作备份）
         const legacyFile = path.join(this.dataDir, 'chatlogs.json');
         if (!this.chatIndex.legacyMigrated && fs.existsSync(legacyFile)) {
             const legacy = loadJSONFile(legacyFile, null);
             if (Array.isArray(legacy) && legacy.length && !this.chatIndex.rooms.legacy) {
                 const name = '旧记录（未分房间）';
+                try { dedupeOptimisticEchoes(legacy); } catch { /* 旧数据去重失败不影响加载 */ }
+                rememberSelfIds(legacy);
                 this.chatIndex.rooms.legacy = {
                     key: 'legacy', id: 'legacy', name, file: 'legacy.json',
                     count: legacy.length, updatedAt: Date.now()
@@ -445,11 +515,22 @@ class AccountRuntime {
             if (this.roomLogs.has(key)) continue;
             const file = meta.file || roomLogFileName(key);
             const arr = loadJSONFile(path.join(this.chatDir, file), []);
-            if (Array.isArray(arr) && arr.length > 1) {
-                try { normalizeChatLogHistoryOrder(arr); } catch { /* 旧数据整理失败不影响加载 */ }
+            const list = Array.isArray(arr) ? arr : [];
+            if (list.length > 1) {
+                try { normalizeChatLogHistoryOrder(list); } catch { /* 旧数据整理失败不影响加载 */ }
+                // 修复旧版本已落盘的重复：自己旧会话 id 的服务器回显与本地乐观记录重复时删除回显副本，并写回清理结果
+                let removed = 0;
+                try { removed = dedupeOptimisticEchoes(list); } catch { /* 去重失败保留原记录 */ }
+                if (removed > 0) {
+                    try { saveJSONFile(path.join(this.chatDir, file), list); cleanedAny = true; } catch { /* 写回失败仅内存去重 */ }
+                }
             }
-            this.roomLogs.set(key, Array.isArray(arr) ? arr : []);
+            rememberSelfIds(list);
+            this.roomLogs.set(key, list);
             meta.count = this.roomLogs.get(key).length;
+        }
+        if (cleanedAny) {
+            try { saveJSONFile(this.chatIndexFile, this.chatIndex); } catch { /* 忽略 */ }
         }
     }
 
@@ -472,7 +553,12 @@ class AccountRuntime {
         if (this._chatIndexTimer.unref) this._chatIndexTimer.unref();
     }
 
-    _onChatLogPushed() {
+    _onChatLogPushed(entry) {
+        try {
+            if (entry && entry.self && entry.from && entry.from.id && this._knownSelfIds) {
+                this._knownSelfIds.add(String(entry.from.id).toLowerCase());
+            }
+        } catch { /* 忽略 */ }
         const key = this.activeRoomKey;
         if (!key) return;
         const meta = this.chatIndex.rooms[key];
@@ -483,6 +569,38 @@ class AccountRuntime {
         if (this.activeRoomName) meta.name = this.activeRoomName;
         this.chatIndex.lastRoomKey = key;
         this._scheduleSaveChatIndex();
+    }
+
+    /**
+     * 这条 non-self 的 message/me 是否是“自己旧会话 user id 的服务器回显”，且本地已有对应的乐观记录？
+     * DRRR 重登/重进房间后 user id 可能变化，旧 id 的自己的历史消息会被 normalizeTalk 当成别人；
+     * 命中时调用方应静默跳过（聊天记录里已经有本地乐观条目），避免重复显示/重复落盘/误触发 AI。
+     */
+    _isOptimisticEchoDuplicate(talk, logs) {
+        if (!talk || talk.self) return false;
+        if (talk.type !== 'message' && talk.type !== 'me') return false;
+        const fromId = talk.from && talk.from.id ? String(talk.from.id).toLowerCase() : '';
+        if (!fromId) return false;
+        if (!this._knownSelfIds) this._knownSelfIds = new Set();
+        if (this.client && this.client.profile && this.client.profile.id) {
+            this._knownSelfIds.add(String(this.client.profile.id).toLowerCase());
+        }
+        if (!this._knownSelfIds.has(fromId)) return false;
+        if (!Array.isArray(logs) || !logs.length) return false;
+        const ts = Number(talk.time) || 0;
+        if (!ts) return false;
+        const type = String(talk.type || 'message');
+        const msg = String(talk.message == null ? '' : talk.message);
+        for (let i = logs.length - 1; i >= 0; i--) {
+            const l = logs[i];
+            if (!isOptimisticSelfEntry(l)) continue;
+            if ((l.type || 'message') !== type) continue;
+            if (!l.from || String(l.from.id || '').toLowerCase() !== fromId) continue;
+            if (String(l.message == null ? '' : l.message) !== msg) continue;
+            const lts = Number(l.ts) || 0;
+            if (lts && ts >= lts - OPTIMISTIC_ECHO_SKEW_MS && ts <= lts + OPTIMISTIC_ECHO_WINDOW_MS) return true;
+        }
+        return false;
     }
 
     _roomBucketKey(room) {
@@ -509,6 +627,10 @@ class AccountRuntime {
         if (!arr) {
             arr = loadJSONFile(path.join(this.chatDir, meta.file || roomLogFileName(key)), []);
             if (!Array.isArray(arr)) arr = [];
+            try { dedupeOptimisticEchoes(arr); } catch { /* 忽略 */ }
+            for (const l of arr) {
+                if (l && l.self && l.from && l.from.id && this._knownSelfIds) this._knownSelfIds.add(String(l.from.id).toLowerCase());
+            }
             this.roomLogs.set(key, arr);
         }
         meta.count = arr.length;
@@ -763,12 +885,26 @@ class AccountRuntime {
         return changed;
     }
 
-    /** 从 room-profile / new-description 原始 talk 提取房间资料变化（兼容 profile 嵌套或平铺字段） */
+    /** 从 room-profile / new-description / new-host 原始 talk 提取房间资料变化（兼容 profile 嵌套或平铺字段） */
     _roomMetaPatchFromTalk(raw) {
         if (!raw || typeof raw !== 'object') return null;
         const type = raw.type;
-        if (type !== 'room-profile' && type !== 'new-description') return null;
+        if (type !== 'room-profile' && type !== 'new-description' && type !== 'new-host') return null;
         const patch = {};
+        if (type === 'new-host') {
+            // 系统事件 "{1} is a new host." 的 from 就是新房主；立即更新 room.host，
+            // 侧边栏房主标记 / selfIsHost / 房主设置不再等下一轮轮询。
+            const h = raw.from && typeof raw.from === 'object' ? raw.from : null;
+            if (!h || !h.id) return null;
+            patch.host = {
+                id: String(h.id),
+                name: String(h.name || ''),
+                icon: String(h.icon || ''),
+                tripcode: String(h.tripcode || ''),
+                device: String(h.device || '')
+            };
+            return patch;
+        }
         if (type === 'new-description') {
             let desc;
             if (raw.description !== undefined) desc = raw.description;
@@ -1214,6 +1350,17 @@ class AccountRuntime {
     /** 面板手动离房 */
     async manualLeave() {
         await this.client.leaveRoom();
+        try {
+            const p = this.client.profile || {};
+            const name = p.name || this.client.name || this.label || '当前账号';
+            const now = Date.now();
+            // 页面主动离房不会收到自己的 leave 回显；本地补一条系统提示写入当前房间聊天记录并推给面板，
+            // 4 秒内若服务器已经回传/已写过同一次离房提示则不重复。
+            if (!this._selfLeaveNoticeAt || now - this._selfLeaveNoticeAt > 4000) {
+                this._selfLeaveNoticeAt = now;
+                this._pushLocalSelfNotice('leave', `👈 ${name} 离开了房间`);
+            }
+        } catch { /* 提示失败不影响离房 */ }
         if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
         this.client.room = null;
         this.needTalkBaseline = true;
@@ -1337,6 +1484,32 @@ class AccountRuntime {
         } catch (e) {
             this._logLine(`❌ 原生命令回显处理异常: ${e && e.message || e}`);
         }
+    }
+
+    /**
+     * 本地主动动作（如面板离开房间）产生的自身系统提示：写入当前房间聊天记录并推给面板。
+     * 只记录/推送（recordOnly + history:true 让 handleTalk 记成 self:true 的系统行），不触发 AI/指令/音乐。
+     */
+    _pushLocalSelfNotice(type, message) {
+        try {
+            const p = this.client.profile || {};
+            const name = p.name || this.client.name || this.label || '当前账号';
+            const id = 'local-' + type + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+            const from = {
+                id: p.id || '', name, icon: p.icon || '',
+                tripcode: p.tripcode || '', device: this.client.device || ''
+            };
+            const talk = {
+                id, type: String(type || 'leave'), message: String(message || ''), rawMessage: '',
+                from, to: '', toName: '', toUser: null, secret: false, self: true, time: Date.now()
+            };
+            if (this.ai && typeof this.ai.handleTalk === 'function') {
+                const ret = this.ai.handleTalk(talk, this.client.room || null, { recordOnly: true, history: true });
+                if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+            }
+            this.emit('talk', talk);
+            return talk;
+        } catch { return null; }
     }
 
     /** 进出事件统一归为 join / leave 两类：timeout、kick、ban 与差分离房都是同一次“离开” */
@@ -1499,6 +1672,13 @@ class AccountRuntime {
             } catch { /* 忽略 */ }
         }
         const talk = this.toTalk(t);
+        // 重登/重进房间后自己账号的 user id 变了：旧 id 的自己的消息回显不再被 normalizeTalk 标成 self，
+        // 若本地已有对应乐观记录（self-*），静默跳过，避免同一条消息在聊天记录/面板出现两遍。
+        if (!talk.self && this._isOptimisticEchoDuplicate(talk, (this.ai && this.ai.chatLogs) || [])) {
+            try { this.client.noteSelfEcho(talk); } catch { /* 忽略 */ }
+            if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：旧会话自己的回显重复 type=${talk.type}`);
+            return;
+        }
         if (talk.type === 'music' && talk.music && typeof talk.music === 'object') {
             this._enrichMusicTalk(talk, activeRoom);
         }
@@ -1507,6 +1687,11 @@ class AccountRuntime {
             return;   // 成员变化走差分，忽略
         }
         if (talk.self) {
+            // 自己的账号被转让房主(new-host)、自己离开/超时、自己作为房主 kick/ban/unban 等系统事件，
+            // 以前一律按“自己的消息回显”丢弃，导致自己的账号聊天里没有任何提示（侧栏成员也不会即时更新）。
+            // 这些类型继续走下面的成员同步 + emit('talk') + 只记录不触发 AI 的路径。
+            const selfSystemEvent = SELF_VISIBLE_EVENT_TYPES.has(talk.type);
+            if (!selfSystemEvent) {
             // 自己发出的消息会由服务器回显：交给 DrrrClient 做“手动发言是否真的上了墙”的送达确认
             try { this.client.noteSelfEcho(talk); } catch { /* 忽略 */ }
             // 自己发出的 DRRR 原生命令（/roll → roll、/me → me、/share → music）：
@@ -1520,6 +1705,14 @@ class AccountRuntime {
             }
             if (DEBUG_SOCKET) this.ai.logLine('🐞 processTalk 丢弃：self');
             return;                      // 自己的消息发送时已记录/推送
+            }
+            // 本地手动离房已经写过离房提示时，服务器随后回传的同一次 leave/timeout 不再重复提示
+            if ((talk.type === 'leave' || talk.type === 'timeout')
+                && this._selfLeaveNoticeAt && Date.now() - this._selfLeaveNoticeAt < 4000) {
+                if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：4s 内重复的自身 ${talk.type} 提示`);
+                return;
+            }
+            if (talk.type === 'leave' || talk.type === 'timeout') this._selfLeaveNoticeAt = Date.now();
         }
         // 其他成员的事件：补齐参与者（from / roll·kick 等的 toUser）的 Tripcode 等信息
         this._enrichTalkUsers(talk, activeRoom);
@@ -1571,7 +1764,10 @@ class AccountRuntime {
             if (fn && fn !== '系统' && fn !== '?') this._bumpUnread();
         }
         this.emit('talk', talk);
-        this.ai.handleTalk(talk, activeRoom, { recordOnly: this.mode === 'half' }).catch(e => this.ai.logLine(`❌ 消息处理异常: ${e.message}`));
+        const selfSystemEvent = !!talk.self && SELF_VISIBLE_EVENT_TYPES.has(talk.type);
+        const aiOpts = { recordOnly: this.mode === 'half' || selfSystemEvent };
+        if (selfSystemEvent) aiOpts.history = true;   // 允许 handleTalk 记录/落盘自己的系统事件行（self:true）
+        this.ai.handleTalk(talk, activeRoom, aiOpts).catch(e => this.ai.logLine(`❌ 消息处理异常: ${e.message}`));
     }
 
     /** 音乐分享校准：DRRR 房间事件通常只带歌名、不带歌手；用本进程里点歌成功时的完整信息补全，
@@ -1634,6 +1830,7 @@ class AccountRuntime {
             let talk;
             try { talk = this.toTalk(raw); } catch { continue; }
             if (!talk || talk.self || raw.self) continue;
+            if (this._isOptimisticEchoDuplicate(talk, logs)) { known.add(id); continue; }
             if (talk.type === 'me' && talk.systemMe) continue;
             // join/leave 等原始 message 可能为空，由 ai.handleTalk 按 from.name 补成可读文案；
             // 其它连 rawMessage/music 都没有的事件仍按旧逻辑跳过。
@@ -1671,6 +1868,8 @@ class AccountRuntime {
                 // 最近两个标记之间：合并后再做一次旧历史回溯整理，把它们移回真正对应的旧进房标记之前，
                 // 与普通消息按 ts 交错；实时消息仍在各自的标记之后。
                 normalizeChatLogHistoryOrder(logs);
+                // 兜底：历史载入合并后再清理一次“乐观记录 + 旧 id 回显”重复（保留乐观记录）
+                try { dedupeOptimisticEchoes(logs); } catch { /* 忽略 */ }
             } catch { /* 排序失败保留加入结果 */ }
         }
         if (added && !(opts && opts.silent)) this.emit('history', { count: added });
@@ -2251,6 +2450,7 @@ class AccountRuntime {
     exportRich(roomKey = '') {
         const bucket = this._resolveHistoryBucket(roomKey);
         const logs = bucket ? bucket.logs : [];
+        try { dedupeOptimisticEchoes(logs); } catch { /* 查看器导出前兜底去重 */ }
         const rid = bucket && bucket.key ? String(bucket.key) : this.colorRoomId();
         const out = [];
         const dateSeparators = [];
@@ -2374,7 +2574,12 @@ class AccountRuntime {
             prompts: aiCfg.prompts || {},
             bannedWords: aiCfg.bannedWords || '',
             apiBase: aiCfg.apiBase || '',
-            diaryTime: aiCfg.diaryTime || '23:57'
+            diaryTime: aiCfg.diaryTime || '23:57',
+            commandAliases: BotCommands.sanitizeCommandAliases(aiCfg.commandAliases),
+            commandReplies: BotCommands.sanitizeCommandReplies(aiCfg.commandReplies),
+            commandFailureReplies: BotCommands.sanitizeCommandFailureReplies(aiCfg.commandFailureReplies),
+            commandWhitelist: BotCommands.sanitizeCommandWhitelist(aiCfg.commandWhitelist),
+            customEvents: BotEvents.sanitizeCustomEvents(aiCfg.customEvents)
         } : {
             type: 'chat',
             enabled: false,
@@ -2857,5 +3062,6 @@ class AccountManager {
 
 module.exports = {
     AccountRuntime, AccountManager, mapLogEntry,
-    isSyntheticChatLogEntry, sortChatLogSegments, mergeHistoryEntriesIntoChatLogs, normalizeChatLogHistoryOrder
+    isSyntheticChatLogEntry, sortChatLogSegments, mergeHistoryEntriesIntoChatLogs, normalizeChatLogHistoryOrder,
+    isOptimisticSelfEntry, dedupeOptimisticEchoes
 };

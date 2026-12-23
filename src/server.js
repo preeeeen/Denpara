@@ -11,6 +11,8 @@ const { spawn } = require('child_process');
 const { normalizeDevice } = require('./drrr');
 const { normalizeAttachmentUrl, extractImageUrl, parseDrrrCommand } = require('./talk');
 const { normalizeBackground, normalizeAiList, normalizeStringList, COMPOSE_MODES, normalizeComposeMode, nextComposeMode } = require('./config');
+const { validateCommandAliases, sanitizeCommandAliases, validateCommandReplies, sanitizeCommandReplies, validateCommandFailureReplies, sanitizeCommandFailureReplies, validateCommandWhitelist, sanitizeCommandWhitelist } = require('./public/bot-commands.js');
+const { validateCustomEvents, sanitizeCustomEvents } = require('./public/bot-events.js');
 const { loadJSONFile, saveJSONFile } = require('./store');
 const { Updater } = require('./updater');
 
@@ -613,6 +615,65 @@ class PanelServer {
                 }
             }
 
+            // ---- Bot 配置预设（全局独立文件 data/bot-presets.json；与 AI 预设完全分离）----
+            if (p === '/api/bot/presets') {
+                if (req.method === 'GET') {
+                    return this._json(res, 200, { ok: true, presets: this._loadBotPresets().map(preset => this._botPresetSummary(preset)) });
+                }
+                if (req.method === 'POST') {
+                    const body = await this._body(req);
+                    const action = body.action || '';
+                    const rt = this._rt(url, body);
+                    if (action === 'save' || action === 'apply') {
+                        if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                        if (rt.type !== 'bot') return this._json(res, 400, { ok: false, error: '只有 bot 账号可以使用 Bot 预设' });
+                    }
+                    try {
+                        if (action === 'save') {
+                            const name = String(body.name || '').trim();
+                            if (!name) return this._json(res, 400, { ok: false, error: 'Bot 预设名称不能为空' });
+                            if (name.length > 60) return this._json(res, 400, { ok: false, error: 'Bot 预设名称不能超过 60 个字符' });
+                            const presetAi = this._prepareBotPreset(body.ai, rt);
+                            const list = this._loadBotPresets();
+                            const now = Date.now();
+                            let item = list.find(x => x && x.name === name);
+                            if (item) {
+                                item.updatedAt = now;
+                                item.ai = presetAi;
+                            } else {
+                                item = {
+                                    id: 'bot-preset-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+                                    name, createdAt: now, updatedAt: now, ai: presetAi
+                                };
+                                list.unshift(item);
+                            }
+                            this._saveBotPresets(list);
+                            // 保存预设时同步应用到当前账号（只写 Bot 字段）
+                            this._applySave(rt, { ai: presetAi });
+                            return this._json(res, 200, { ok: true, applied: true, preset: this._botPresetSummary(item), presets: list.map(x => this._botPresetSummary(x)) });
+                        }
+                        if (action === 'apply') {
+                            const item = this._loadBotPresets().find(x => x && x.id === String(body.id || ''));
+                            if (!item) return this._json(res, 404, { ok: false, error: 'Bot 预设不存在' });
+                            const presetAi = this._prepareBotPreset(item.ai, rt);
+                            this._applySave(rt, { ai: presetAi });
+                            return this._json(res, 200, { ok: true, applied: true, preset: this._botPresetSummary(item) });
+                        }
+                        if (action === 'delete') {
+                            const id = String(body.id || '');
+                            const list = this._loadBotPresets();
+                            if (!list.some(x => x && x.id === id)) return this._json(res, 404, { ok: false, error: 'Bot 预设不存在' });
+                            const next = list.filter(x => x && x.id !== id);
+                            this._saveBotPresets(next);
+                            return this._json(res, 200, { ok: true, presets: next.map(x => this._botPresetSummary(x)) });
+                        }
+                        return this._json(res, 400, { ok: false, error: '未知 action（save / apply / delete）' });
+                    } catch (e) {
+                        return this._json(res, (e && e.statusCode) || 400, { ok: false, error: e.message });
+                    }
+                }
+            }
+
             // ---- AI 控制 / 保存配置 ----
             if (req.method === 'POST' && p === '/api/ai') {
                 const body = await this._body(req);
@@ -998,6 +1059,201 @@ class PanelServer {
         };
     }
 
+    /** 把面板/预设里的 Bot 配置整理成可安全应用到账号的 ai 字段（只含纯 Bot 配置，不含 AI/账号/音乐/名单） */
+    _botPresetsFile() {
+        return path.join(this.manager.dataDir || path.join(__dirname, '..', 'data'), 'bot-presets.json');
+    }
+
+    _loadBotPresets() {
+        const raw = loadJSONFile(this._botPresetsFile(), []);
+        return Array.isArray(raw) ? raw.filter(p => p && p.id && p.name && p.ai && typeof p.ai === 'object') : [];
+    }
+
+    _saveBotPresets(list) {
+        if (!saveJSONFile(this._botPresetsFile(), list)) throw new Error('写入 Bot 预设文件失败');
+    }
+
+    _botPresetSummary(p) {
+        const ai = (p && p.ai) || {};
+        const aliases = ai.commandAliases && typeof ai.commandAliases === 'object' && !Array.isArray(ai.commandAliases) ? ai.commandAliases : {};
+        let aliasCount = 0;
+        for (const k of Object.keys(aliases)) {
+            if (Array.isArray(aliases[k])) aliasCount += aliases[k].length;
+        }
+        const replies = ai.commandReplies && typeof ai.commandReplies === 'object' && !Array.isArray(ai.commandReplies) ? ai.commandReplies : {};
+        let replyCount = 0;
+        for (const k of Object.keys(replies)) {
+            if (typeof replies[k] === 'string' && replies[k].trim()) replyCount++;
+        }
+        const toggles = ai.toggles && typeof ai.toggles === 'object' ? ai.toggles : {};
+        const failureReplies = sanitizeCommandFailureReplies(ai.commandFailureReplies);
+        let failureReplyCount = 0;
+        for (const k of Object.keys(failureReplies)) {
+            if (failureReplies[k] && failureReplies[k].enabled === true) failureReplyCount++;
+        }
+        const cw = sanitizeCommandWhitelist(ai.commandWhitelist);
+        const ce = sanitizeCustomEvents(ai.customEvents);
+        return {
+            id: (p && p.id) || '',
+            name: (p && p.name) || '',
+            createdAt: Number(p && p.createdAt) || 0,
+            updatedAt: Number(p && p.updatedAt) || 0,
+            aliasCount,
+            replyCount,
+            failureReplyCount,
+            whitelistEnabled: cw.enabled === true,
+            whitelistCount: cw.entries.length,
+            eventEnabled: ce.enabled === true,
+            eventCount: ce.rules.length, // 规则总条数（与 Bot 预设存储的 customEvents.rules 一致）
+            guard: toggles.guard === true,
+            hourly: toggles.hourly === true
+        };
+    }
+
+    _prepareBotPreset(src, rt) {
+        const bad = (msg) => {
+            const e = new Error(msg);
+            e.statusCode = 400;
+            return e;
+        };
+        if (!src || typeof src !== 'object' || Array.isArray(src)) throw bad('Bot 预设格式不正确');
+        const s = src;
+        const cur = (rt && rt.cfg && rt.cfg.ai) || {};
+        const curToggles = (cur.toggles && typeof cur.toggles === 'object') ? cur.toggles : {};
+
+        if (s.toggles !== undefined && (!s.toggles || typeof s.toggles !== 'object' || Array.isArray(s.toggles))) {
+            throw bad('Bot 预设的开关格式不正确');
+        }
+        const st = s.toggles && typeof s.toggles === 'object' ? s.toggles : {};
+        const pickBool = (v, fallback, label) => {
+            if (v === undefined) return !!fallback;
+            if (typeof v !== 'boolean') throw bad(label + '必须为布尔值');
+            return v;
+        };
+        const toggles = {
+            guard: pickBool(st.guard, curToggles.guard !== false, '脏话安保开关'),
+            hourly: pickBool(st.hourly, curToggles.hourly === true, '定时播报开关')
+        };
+
+        let bannedWords;
+        if (s.bannedWords === undefined) bannedWords = String(cur.bannedWords || '');
+        else if (typeof s.bannedWords !== 'string') throw bad('违禁词必须为字符串');
+        else bannedWords = s.bannedWords;
+
+        let hourlyMode;
+        if (s.hourlyMode === undefined) hourlyMode = cur.hourlyMode === 'interval' ? 'interval' : 'fixed';
+        else if (s.hourlyMode === 'fixed' || s.hourlyMode === 'interval') hourlyMode = s.hourlyMode;
+        else throw bad('定时播报模式不正确（应为 fixed 或 interval）');
+
+        let hourlyIntervalMin;
+        if (s.hourlyIntervalMin === undefined) {
+            const n = Number(cur.hourlyIntervalMin);
+            hourlyIntervalMin = Number.isFinite(n) && n >= 1 ? n : 30;
+        } else {
+            const n = Number(s.hourlyIntervalMin);
+            if (!Number.isFinite(n) || n < 1) throw bad('播报间隔需为不小于 1 的分钟数');
+            hourlyIntervalMin = n;
+        }
+
+        let hourlyJitterMin;
+        if (s.hourlyJitterMin === undefined) {
+            const n = Number(cur.hourlyJitterMin);
+            hourlyJitterMin = Number.isFinite(n) && n >= 0 ? Math.min(10080, n) : 0;
+        } else {
+            const n = Number(s.hourlyJitterMin);
+            if (!Number.isFinite(n) || n < 0) throw bad('随机抖动需为不小于 0 的分钟数');
+            if (n > 10080) throw bad('随机抖动不能超过 10080 分钟');
+            hourlyJitterMin = n;
+        }
+
+        let hourlyMessages;
+        if (s.hourlyMessages === undefined) {
+            hourlyMessages = normalizeStringList(cur.hourlyMessages);
+        } else {
+            if (!Array.isArray(s.hourlyMessages)) throw bad('播报内容需为字符串数组');
+            for (const item of s.hourlyMessages) {
+                if (typeof item !== 'string') throw bad('播报内容需为字符串数组');
+            }
+            hourlyMessages = normalizeStringList(s.hourlyMessages);
+        }
+        if (toggles.hourly && !hourlyMessages.length) throw bad('启用定时播报时至少需要一条播报内容');
+
+        let commandAliases;
+        if (s.commandAliases !== undefined) {
+            const vr = validateCommandAliases(s.commandAliases);
+            if (!vr.ok) throw bad(vr.error);
+            commandAliases = vr.value;
+        } else {
+            commandAliases = sanitizeCommandAliases(cur.commandAliases);
+        }
+
+        let commandReplies;
+        if (s.commandReplies !== undefined) {
+            const vr = validateCommandReplies(s.commandReplies);
+            if (!vr.ok) throw bad(vr.error);
+            // 存档始终包含全部可回复指令键；显式空字符串保持为空，缺失键按默认补齐
+            commandReplies = sanitizeCommandReplies(vr.value);
+        } else {
+            commandReplies = sanitizeCommandReplies(cur.commandReplies);
+        }
+
+        let commandFailureReplies;
+        if (s.commandFailureReplies !== undefined) {
+            const vf = validateCommandFailureReplies(s.commandFailureReplies);
+            if (!vf.ok) throw bad(vf.error);
+            // 存档始终包含全部 22 条指令键；缺键补默认关闭空串，显式关闭/文本保留
+            commandFailureReplies = sanitizeCommandFailureReplies(Object.assign({}, sanitizeCommandFailureReplies(cur.commandFailureReplies), vf.value));
+        } else {
+            commandFailureReplies = sanitizeCommandFailureReplies(cur.commandFailureReplies);
+        }
+
+        let commandWhitelist;
+        if (s.commandWhitelist !== undefined) {
+            const curWl = sanitizeCommandWhitelist(cur.commandWhitelist);
+            const sw = s.commandWhitelist;
+            if (!sw || typeof sw !== 'object' || Array.isArray(sw)) throw bad('指令白名单格式不正确');
+            const merged = {
+                enabled: sw.enabled !== undefined ? sw.enabled : curWl.enabled,
+                entries: sw.entries !== undefined ? sw.entries : curWl.entries
+            };
+            const vw = validateCommandWhitelist(merged);
+            if (!vw.ok) throw bad(vw.error);
+            commandWhitelist = vw.value;
+        } else {
+            commandWhitelist = sanitizeCommandWhitelist(cur.commandWhitelist);
+        }
+
+        let customEvents;
+        if (s.customEvents !== undefined) {
+            const se = s.customEvents;
+            if (!se || typeof se !== 'object' || Array.isArray(se)) throw bad('自定义事件格式不正确');
+            const curEv = sanitizeCustomEvents(cur.customEvents);
+            const merged = {
+                enabled: se.enabled !== undefined ? se.enabled : curEv.enabled,
+                rules: se.rules !== undefined ? se.rules : curEv.rules
+            };
+            const ve = validateCustomEvents(merged);
+            if (!ve.ok) throw bad(ve.error);
+            customEvents = ve.value;
+        } else {
+            customEvents = sanitizeCustomEvents(cur.customEvents);
+        }
+
+        return {
+            toggles,
+            bannedWords,
+            hourlyMode,
+            hourlyIntervalMin,
+            hourlyJitterMin,
+            hourlyMessages,
+            commandAliases,
+            commandReplies,
+            commandFailureReplies,
+            commandWhitelist,
+            customEvents
+        };
+    }
+
     /** 把面板/预设里的 AI 配置整理成可安全应用到账号的 ai 字段（不含权限、白名单和定时播报） */
     _preparePresetAi(src, rt) {
         const s = (src && typeof src === 'object') ? src : {};
@@ -1033,7 +1289,6 @@ class PanelServer {
         ai.enabled = pickBool(s.enabled, cur.enabled);
         ai.autoSend = pickBool(s.autoSend, cur.autoSend);
         ai.meMode = pickBool(s.meMode, cur.meMode);
-        ai.bannedWords = s.bannedWords !== undefined ? String(s.bannedWords) : (cur.bannedWords || '');
         ai.interjectChance = Math.max(0, Math.min(100, pickNum(s.interjectChance, cur.interjectChance ?? 10)));
         ai.interjectAdaptive = pickBool(s.interjectAdaptive, cur.interjectAdaptive !== false);
         ai.diaryTime = s.diaryTime !== undefined ? (String(s.diaryTime || '23:57').trim() || '23:57') : (cur.diaryTime || '23:57');
@@ -1067,7 +1322,8 @@ class PanelServer {
         const toggles = s.toggles && typeof s.toggles === 'object' ? s.toggles : {};
         const curToggles = cur.toggles && typeof cur.toggles === 'object' ? cur.toggles : {};
         ai.toggles = {};
-        for (const k of ['welcome', 'leave', 'interject', 'guard']) {
+        // 旧预设可能带 guard；脏话安保现属 Bot 配置，AI 预设忽略 guard，避免应用预设改动安保
+        for (const k of ['welcome', 'leave', 'interject']) {
             const v = toggles[k] !== undefined ? toggles[k] : curToggles[k];
             if (v !== undefined) ai.toggles[k] = !!v;
         }
@@ -1086,6 +1342,79 @@ class PanelServer {
             const src = pl.ai;
             if (isBot) {
                 const ai = cfg.ai;
+                // 自定义触发词 / 指令回复严格校验：必须在修改任何其它 AI 字段前完成，非法时整体拒绝
+                let nextCommandAliases;
+                if (Object.prototype.hasOwnProperty.call(src, 'commandAliases') && src.commandAliases !== undefined) {
+                    const vr = validateCommandAliases(src.commandAliases);
+                    if (!vr.ok) {
+                        const e = new Error(vr.error);
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    nextCommandAliases = vr.value;
+                }
+                let nextCommandReplies;
+                if (Object.prototype.hasOwnProperty.call(src, 'commandReplies') && src.commandReplies !== undefined) {
+                    const vr = validateCommandReplies(src.commandReplies);
+                    if (!vr.ok) {
+                        const e = new Error(vr.error);
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    nextCommandReplies = sanitizeCommandReplies(Object.assign({}, sanitizeCommandReplies(ai.commandReplies), vr.value));
+                }
+                let nextCommandFailureReplies;
+                if (Object.prototype.hasOwnProperty.call(src, 'commandFailureReplies') && src.commandFailureReplies !== undefined) {
+                    const vf = validateCommandFailureReplies(src.commandFailureReplies);
+                    if (!vf.ok) {
+                        const e = new Error(vf.error);
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    nextCommandFailureReplies = sanitizeCommandFailureReplies(Object.assign({}, sanitizeCommandFailureReplies(ai.commandFailureReplies), vf.value));
+                }
+                let nextCommandWhitelist;
+                if (Object.prototype.hasOwnProperty.call(src, 'commandWhitelist') && src.commandWhitelist !== undefined) {
+                    if (!src.commandWhitelist || typeof src.commandWhitelist !== 'object' || Array.isArray(src.commandWhitelist)) {
+                        const e = new Error('指令白名单格式不正确');
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    const curWl = sanitizeCommandWhitelist(ai.commandWhitelist);
+                    const rawWl = src.commandWhitelist;
+                    const mergedWl = {
+                        enabled: rawWl.enabled !== undefined ? rawWl.enabled : curWl.enabled,
+                        entries: rawWl.entries !== undefined ? rawWl.entries : curWl.entries
+                    };
+                    const vw = validateCommandWhitelist(mergedWl);
+                    if (!vw.ok) {
+                        const e = new Error(vw.error);
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    nextCommandWhitelist = vw.value;
+                }
+                let nextCustomEvents;
+                if (Object.prototype.hasOwnProperty.call(src, 'customEvents') && src.customEvents !== undefined) {
+                    const rawEv = src.customEvents;
+                    if (!rawEv || typeof rawEv !== 'object' || Array.isArray(rawEv)) {
+                        const e = new Error('自定义事件格式不正确（应为对象）');
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    const curEv = sanitizeCustomEvents(ai.customEvents);
+                    const mergedEv = {
+                        enabled: rawEv.enabled !== undefined ? rawEv.enabled : curEv.enabled,
+                        rules: rawEv.rules !== undefined ? rawEv.rules : curEv.rules
+                    };
+                    const ve = validateCustomEvents(mergedEv);
+                    if (!ve.ok) {
+                        const e = new Error(ve.error);
+                        e.statusCode = 400;
+                        throw e;
+                    }
+                    nextCustomEvents = ve.value;
+                }
                 if (src.apiKey === '') delete src.apiKey;
                 if (src.apiKey && !/^••••/.test(String(src.apiKey))) ai.apiKey = String(src.apiKey).trim();
                 if (src.apiBase !== undefined) ai.apiBase = String(src.apiBase || '').trim();
@@ -1190,11 +1519,21 @@ class PanelServer {
                         if (src.toggles[k] !== undefined) ai.toggles[k] = !!src.toggles[k];
                     }
                 }
+                if (nextCommandAliases !== undefined) ai.commandAliases = nextCommandAliases;
+                if (nextCommandReplies !== undefined) ai.commandReplies = nextCommandReplies;
+                if (nextCommandFailureReplies !== undefined) ai.commandFailureReplies = nextCommandFailureReplies;
+                if (nextCommandWhitelist !== undefined) ai.commandWhitelist = nextCommandWhitelist;
+                if (nextCustomEvents !== undefined) ai.customEvents = nextCustomEvents;
             } else {
                 // 聊天账号：只允许非 AI 的定时播报配置
                 const ai = cfg.ai || (cfg.ai = { enabled: false, toggles: {} });
                 ai.enabled = false;
                 delete ai.prompts;
+                delete ai.commandAliases;
+                delete ai.commandReplies;
+                delete ai.commandFailureReplies;
+                delete ai.commandWhitelist;
+                delete ai.customEvents;
                 if (src.meMode !== undefined) ai.meMode = !!src.meMode;
                 if (src.composeMode !== undefined) ai.composeMode = normalizeComposeMode(src.composeMode, ai.meMode === true);
                 if (src.toggles && src.toggles.hourly !== undefined) {

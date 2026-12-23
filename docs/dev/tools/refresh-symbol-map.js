@@ -63,6 +63,8 @@ const descriptions = {
     'src/public/app.js': '面板前端纯 JS：状态/SSE/渲染/配置/音乐/更新',
     'src/public/temp-log-viewer.js': '临时聊天记录查看器（独立模块）',
     'src/public/avatar-palettes.js': '头像配色预设',
+    'src/public/bot-commands.js': 'Bot 指令触发词共享定义/解析/校验（UMD）',
+    'src/public/bot-events.js': 'Bot 自定义事件共享定义/校验/匹配/模板（UMD）',
     'src/public/index.html': '面板静态 DOM 壳',
     'src/public/style.css': '面板样式与主题变量',
     'src/public/skin-island.css': '动物岛皮肤（独立可选样式）'
@@ -72,7 +74,7 @@ const files = [];
 for (const rel of ['index.js', 'watchdog.js', ...fs.readdirSync(path.join(root, 'src'), { withFileTypes: true }).filter(e => e.isFile() && e.name.endsWith('.js')).map(e => 'src/' + e.name).sort()]) {
     if (fs.existsSync(path.join(root, rel))) files.push(rel);
 }
-for (const rel of ['src/public/app.js', 'src/public/temp-log-viewer.js', 'src/public/avatar-palettes.js']) if (fs.existsSync(path.join(root, rel))) files.push(rel);
+for (const rel of ['src/public/app.js', 'src/public/temp-log-viewer.js', 'src/public/avatar-palettes.js', 'src/public/bot-commands.js', 'src/public/bot-events.js']) if (fs.existsSync(path.join(root, rel))) files.push(rel);
 
 function classSpans(lines) {
     const classes = [];
