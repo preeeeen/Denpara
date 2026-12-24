@@ -1894,15 +1894,16 @@ function resetTalkViewOnly() {
 }
 function resetViewState() {
     S.state = null;
+    if (roomPresetUi) closeModal();
     resetTalkViewOnly();
     S.hostEditing = null;
     S.hostSaving = false;
+    npIdleExpanded = false;
     clearDmTarget();
-    const ailog = $('ailog'); if (ailog) ailog.innerHTML = '';
     const thought = $('thought'); if (thought) thought.textContent = '💭 等待思考...';
     const roomInfo = $('roomInfo');
     if (roomInfo) roomInfo.innerHTML = '<div class="side-title">房间</div><div class="hint">未连接</div>';
-    updateTraysSummary();
+    resetLogState();
 }
 let streamSeq = 0;
 // 全局提示音流：订阅所有账号的实时 talk 事件，按“账号提示音开关 + 全局总开关”决定是否播放。
@@ -1954,8 +1955,8 @@ function connectStream(id) {
         if (!mine()) return;
         try {
             const arr = JSON.parse(ev.data) || [];
-            const ailog = $('ailog');
-            if (ailog) { ailog.innerHTML = ''; for (const l of arr) appendLogLine(l && l.line, l && l.t); }
+            resetLogState({ keepTab: true });
+            for (const l of arr) appendLogLine(l && l.line, l && l.t);
             updateTraysSummary();
         } catch { /* 忽略 */ }
     });
@@ -2137,6 +2138,7 @@ function onState(st) {
     if (!st || (S.accountId && st.id && st.id !== S.accountId)) return;
     S.state = st;
     const mode = normMode(st.mode);
+    if (roomPresetUi) syncRoomPresetUi(st);
     // 同步账号列表里的房间 / 状态 / 背景信息（供同步听同房判断、未读角标、背景切换使用）
     const acctCached = accountById(st.id);
     if (acctCached) {
@@ -2291,6 +2293,7 @@ function renderRoomInfo(st) {
         descHtml +
         '<div class="hostline">房主：<b style="color:' + esc(hostColor) + '">' + esc(host.name || '未知') + '</b>' + (isHost ? ' <span style="color:var(--ok)">（你）</span>' : '') + '</div>' +
         '<div class="rline' + (isHost ? ' host-edit' : '') + '"' + (isHost ? ' data-host-edit="limit" title="双击修改人数上限（2–50）"' : '') + '>人数：' + esc(r.total) + ' / ' + esc(r.limit) + '</div>' +
+        (isHost ? '<button type="button" class="room-preset-open" id="btnRoomPresets" aria-haspopup="dialog" title="管理房间名与简介预设">📋 房间预设</button>' : '') +
         (isHost ? '<div class="hint host-tip">👑 你是房主：双击房间名、人数或简介即可修改</div>' : '');
 }
 function beginHostEdit(kind, targetEl) {
@@ -3812,15 +3815,18 @@ function setTraysOpen(open, persist) {
         try { localStorage.setItem(TRAYS_KEY, open ? '1' : '0'); } catch { /* 忽略 */ }
     }
     if (open) {
-        const thought = $('thought'), ailog = $('ailog');
+        const thought = $('thought'), ailog = $('ailog'), errlog = $('ailogErr');
         if (thought) thought.scrollTop = thought.scrollHeight;
         if (ailog) ailog.scrollTop = ailog.scrollHeight;
+        if (errlog) errlog.scrollTop = errlog.scrollHeight;
     }
     updateTraysSummary();
 }
 function initTrays() {
     const btn = $('traysToggle');
     if (btn) btn.onclick = () => setTraysOpen(!($('trays') && $('trays').classList.contains('open')), true);
+    if ($('trayTabLog')) $('trayTabLog').onclick = () => setLogTab('log');
+    if ($('trayTabErr')) $('trayTabErr').onclick = () => setLogTab('err');
     let open = false;
     try { open = localStorage.getItem(TRAYS_KEY) === '1'; } catch { /* 忽略 */ }
     setTraysOpen(open, false);
@@ -3862,30 +3868,201 @@ function initSideDrawer() {
     setSideOpen(open, false);
 }
 
+const LOG_LINE_LIMIT = 300;
+const logState = {
+    tab: 'log',
+    errors: [],           // 最近 300 条异常原始记录（仅本次页面的显示层，不改服务端日志）
+    errorGroups: [],      // 按稳定消息签名合并后的分组，按最近发生倒序
+    errSeq: 0,
+    expandedErrors: new Set()
+};
+/** 与原有日志配色保持同一判定：❌/失败类归错误，⚠️/限速/超时归警告；两者都算“异常”。 */
+function logLineSeverity(line) {
+    const s = String(line == null ? '' : line);
+    if (/❌|异常|失败|错误/.test(s)) return 'err';
+    if (/⚠️|⚠|⏳|被限速|超时/.test(s)) return 'warn';
+    return '';
+}
+/**
+ * 重复异常的签名：只归一化重试次数/进度等易变计数，合并同一类连续报错。
+ * 保留 HTTP 状态码、模型名、错误原因等关键内容，避免把不同故障错误合并。
+ */
+function logErrorSignature(line) {
+    return String(line == null ? '' : line).trim()
+        .replace(/第\s*\d+\s*\/\s*\d+\s*次/g, '第 N 次')
+        .replace(/第\s*\d+\s*次/g, '第 N 次')
+        .replace(/[（(]\s*\d+\s*\/\s*\d+\s*[）)]/g, '(N/M)')
+        .replace(/失败\s*[（(]\s*\d+\s*[）)]/g, '失败(N)');
+}
+function rebuildLogErrorGroups() {
+    const map = new Map();
+    for (const row of logState.errors) {
+        let g = map.get(row.key);
+        if (!g) {
+            g = { key: row.key, severity: row.severity, line: row.line, count: 0, firstT: row.t, lastT: row.t, lastSeq: row.seq, items: [] };
+            map.set(row.key, g);
+        }
+        g.severity = row.severity;
+        g.line = row.line;
+        g.lastT = row.t;
+        g.lastSeq = row.seq;
+        g.count++;
+        g.items.push(row);
+    }
+    logState.errorGroups = Array.from(map.values()).sort((a, b) => b.lastSeq - a.lastSeq);
+}
+function renderLogErrors() {
+    const box = $('ailogErr');
+    if (!box) return;
+    const prevScroll = box.scrollTop;
+    box.innerHTML = '';
+    const groups = logState.errorGroups || [];
+    if (!groups.length) {
+        const empty = document.createElement('div');
+        empty.className = 'log-err-empty';
+        empty.textContent = '暂无异常记录';
+        box.appendChild(empty);
+        return;
+    }
+    for (const g of groups) {
+        const wrap = document.createElement('div');
+        wrap.className = 'log-err-group ' + (g.severity === 'err' ? 'is-err' : 'is-warn');
+        const open = logState.expandedErrors.has(g.key);
+        wrap.classList.toggle('open', open);
+
+        const head = document.createElement('button');
+        head.type = 'button';
+        head.className = 'log-err-head';
+        head.setAttribute('aria-expanded', open ? 'true' : 'false');
+        head.title = open ? '收起同类异常详情' : '展开查看每次发生的时间和原始报错';
+        const chev = document.createElement('span');
+        chev.className = 'log-err-chev';
+        chev.setAttribute('aria-hidden', 'true');
+        chev.textContent = '▸';
+        const msg = document.createElement('span');
+        msg.className = 'log-err-msg';
+        msg.textContent = g.line;
+        const meta = document.createElement('span');
+        meta.className = 'log-err-meta';
+        meta.textContent = '×' + g.count + ' · ' + g.lastT;
+        meta.title = '共 ' + g.count + ' 次，最近一次 ' + g.lastT;
+        head.appendChild(chev);
+        head.appendChild(msg);
+        head.appendChild(meta);
+
+        const detail = document.createElement('div');
+        detail.className = 'log-err-detail';
+        detail.hidden = !open;
+        for (let i = g.items.length - 1; i >= 0; i--) {
+            const it = g.items[i];
+            const row = document.createElement('div');
+            row.className = 'log-err-occ';
+            const tm = document.createElement('span');
+            tm.className = 'log-err-occ-time';
+            tm.textContent = '[' + it.t + ']';
+            const tx = document.createElement('span');
+            tx.className = 'log-err-occ-text';
+            tx.textContent = it.line;
+            row.appendChild(tm);
+            row.appendChild(tx);
+            detail.appendChild(row);
+        }
+        head.addEventListener('click', () => {
+            const next = !logState.expandedErrors.has(g.key);
+            if (next) logState.expandedErrors.add(g.key);
+            else logState.expandedErrors.delete(g.key);
+            wrap.classList.toggle('open', next);
+            detail.hidden = !next;
+            head.setAttribute('aria-expanded', next ? 'true' : 'false');
+            head.title = next ? '收起同类异常详情' : '展开查看每次发生的时间和原始报错';
+        });
+        wrap.appendChild(head);
+        wrap.appendChild(detail);
+        box.appendChild(wrap);
+    }
+    box.scrollTop = prevScroll;
+}
+function updateTraysErrorBadges() {
+    const groupCount = (logState.errorGroups || []).length;
+    const total = (logState.errors || []).length;
+    const tabCount = $('trayTabErrCount');
+    if (tabCount) {
+        tabCount.hidden = !groupCount;
+        tabCount.textContent = String(groupCount);
+    }
+    const tabErr = $('trayTabErr');
+    if (tabErr) tabErr.title = groupCount ? ('有 ' + groupCount + ' 类异常，共 ' + total + ' 条记录') : '暂无异常记录';
+    const badge = $('traysErrBadge');
+    if (badge) {
+        badge.hidden = !groupCount;
+        badge.textContent = groupCount ? ('异常 ' + groupCount) : '';
+        badge.title = groupCount ? ('最近日志中有 ' + groupCount + ' 类异常，共 ' + total + ' 条；展开后切到「异常」查看') : '';
+    }
+}
+function setLogTab(tab) {
+    logState.tab = tab === 'err' ? 'err' : 'log';
+    const isErr = logState.tab === 'err';
+    const logBtn = $('trayTabLog'), errBtn = $('trayTabErr');
+    const logBox = $('ailog'), errBox = $('ailogErr');
+    if (logBtn) { logBtn.classList.toggle('on', !isErr); logBtn.setAttribute('aria-selected', isErr ? 'false' : 'true'); }
+    if (errBtn) { errBtn.classList.toggle('on', isErr); errBtn.setAttribute('aria-selected', isErr ? 'true' : 'false'); }
+    if (logBox) logBox.hidden = isErr;
+    if (errBox) errBox.hidden = !isErr;
+}
+/** 清空当前账号的日志显示层（账号切换/重新订阅时调用）；原始落盘与服务端缓冲不受影响。 */
+function resetLogState(opts = {}) {
+    logState.errors = [];
+    logState.errorGroups = [];
+    logState.errSeq = 0;
+    logState.expandedErrors.clear();
+    const box = $('ailog');
+    if (box) box.innerHTML = '';
+    renderLogErrors();
+    setLogTab(opts.keepTab ? logState.tab : 'log');
+    updateTraysSummary();
+}
 function updateTraysSummary() {
     const sum = $('traysSummary');
-    if (!sum) return;
-    const thought = $('thought');
-    const logs = $('ailog');
-    const t = thought ? String(thought.textContent || '').replace(/^💭\s*/, '').trim() : '';
-    const lastRow = logs && logs.lastElementChild ? String(logs.lastElementChild.textContent || '').trim() : '';
-    const parts = [];
-    if (t) parts.push('💭 ' + t);
-    if (lastRow) parts.push('📜 ' + lastRow);
-    const text = parts.join(' · ');
-    sum.textContent = text;
-    sum.title = text;
+    if (sum) {
+        const thought = $('thought');
+        const logs = $('ailog');
+        const t = thought ? String(thought.textContent || '').replace(/^💭\s*/, '').trim() : '';
+        const lastRow = logs && logs.lastElementChild ? String(logs.lastElementChild.textContent || '').trim() : '';
+        const parts = [];
+        if (t) parts.push('💭 ' + t);
+        if (lastRow) parts.push('📜 ' + lastRow);
+        const text = parts.join(' · ');
+        sum.textContent = text;
+        sum.title = text;
+    }
+    updateTraysErrorBadges();
 }
 function appendLogLine(line, t) {
+    if (!line) return;
+    const text = String(line);
+    const stamp = t || nowHms();
+    const severity = logLineSeverity(text);
+    if (severity) {
+        logState.errors.push({
+            line: text,
+            t: stamp,
+            severity,
+            key: logErrorSignature(text),
+            seq: ++logState.errSeq
+        });
+        while (logState.errors.length > LOG_LINE_LIMIT) logState.errors.shift();
+        rebuildLogErrorGroups();
+        renderLogErrors();
+        updateTraysSummary();
+        return;
+    }
     const box = $('ailog');
-    if (!box || !line) return;
+    if (!box) return;
     const near = box.scrollHeight - box.scrollTop - box.clientHeight < 50;
     const d = document.createElement('div');
-    d.textContent = '[' + (t || nowHms()) + '] ' + line;
-    if (/❌|异常|失败|错误/.test(line)) d.className = 'errline';
-    else if (/⚠️|⏳|被限速|超时/.test(line)) d.className = 'warnline';
+    d.textContent = '[' + stamp + '] ' + text;
     box.appendChild(d);
-    while (box.children.length > 300) box.removeChild(box.firstChild);
+    while (box.children.length > LOG_LINE_LIMIT) box.removeChild(box.firstChild);
     if (near) box.scrollTop = box.scrollHeight;
     updateTraysSummary();
 }
@@ -4064,67 +4241,6 @@ function bindMediaBar() {
     }
     updateMediaButton();
 }
-async function exportLog() {
-    if (!S.accountId) { toast('还没有选择账号'); return; }
-    const id = S.accountId;
-    const r = await apiGet('/api/history/rooms?account=' + encodeURIComponent(id));
-    if (!r || !r.ok) { toast('读取房间记录列表失败：' + ((r && r.error) || '')); return; }
-    const rooms = Array.isArray(r.rooms) ? r.rooms : [];
-    if (!rooms.length) { toast('该账号还没有聊天记录可导出'); return; }
-    const dl = (key, fmt) => {
-        const a = document.createElement('a');
-        a.href = '/api/export?account=' + encodeURIComponent(id) + (key ? '&room=' + encodeURIComponent(key) : '') + '&format=' + encodeURIComponent(fmt);
-        a.download = '';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-    };
-    // 选择要导出的房间（可多选）+ 右下角选择导出格式
-    const body = document.createElement('div');
-    body.innerHTML = '<div class="hint" style="margin-bottom:8px">选择要导出的聊天记录房间（可多选），再点右下角的格式按钮：</div>' +
-        '<label class="export-all"><input type="checkbox" id="exportCheckAll" checked> 全选 / 取消全选（' + rooms.length + ' 个房间）</label>' +
-        '<div class="export-rooms" id="exportRooms">' +
-        rooms.map((rm, i) => {
-            const when = rm.updatedAt ? new Date(rm.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
-            const isCur = rm.key === r.activeRoom;
-            return '<label class="export-room">' +
-                '<input type="checkbox" class="export-room-chk" data-idx="' + i + '" checked>' +
-                '<span class="er-body"><span class="er-name">' + esc(rm.name || rm.id || rm.key) + (isCur ? ' <span class="badge-act">当前</span>' : '') + '</span>' +
-                '<span class="er-meta">' + esc(String(rm.count || 0)) + ' 条' + (when ? ' · 最近记录 ' + esc(when) : '') + '</span></span>' +
-            '</label>';
-        }).join('') +
-        '</div>' +
-        '<div class="export-format-hint">导出格式：「查看器格式 JSON」含头像颜色、名字、Tripcode、设备、时间，可由临时聊天记录查看器（🗒️）直接导入查看；「纯文本 TXT」为原来的文本日志格式。</div>' +
-        '<div class="export-actions">' +
-            '<button type="button" id="exportCancel">取消</button>' +
-            '<button type="button" id="exportTxt" title="原来的纯文本日志格式">纯文本 TXT</button>' +
-            '<button type="button" id="exportJson" class="primary" title="含头像颜色、名字、Tripcode、设备、时间，可导入临时聊天记录查看器">查看器格式 JSON</button>' +
-        '</div>';
-    openFormModal('⤓ 导出聊天记录', body);
-    const chkAll = body.querySelector('#exportCheckAll');
-    const roomChks = [...body.querySelectorAll('.export-room-chk')];
-    const syncAll = () => { if (chkAll) chkAll.checked = roomChks.length > 0 && roomChks.every(c => c.checked); };
-    if (chkAll) chkAll.onchange = () => { roomChks.forEach(c => { c.checked = chkAll.checked; }); };
-    roomChks.forEach(c => { c.onchange = syncAll; });
-    const selected = () => roomChks.filter(c => c.checked).map(c => rooms[Number(c.dataset.idx)]).filter(Boolean);
-    const cancel = body.querySelector('#exportCancel');
-    if (cancel) cancel.onclick = closeModal;
-    const doExport = (fmt) => {
-        const sel = selected();
-        if (!sel.length) { toast('请至少选择一个要导出的房间'); return; }
-        sel.forEach((rm, i) => {
-            setTimeout(() => {
-                dl(rm.key, fmt);
-                if (i === sel.length - 1) toast('已开始导出 ' + sel.length + ' 个房间（' + (fmt === 'json' ? '查看器格式 JSON' : '纯文本 TXT') + '；导出后仍继续记录）');
-            }, i * 400);
-        });
-        closeModal();
-    };
-    const bTxt = body.querySelector('#exportTxt'), bJson = body.querySelector('#exportJson');
-    if (bTxt) bTxt.onclick = () => doExport('txt');
-    if (bJson) bJson.onclick = () => doExport('json');
-}
-
 // ============================================================
 // 音乐同步听（npbar）
 // ============================================================
@@ -4167,6 +4283,7 @@ const NP_ROOM_LOCK_KEY = 'drrr-np-room-lock';
 let npRoomLockState;
 let npPolicyRev = 0;              // 锁定/解锁时递增，丢弃旧策略下挂起的探测与弹窗回调
 let npAudioIntentRev = 0;         // 每次装载/停止/发起播放时递增，旧 play() 回调不能覆盖新状态
+let npIdleExpanded = false;       // 空闲收起时由用户手动展开（本次页面会话有效，切歌后恢复自动策略）
 let npSwitchPrompt = null;        // 当前普通的“是否切换歌曲”询问；锁定时主动取消
 let npLockedRetryNeeded = false;  // 锁定房间的自动播放被拦截/失败：保持锁定，下一次点击优先重试它
 let npSyncListenKnown = true;      // 记住最近一次 state 的全局总闸；切账号 S.state 暂空时也不能误开
@@ -5178,14 +5295,44 @@ async function npSwitchToViewedSong() {
     npPlayViewedNow(cur);
     updateNpBar();
 }
+/**
+ * 同步听空闲态的轻量显示：
+ * - off：播放中/锁定/避让/关闭/异常等有信息量的状态，维持原完整控制条；
+ * - collapsed：仅无播放且无特殊状态时，收成一整行安静的「♪ 暂无播放 · 同步听 ▾」；
+ * - expanded：用户在同一次空闲期间手动点开，保留完整控件，定时刷新不再自动收回。
+ */
+function npSetIdleUi(mode, statusText) {
+    const bar = $('npBar'), btn = $('npIdleToggle');
+    if (!bar || !btn) return;
+    const idle = mode === 'collapsed' || mode === 'expanded';
+    bar.classList.toggle('np-idle', idle);
+    bar.classList.toggle('np-idle-collapsed', mode === 'collapsed');
+    if (!idle) {
+        btn.hidden = true;
+        btn.setAttribute('aria-expanded', 'false');
+        return;
+    }
+    const status = statusText || '暂无播放';
+    const textEl = $('npIdleText');
+    if (textEl) textEl.textContent = status;
+    const collapsed = mode === 'collapsed';
+    btn.hidden = false;
+    btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    btn.setAttribute('aria-label', collapsed ? ('展开同步听控制（房间锁、音量；' + status + '）') : '收起同步听控制');
+    btn.title = collapsed ? ('展开同步听控制（房间锁、音量）· ' + status) : '收起同步听控制';
+    const action = $('npIdleAction');
+    if (action) action.textContent = collapsed ? '同步听' : '收起';
+}
 function updateNpBar() {
     const titleEl = $('npTitle'), playBtn = $('npPlay'), openEl = $('npOpen'), audio = $('npAudio');
     if (!titleEl || !playBtn || !audio) return;
+    npSetIdleUi('off');
     const acct = S.accountId || '';
     const viewed = viewedNpInfo();
     const locked = npRoomLockGet();
     npRenderRoomLockButton(locked);
     if (watchMusicSuppressed()) {
+        npIdleExpanded = false;
         // 一起看打开期间：无论当前查看哪个聊天房间、是否开启了音乐房间锁，全部房间音乐都暂停避让。
         // 保留 npRoomLockGet() 的锁定与 npSyncListenKnown；关闭一起看后由 syncWatchMusicHold 触发本函数恢复，
         // 恢复顺序仍遵循现有策略：有音乐房间锁时只恢复锁定房间，否则走普通同步听规则。
@@ -5216,6 +5363,7 @@ function updateNpBar() {
         return;
     }
     if (!syncListenEnabled()) {
+        npIdleExpanded = false;
         npAudioIntentRev++;
         npUnlockHoldKey = '';
         setNpRoomNowUi(false);
@@ -5243,6 +5391,7 @@ function updateNpBar() {
         return;
     }
     if (locked) {
+        npIdleExpanded = false;
         const applied = npApplyLockedPlayback(locked, audio);
         // 房间可能在等待期间改名：用最新观测标签刷新按钮，但身份仍是 roomId。
         npRenderRoomLockButton(locked);
@@ -5363,6 +5512,7 @@ function updateNpBar() {
     // ---- 根据 npActive 渲染 npbar ----
     const info = npActiveInfo();
     if (!info) {
+        npSetIdleUi(npIdleExpanded ? 'expanded' : 'collapsed', '暂无播放');
         npAudioIntentRev++;
         setNpRoomNowUi(false);
         titleEl.textContent = '当前没有播放';
@@ -5383,11 +5533,17 @@ function updateNpBar() {
     playBtn.disabled = !info.url;
     const ended = npEnded(info, audio);
     if (ended) {
-        // 当前固定播放的歌已结束：npPlay 只负责当前音轨，切换当前房间的歌由旁边的独立「切换播放」按钮完成
+        // 当前固定播放的歌已结束：等同于普通空闲，默认收成轻量条并保留歌名（已结束）状态，
+        // 但允许像空闲态一样手动展开查看仍保留的控件；不重置 npIdleExpanded。
+        npSetIdleUi(npIdleExpanded ? 'expanded' : 'collapsed', info.title + '（已结束）');
+        // npPlay 只负责当前音轨，切换当前房间的歌由旁边的独立「切换播放」按钮完成
         playBtn.disabled = true;
         if (!audio.paused) { audio.pause(); npAudioIntentRev++; }
         npWantedPlay = false;
         setNpPlayButton('▶', '同步听');
+    } else {
+        // 真正进入下一首播放状态后，清掉上一次空闲/已结束期间的手动展开偏好；下一首结束再自动收起。
+        npIdleExpanded = false;
     }
     titleEl.textContent = info.title + (ended ? '（已结束）' : '');
     titleEl.title = info.title;
@@ -5442,6 +5598,13 @@ function applyNpVolume(v, persist) {
 }
 function bindNpBar() {
     const play = $('npPlay'), audio = $('npAudio'), vol = $('npVol');
+    const idleToggle = $('npIdleToggle');
+    if (idleToggle) idleToggle.onclick = () => {
+        const bar = $('npBar');
+        if (!bar || !bar.classList.contains('np-idle')) return;
+        npIdleExpanded = !npIdleExpanded;
+        updateNpBar();
+    };
     if (play) play.onclick = () => {
         if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return; }
         const a = $('npAudio');
@@ -5697,10 +5860,12 @@ function runModalCleanup() {
 function closeModal() {
     const m = $('modalMask');
     if (m) m.classList.remove('open');
+    const modal = m && m.querySelector('.modal');
+    if (modal) modal.classList.remove('wide', 'room-preset-modal');
     runModalCleanup();
     closeCtxMenu();
 }
-function openFormModal(title, nodeOrHtml) {
+function openFormModal(title, nodeOrHtml, opts = {}) {
     runModalCleanup();
     $('mTitle').textContent = title || '';
     const b = $('mBody');
@@ -5709,6 +5874,11 @@ function openFormModal(title, nodeOrHtml) {
     b.style.fontFamily = 'inherit';
     if (typeof nodeOrHtml === 'string') b.innerHTML = nodeOrHtml;
     else if (nodeOrHtml) b.appendChild(nodeOrHtml);
+    const modal = $('modalMask') && $('modalMask').querySelector('.modal');
+    if (modal) {
+        modal.classList.toggle('wide', !!(opts && opts.wide));
+        modal.classList.toggle('room-preset-modal', !!(opts && opts.roomPreset));
+    }
     $('modalMask').classList.add('open');
 }
 function openTextModal(title, text) {
@@ -5719,6 +5889,8 @@ function openTextModal(title, text) {
     b.style.whiteSpace = 'pre-wrap';
     b.style.fontFamily = 'Consolas, "Microsoft YaHei", monospace';
     b.textContent = text || '';
+    const modal = $('modalMask') && $('modalMask').querySelector('.modal');
+    if (modal) modal.classList.remove('wide', 'room-preset-modal');
     $('modalMask').classList.add('open');
 }
 
@@ -8475,6 +8647,430 @@ async function saveHostSettings(kind, rawValue) {
     }
 }
 
+// ============================================================
+// 房主：房间名 / 简介预设（独立宽弹窗；保存/应用/删除仅房主）
+// ============================================================
+let roomPresetUi = null;
+let roomPresetLoadSeq = 0;
+
+function roomPresetRoomKey(st) {
+    const r = st && st.room;
+    return r ? String(r.realId || r.id || '') : '';
+}
+function roomPresetHostState() {
+    const st = S.state;
+    if (!st || !st.room || !st.room.selfIsHost) return null;
+    const mode = normMode(st.mode);
+    if (mode === 'offline' || mode === 'full') return null;
+    return st;
+}
+function roomPresetTimeText(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    try {
+        return new Date(n).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+    } catch { return ''; }
+}
+function roomPresetPreview(text, max) {
+    const t = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    const n = max || 80;
+    return t.length > n ? t.slice(0, n - 1) + '…' : t;
+}
+function roomPresetCurrentHtml(st) {
+    if (!st || !st.room) return '';
+    const r = st.room;
+    const acct = st.label || (st.account && st.account.name) || (st.profile && st.profile.name) || '当前账号';
+    const desc = String(r.description || '');
+    return '<div class="rp-current-head"><span class="rp-pill">👑 当前房主</span>' +
+        '<b class="rp-current-name">' + esc(r.name || r.id || '未命名房间') + '</b>' +
+        '<span class="rp-current-acct">账号：' + esc(acct) + '</span></div>' +
+        '<div class="rp-current-desc' + (desc ? '' : ' empty') + '">' + esc(desc || '（当前房间没有简介）') + '</div>';
+}
+function buildRoomPresetModalHtml() {
+    return '<div class="rp-modal">' +
+        '<div class="rp-current" id="rp-current"></div>' +
+        '<div class="rp-status" id="rp-status" role="status" aria-live="polite"></div>' +
+        '<div class="rp-cols">' +
+            '<section class="rp-pane rp-editor" aria-label="保存预设">' +
+                '<div class="rp-pane-head"><div class="rp-pane-title">添加 / 保存预设</div><div class="hint">新名称会添加新预设，同名会覆盖保存。</div></div>' +
+                '<div class="field"><label for="rp-preset-name">预设名称（最多 60 字符）</label><input type="text" id="rp-preset-name" maxlength="60" autocomplete="off" placeholder="例如：周末闲聊"></div>' +
+                '<div class="field"><label for="rp-room-name">房间名（最多 20 字符）</label><input type="text" id="rp-room-name" maxlength="20" autocomplete="off" placeholder="房间名"></div>' +
+                '<div class="field"><label for="rp-room-desc">房间简介（最多 1000 字符，可留空）</label><textarea id="rp-room-desc" rows="5" maxlength="1000" placeholder="房间简介，可留空"></textarea></div>' +
+                '<div class="rp-count" id="rp-count"></div>' +
+                '<div class="rp-actions"><button type="button" id="rp-fill-current" title="把当前房间的房名和简介填入表单，不改预设名称">读取当前房间</button><button type="button" id="rp-save" class="primary">保存为预设</button></div>' +
+                '<div class="hint rp-tip">编辑已有预设可先点右侧「编辑」。修改预设名称后保存会新增一条，不会改动原预设。</div>' +
+            '</section>' +
+            '<section class="rp-pane rp-saved" aria-label="已保存的预设">' +
+                '<div class="rp-pane-head rp-list-head"><div class="rp-pane-title">已保存的预设</div><span class="rp-count" id="rp-list-count"></span></div>' +
+                '<div class="rp-list" id="rp-list"></div>' +
+            '</section>' +
+        '</div>' +
+    '</div>';
+}
+function fillRoomPresetForm(name, roomName, description) {
+    const n = $('rp-preset-name'), r = $('rp-room-name'), d = $('rp-room-desc');
+    if (n) n.value = name == null ? '' : String(name);
+    if (r) r.value = roomName == null ? '' : String(roomName);
+    if (d) d.value = description == null ? '' : String(description);
+    updateRoomPresetCount();
+}
+function updateRoomPresetCount() {
+    const count = $('rp-count');
+    if (!count) return;
+    const r = $('rp-room-name'), d = $('rp-room-desc');
+    const rn = r ? r.value.length : 0;
+    const dn = d ? d.value.length : 0;
+    count.textContent = '房间名 ' + rn + ' / 20 · 简介 ' + dn + ' / 1000';
+}
+function roomPresetMatchSig(st) {
+    if (!st || !st.room) return null;
+    return String(st.room.name || '') + '\u0000' + String(st.room.description || '');
+}
+function setRoomPresetStatus(ui, text, kind) {
+    if (roomPresetUi !== ui) return;
+    const el = $('rp-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'rp-status' + (text ? ' on ' + (kind || 'info') : '');
+}
+function updateRoomPresetControls(ui) {
+    if (roomPresetUi !== ui) return;
+    const busy = !!ui.busy;
+    ['rp-fill-current', 'rp-preset-name', 'rp-room-name', 'rp-room-desc'].forEach(id => { const el = $(id); if (el) el.disabled = busy; });
+    const saveBtn = $('rp-save');
+    if (saveBtn) saveBtn.disabled = busy || !!ui.listLoading;
+}
+function setRoomPresetBusy(ui, action, id) {
+    ui.busy = !!action;
+    ui.busyAction = action || '';
+    ui.busyId = id || '';
+    if (roomPresetUi !== ui) return;
+    updateRoomPresetControls(ui);
+    renderRoomPresetList(ui);
+}
+function renderRoomPresetList(ui) {
+    if (roomPresetUi !== ui) return;
+    const box = $('rp-list');
+    if (!box) return;
+    const count = $('rp-list-count');
+    if (count) count.textContent = ui.listLoading ? '加载中…' : (ui.listError ? '' : (ui.presets.length ? ui.presets.length + ' 个' : ''));
+    if (ui.listLoading) {
+        ui.matchSig = null;
+        box.innerHTML = '<div class="rp-empty"><div class="rp-empty-title">正在加载预设…</div></div>';
+        return;
+    }
+    if (ui.listError) {
+        ui.matchSig = null;
+        box.innerHTML = '<div class="rp-empty rp-error"><div class="rp-empty-title">加载预设失败</div><div class="hint">' + esc(ui.listError) + '</div>' +
+            '<button type="button" class="rp-retry" data-rp-action="retry">重试</button></div>';
+        return;
+    }
+    const st = (S.state && S.accountId === ui.accountId) ? S.state : null;
+    ui.matchSig = roomPresetMatchSig(st);
+    if (!ui.presets.length) {
+        box.innerHTML = '<div class="rp-empty"><div class="rp-empty-title">还没有房间预设</div>' +
+            '<div class="hint">在左侧填好预设名称、房名和简介，点「保存为预设」后就能在这里一键应用。</div></div>';
+        return;
+    }
+    const curName = st && st.room ? String(st.room.name || '') : null;
+    const curDesc = st && st.room ? String(st.room.description || '') : null;
+    box.innerHTML = ui.presets.map(p => {
+        const id = String((p && p.id) || '');
+        const pname = String((p && p.name) || '');
+        const pRoom = String((p && p.roomName) || '');
+        const pDesc = String((p && p.description) || '');
+        const same = curName !== null && curName === pRoom && curDesc === pDesc;
+        const isApplying = ui.busyAction === 'apply' && ui.busyId === id;
+        const isDeleting = ui.busyAction === 'delete' && ui.busyId === id;
+        const when = roomPresetTimeText(p && (p.updatedAt || p.createdAt));
+        const dis = ui.busy ? ' disabled' : '';
+        const applyDis = (ui.busy || same) ? ' disabled' : '';
+        const applyTitle = same ? '当前房间已与此预设一致' : '把此预设的房名和简介应用到当前房间';
+        return '<div class="rp-row' + (same ? ' is-current' : '') + '" data-rp-id="' + esc(id) + '">' +
+            '<div class="rp-row-head"><div class="rp-row-name" title="' + esc(pname) + '">' + esc(pname) + '</div>' +
+                (same ? '<span class="rp-pill rp-pill-current">当前使用中</span>' : '') + '</div>' +
+            '<div class="rp-row-room"><span class="rp-row-label">房名</span><span class="rp-row-roomname">' + esc(pRoom) + '</span></div>' +
+            '<div class="rp-row-desc' + (pDesc ? '' : ' empty') + '" title="' + esc(pDesc || '无简介') + '">' + esc(pDesc || '（无简介）') + '</div>' +
+            '<div class="rp-row-foot"><span class="rp-row-meta">' + (when ? '更新于 ' + esc(when) : '') + '</span><div class="rp-row-ops">' +
+                '<button type="button" class="primary rp-apply" data-rp-action="apply"' + applyDis + ' title="' + applyTitle + '">' + (isApplying ? '应用中…' : (same ? '已应用' : '应用')) + '</button>' +
+                '<button type="button" class="rp-edit" data-rp-action="edit"' + dis + ' title="载入到左侧表单编辑">编辑</button>' +
+                '<button type="button" class="rp-del" data-rp-action="delete"' + dis + ' title="只删除预设，不修改当前房间">' + (isDeleting ? '删除中…' : '删除') + '</button>' +
+            '</div></div></div>';
+    }).join('');
+}
+async function loadRoomPresets(ui) {
+    if (roomPresetUi !== ui) return;
+    const seq = ++roomPresetLoadSeq;
+    ui.listLoading = true;
+    ui.listError = '';
+    updateRoomPresetControls(ui);
+    renderRoomPresetList(ui);
+    const r = await apiGet('/api/room/presets?account=' + encodeURIComponent(ui.accountId));
+    if (roomPresetUi !== ui || seq !== roomPresetLoadSeq) return;
+    ui.listLoading = false;
+    if (r && r.ok) {
+        ui.presets = Array.isArray(r.presets) ? r.presets : [];
+        ui.listError = '';
+    } else {
+        ui.listError = (r && r.error) || '未知错误';
+    }
+    updateRoomPresetControls(ui);
+    renderRoomPresetList(ui);
+}
+function bindRoomPresetModal(ui) {
+    const nameEl = $('rp-preset-name'), roomNameEl = $('rp-room-name'), descEl = $('rp-room-desc');
+    [nameEl, roomNameEl, descEl].forEach(el => { if (el) el.addEventListener('input', updateRoomPresetCount); });
+    const enterSave = (ev) => {
+        if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault();
+            saveRoomPresetFromModal(ui);
+        }
+    };
+    if (nameEl) nameEl.addEventListener('keydown', enterSave);
+    if (roomNameEl) roomNameEl.addEventListener('keydown', enterSave);
+    if (descEl) descEl.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing) {
+            ev.preventDefault();
+            saveRoomPresetFromModal(ui);
+        }
+    });
+    const fillBtn = $('rp-fill-current');
+    if (fillBtn) fillBtn.onclick = () => {
+        if (roomPresetUi !== ui || ui.busy) return;
+        const st = roomPresetHostState();
+        if (!st) { toast('只有当前房间的房主可以读取房间信息'); return; }
+        if (roomNameEl) roomNameEl.value = st.room.name || '';
+        if (descEl) descEl.value = st.room.description || '';
+        updateRoomPresetCount();
+        setRoomPresetStatus(ui, '已读取当前房间的房名和简介（预设名称保留）', 'info');
+    };
+    const saveBtn = $('rp-save');
+    if (saveBtn) saveBtn.onclick = () => { saveRoomPresetFromModal(ui); };
+    const list = $('rp-list');
+    if (list) list.onclick = (ev) => {
+        if (roomPresetUi !== ui) return;
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-rp-action]') : null;
+        if (!btn) return;
+        const action = btn.getAttribute('data-rp-action');
+        if (action === 'retry') { loadRoomPresets(ui); return; }
+        const row = btn.closest('.rp-row');
+        const id = row ? row.getAttribute('data-rp-id') : '';
+        if (action === 'apply') applyRoomPresetFromModal(ui, id);
+        else if (action === 'edit') editRoomPresetInForm(ui, id);
+        else if (action === 'delete') deleteRoomPresetFromModal(ui, id);
+    };
+}
+function openRoomPresetsModal() {
+    const st = roomPresetHostState();
+    if (!st) { toast('只有当前房间的房主可以使用房间预设'); return; }
+    const ui = {
+        accountId: S.accountId,
+        roomKey: roomPresetRoomKey(st),
+        presets: [],
+        busy: false,
+        busyAction: '',
+        busyId: '',
+        confirmBusy: false,
+        listLoading: true,
+        listError: '',
+        matchSig: null
+    };
+    roomPresetLoadSeq++;
+    openFormModal('📋 房间预设', buildRoomPresetModalHtml(), { wide: true, roomPreset: true });
+    roomPresetUi = ui;
+    S.modalCleanup = () => {
+        if (roomPresetUi === ui) roomPresetUi = null;
+        roomPresetLoadSeq++;
+    };
+    const cur = $('rp-current');
+    if (cur) cur.innerHTML = roomPresetCurrentHtml(st);
+    fillRoomPresetForm('', st.room.name || '', st.room.description || '');
+    bindRoomPresetModal(ui);
+    loadRoomPresets(ui);
+}
+function syncRoomPresetUi(st) {
+    const ui = roomPresetUi;
+    if (!ui) return;
+    const mode = st ? normMode(st.mode) : '';
+    const hostOk = !!(st && st.id === ui.accountId && roomPresetRoomKey(st) === ui.roomKey &&
+        st.room && st.room.selfIsHost && mode !== 'offline' && mode !== 'full');
+    if (!hostOk) {
+        closeModal();
+        toast('已不再是该房间的房主或房间已切换，房间预设已关闭');
+        return;
+    }
+    const cur = $('rp-current');
+    if (cur) cur.innerHTML = roomPresetCurrentHtml(st);
+    if (!ui.busy && !ui.listLoading && !ui.listError && ui.matchSig !== roomPresetMatchSig(st)) renderRoomPresetList(ui);
+}
+function readRoomPresetForm() {
+    const nameEl = $('rp-preset-name'), roomEl = $('rp-room-name'), descEl = $('rp-room-desc');
+    if (!nameEl || !roomEl || !descEl) return { error: '表单不可用，请关闭后重试' };
+    const name = nameEl.value.trim();
+    if (!name) return { error: '请填写预设名称', field: nameEl };
+    if (name.length > 60) return { error: '预设名称不能超过 60 个字符', field: nameEl };
+    const roomName = roomEl.value.trim();
+    if (!roomName) return { error: '房间名不能为空', field: roomEl };
+    if (roomName.length > 20) return { error: '房间名不能超过 20 个字符', field: roomEl };
+    const description = descEl.value.replace(/\r\n?/g, '\n').trim();
+    if (description.length > 1000) return { error: '房间简介不能超过 1000 个字符', field: descEl };
+    return { value: { name, roomName, description } };
+}
+async function roomPresetConfirm(ui, message, opts) {
+    if (roomPresetUi !== ui || ui.busy || ui.confirmBusy) return false;
+    ui.confirmBusy = true;
+    try {
+        return await uiConfirm(message, opts || {});
+    } finally {
+        ui.confirmBusy = false;
+    }
+}
+function editRoomPresetInForm(ui, id) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    const item = ui.presets.find(p => p && p.id === id);
+    if (!item) return;
+    fillRoomPresetForm(item.name, item.roomName, item.description);
+    setRoomPresetStatus(ui, '已载入预设「' + item.name + '」，可修改后保存覆盖。', 'info');
+    const nameEl = $('rp-preset-name');
+    if (nameEl) {
+        try { nameEl.focus(); nameEl.scrollIntoView({ block: 'nearest' }); } catch { /* 忽略 */ }
+    }
+}
+async function saveRoomPresetFromModal(ui) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    if (ui.listLoading) {
+        setRoomPresetStatus(ui, '正在加载预设列表，请稍候…', 'info');
+        return;
+    }
+    const draft = readRoomPresetForm();
+    if (draft.error) {
+        setRoomPresetStatus(ui, draft.error, 'error');
+        toast(draft.error);
+        if (draft.field) { try { draft.field.focus(); } catch { /* 忽略 */ } }
+        return;
+    }
+    const existing = ui.presets.find(p => p && p.name === draft.value.name);
+    if (existing) {
+        const ok = await roomPresetConfirm(ui, '已存在同名预设「' + existing.name + '」。\n保存会用当前填写的内容覆盖它（不会修改当前房间）。', { title: '覆盖保存预设', okText: '覆盖保存' });
+        if (!ok || roomPresetUi !== ui || ui.busy) return;
+    }
+    setRoomPresetBusy(ui, 'save', '');
+    setRoomPresetStatus(ui, '正在保存预设…', 'info');
+    const r = await post('/api/room/presets', { action: 'save', accountId: ui.accountId, ...draft.value });
+    if (roomPresetUi === ui && r && r.ok) {
+        ui.presets = Array.isArray(r.presets) ? r.presets : ui.presets;
+        ui.listLoading = false;
+        ui.listError = '';
+        roomPresetLoadSeq++;
+    }
+    setRoomPresetBusy(ui, '', '');
+    if (!r || !r.ok) {
+        const msg = (r && r.error) || '未知错误';
+        setRoomPresetStatus(ui, '保存预设失败：' + msg, 'error');
+        toast('保存预设失败：' + msg);
+        return;
+    }
+    const savedName = (r.preset && r.preset.name) || draft.value.name;
+    if (roomPresetUi === ui) {
+        fillRoomPresetForm(draft.value.name, draft.value.roomName, draft.value.description);
+        setRoomPresetStatus(ui, (r.created === false ? '已更新预设「' : '已保存预设「') + savedName + '」', 'ok');
+    }
+    toast(r.created === false ? '已覆盖保存预设「' + savedName + '」' : '已保存房间预设「' + savedName + '」');
+}
+async function applyRoomPresetFromModal(ui, id) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    const item = ui.presets.find(p => p && p.id === id);
+    if (!item) return;
+    const st = roomPresetHostState();
+    if (!st) {
+        setRoomPresetStatus(ui, '只有当前房间的房主可以应用预设', 'error');
+        toast('只有当前房间的房主可以应用预设');
+        return;
+    }
+    const oldName = String(st.room.name || '');
+    const oldDesc = String(st.room.description || '');
+    if (oldName === item.roomName && oldDesc === item.description) {
+        toast('当前房间已与预设「' + item.name + '」一致');
+        return;
+    }
+    const lines = [];
+    if (oldName !== item.roomName) lines.push('房名：' + (oldName || '（空）') + ' → ' + item.roomName);
+    if (oldDesc !== item.description) {
+        const from = oldDesc ? '当前 ' + oldDesc.length + ' 字' : '当前无简介';
+        const to = item.description ? '「' + roomPresetPreview(item.description, 80) + '」（' + item.description.length + ' 字）' : '（清空）';
+        lines.push('简介：' + from + ' → ' + to);
+    }
+    const ok = await roomPresetConfirm(ui,
+        '确定把预设「' + item.name + '」应用到当前房间吗？\n\n' + lines.join('\n') +
+        '\n\n会直接修改当前房间；两项内容依次保存，遇官方限速或网络抖动时可能需要等待。',
+        { title: '应用房间预设', okText: '应用' });
+    if (!ok || roomPresetUi !== ui || ui.busy) return;
+    if (!roomPresetHostState()) {
+        setRoomPresetStatus(ui, '只有当前房间的房主可以应用预设', 'error');
+        toast('只有当前房间的房主可以应用预设');
+        return;
+    }
+    setRoomPresetBusy(ui, 'apply', item.id);
+    setRoomPresetStatus(ui, '正在应用预设「' + item.name + '」，请稍候…（遇官方限速会自动等待重试）', 'info');
+    const r = await post('/api/room/presets', { action: 'apply', accountId: ui.accountId, id: item.id });
+    const okRes = !!(r && r.ok);
+    if (okRes && S.state && S.accountId === ui.accountId && S.state.room && roomPresetRoomKey(S.state) === ui.roomKey) {
+        S.state.room.name = item.roomName;
+        S.state.room.description = item.description;
+        if (!S.hostEditing) {
+            renderTopRoom(S.state);
+            renderRoomInfo(S.state);
+            renderHostOptions(S.state);
+        }
+    }
+    setRoomPresetBusy(ui, '', '');
+    if (okRes) {
+        if (roomPresetUi === ui) {
+            if (S.state) syncRoomPresetUi(S.state);
+            if (roomPresetUi === ui) {
+                fillRoomPresetForm(item.name, item.roomName, item.description);
+                setRoomPresetStatus(ui, '已应用预设「' + item.name + '」', 'ok');
+            }
+        }
+        toast('已应用房间预设「' + item.name + '」');
+        setTimeout(refreshState, 1500);
+        setTimeout(refreshState, 5000);
+        return;
+    }
+    const msg = (r && r.error) || '未知错误';
+    setRoomPresetStatus(ui, '应用预设失败：' + msg, 'error');
+    toast('应用预设失败：' + msg);
+    // 两项依次提交，可能只成功了一项：立即拉取权威状态，避免界面停留在半应用状态。
+    refreshState();
+}
+async function deleteRoomPresetFromModal(ui, id) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    const item = ui.presets.find(p => p && p.id === id);
+    if (!item) return;
+    const ok = await roomPresetConfirm(ui, '确定删除预设「' + item.name + '」吗？\n\n只会删除这条预设，不会修改当前房间。', { title: '删除房间预设', okText: '删除', danger: true });
+    if (!ok || roomPresetUi !== ui || ui.busy) return;
+    setRoomPresetBusy(ui, 'delete', item.id);
+    setRoomPresetStatus(ui, '正在删除预设「' + item.name + '」…', 'info');
+    const r = await post('/api/room/presets', { action: 'delete', accountId: ui.accountId, id: item.id });
+    if (roomPresetUi === ui && r && r.ok) {
+        ui.presets = Array.isArray(r.presets) ? r.presets : ui.presets.filter(p => p && p.id !== item.id);
+        roomPresetLoadSeq++;
+    }
+    setRoomPresetBusy(ui, '', '');
+    if (!r || !r.ok) {
+        const msg = (r && r.error) || '未知错误';
+        setRoomPresetStatus(ui, '删除预设失败：' + msg, 'error');
+        toast('删除预设失败：' + msg);
+        return;
+    }
+    if (roomPresetUi === ui) {
+        const nameEl = $('rp-preset-name');
+        if (nameEl && nameEl.value.trim() === item.name) nameEl.value = '';
+        setRoomPresetStatus(ui, '已删除预设「' + item.name + '」', 'ok');
+    }
+    toast('已删除房间预设「' + item.name + '」');
+}
+
 async function init() {
     // 先注册客户端 data/fonts 中的导入字体（旧 IndexedDB 字体会自动迁移），再应用已保存的字体设置
     await loadImportedFonts();
@@ -8633,7 +9229,6 @@ async function init() {
     });
     if ($('btnLounge')) $('btnLounge').onclick = openLoungeModal;
     if ($('btnLoungeCreate')) $('btnLoungeCreate').onclick = openCreateRoomModal;
-    if ($('btnExport')) $('btnExport').onclick = exportLog;
 
     // 聊天
     if ($('dmChipClear')) $('dmChipClear').onclick = clearDmTarget;
@@ -8702,6 +9297,13 @@ async function init() {
     if ($('roomInfo')) {
         $('roomInfo').addEventListener('dblclick', hostEditDblclick);
         $('roomInfo').addEventListener('click', (ev) => {
+            const presetBtn = ev.target && ev.target.closest ? ev.target.closest('#btnRoomPresets') : null;
+            if (presetBtn) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                openRoomPresetsModal();
+                return;
+            }
             const btn = ev.target && ev.target.closest ? ev.target.closest('[data-copy-room-id]') : null;
             if (!btn) return;
             ev.preventDefault();

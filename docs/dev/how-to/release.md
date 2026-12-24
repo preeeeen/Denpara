@@ -2,6 +2,8 @@
 
 本文件是随项目分发的通用发布检查清单。Windows 工作区的具体 GitHub 令牌/命令/内部说明**不放在公开仓库**，见工作区文档包的 `LOCAL-WORKSPACE.md`。
 
+> **⚠️ 一起看发布配置例外（强制）**：`src/watch.js` 顶部的 `LOCKED_WATCH_SYNC_URL` 与 `LOCKED_WATCH_ACCESS_TOKEN` 是一起看客户端连接共享同步服务所必需的内置配置，**不是脱敏对象**。发布到更新分支、构建发布 ZIP、跑发布前扫描时，必须原样保留这两个常量的真实值，严禁清空、打码、替换或移除；`src/watch.js` 的发布 blob 应直接来自本地源码。扫描时若命中这两个值，只允许它们存在于 `src/watch.js` 这一处；不得把它们另行写进 README、发布说明、回执、测试或文档。其它私人账号凭据、`config.json`、`data/`、Token、Cookie、session 仍必须排除并脱敏。
+
 ## 版本约定
 
 - 当前版本以 `package.json` 的 `version` 为准（`package-lock.json` 顶层与 `packages[""]` 同步）。本地改动未发布时版本号可能暂时保持不变，是否升版本由维护者决定。

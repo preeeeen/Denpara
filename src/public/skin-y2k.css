@@ -336,7 +336,6 @@
 }
 :root[data-theme="y2k"] #btnMusic .tb-ico { -webkit-mask-image: url("/public/skin-y2k/note.svg"); mask-image: url("/public/skin-y2k/note.svg"); }
 :root[data-theme="y2k"] #btnLounge .tb-ico { -webkit-mask-image: url("/public/skin-y2k/globe.svg"); mask-image: url("/public/skin-y2k/globe.svg"); }
-:root[data-theme="y2k"] #btnExport .tb-ico { -webkit-mask-image: url("/public/skin-y2k/tray.svg"); mask-image: url("/public/skin-y2k/tray.svg"); }
 :root[data-theme="y2k"] #btnConfig .tb-ico { -webkit-mask-image: url("/public/skin-y2k/gear.svg"); mask-image: url("/public/skin-y2k/gear.svg"); }
 :root[data-theme="y2k"] #traysToggle .tr-arrow { -webkit-mask-image: url("/public/skin-y2k/chevron.svg"); mask-image: url("/public/skin-y2k/chevron.svg"); }
 :root[data-theme="y2k"] #sideEdge .se-arrow { -webkit-mask-image: url("/public/skin-y2k/chevron.svg"); mask-image: url("/public/skin-y2k/chevron.svg"); transform: rotate(180deg); }

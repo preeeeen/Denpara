@@ -1053,6 +1053,71 @@ class PanelServer {
                 }
             }
 
+            // ---- 房间名/简介预设（全局 data/room-presets.json；保存/应用/删除仅当前房主）----
+            if (p === '/api/room/presets') {
+                if (req.method === 'GET') {
+                    const rt = this._rt(url);
+                    if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                    return this._json(res, 200, { ok: true, presets: this._loadRoomPresets().map(x => this._roomPresetSummary(x)) });
+                }
+                if (req.method === 'POST') {
+                    const body = await this._body(req);
+                    const rt = this._rt(url, body);
+                    if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                    const action = String(body.action || '');
+                    if (!['save', 'apply', 'delete'].includes(action)) {
+                        return this._json(res, 400, { ok: false, error: '未知 action（save / apply / delete）' });
+                    }
+                    if (rt.mode === 'offline' || rt.mode === 'full') {
+                        return this._json(res, 400, { ok: false, error: rt.mode === 'full' ? '账号处于全静默，暂不可操作房间预设' : '账号已下线，请先上线' });
+                    }
+                    if (!this._isRoomHost(rt)) {
+                        return this._json(res, 403, { ok: false, error: '只有当前房间的房主才能管理房间预设' });
+                    }
+                    try {
+                        if (action === 'save') {
+                            const fields = this._normalizeRoomPresetInput(body);
+                            const list = this._loadRoomPresets();
+                            const now = Date.now();
+                            let item = list.find(x => x.name === fields.name);
+                            const created = !item;
+                            if (item) {
+                                item.roomName = fields.roomName;
+                                item.description = fields.description;
+                                item.updatedAt = now;
+                            } else {
+                                item = {
+                                    id: 'room-preset-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+                                    ...fields, createdAt: now, updatedAt: now
+                                };
+                                list.unshift(item);
+                            }
+                            this._saveRoomPresets(list.map(x => this._roomPresetSummary(x)));
+                            return this._json(res, 200, { ok: true, created, preset: this._roomPresetSummary(item), presets: list.map(x => this._roomPresetSummary(x)) });
+                        }
+                        if (action === 'apply') {
+                            const id = String(body.id || '');
+                            const list = this._loadRoomPresets();
+                            const item = list.find(x => x.id === id);
+                            if (!item) return this._json(res, 404, { ok: false, error: '房间预设不存在' });
+                            const fields = this._normalizeRoomPresetInput(item);
+                            const r = await rt.client.updateRoom({ name: fields.roomName, description: fields.description });
+                            return this._json(res, 200, { ...r, ok: true, applied: true, preset: this._roomPresetSummary(item) });
+                        }
+                        if (action === 'delete') {
+                            const id = String(body.id || '');
+                            const list = this._loadRoomPresets();
+                            if (!list.some(x => x.id === id)) return this._json(res, 404, { ok: false, error: '房间预设不存在' });
+                            const next = list.filter(x => x.id !== id);
+                            this._saveRoomPresets(next.map(x => this._roomPresetSummary(x)));
+                            return this._json(res, 200, { ok: true, deleted: true, presets: next.map(x => this._roomPresetSummary(x)) });
+                        }
+                    } catch (e) {
+                        return this._json(res, (e && e.statusCode) || 400, { ok: false, error: (e && e.message) || String(e) });
+                    }
+                }
+            }
+
             // ---- 黑名单 ----
             if (req.method === 'GET' && p === '/api/banlist') {
                 const rt = this._rt(url);
@@ -1160,7 +1225,7 @@ class PanelServer {
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
                 const roomKey = url.searchParams.get('room') || '';
                 const fmt = url.searchParams.get('format') === 'json' ? 'json' : 'txt';
-                // 查看器格式 JSON：含头像颜色、名字、Tripcode、设备、时间，可由临时聊天记录查看器直接导入
+                // 查看器格式 JSON：含头像颜色、名字、Tripcode、设备、时间，可由聊天记录查看器直接导入
                 const c = fmt === 'json' ? JSON.stringify(rt.exportRich(roomKey), null, 2) : rt.exportText(roomKey);
                 const meta = roomKey ? rt.chatIndex.rooms[roomKey] : null;
                 const roomPart = meta && meta.name ? '_' + String(meta.name).replace(/[^\w\u4e00-\u9fa5-]/g, '_').slice(0, 24) : '';
@@ -1231,6 +1296,79 @@ class PanelServer {
                 model: (a && a.provider && a.provider.model) || ''
             })),
             personaLength: String(ai.persona || '').length
+        };
+    }
+
+    // ---------- 房间名/简介预设（全局；保存/应用/删除仅当前房主） ----------
+    _roomPresetsFile() {
+        return path.join(this.manager.dataDir || path.join(__dirname, '..', 'data'), 'room-presets.json');
+    }
+
+    _isRoomHost(rt) {
+        const c = rt && rt.client;
+        return !!(c && c.room && c.profile && c.room.host && c.room.host.id != null && c.profile.id != null && c.room.host.id === c.profile.id);
+    }
+
+    _normalizeRoomPresetInput(src) {
+        const bad = (msg) => {
+            const e = new Error(msg);
+            e.statusCode = 400;
+            return e;
+        };
+        if (!src || typeof src !== 'object' || Array.isArray(src)) throw bad('房间预设格式不正确');
+        if (typeof src.name !== 'string') throw bad('预设名称不能为空');
+        const name = src.name.trim();
+        if (!name) throw bad('预设名称不能为空');
+        if (name.length > 60) throw bad('预设名称不能超过 60 个字符');
+        if (typeof src.roomName !== 'string') throw bad('房间名不能为空');
+        const roomName = src.roomName.trim();
+        if (!roomName) throw bad('房间名不能为空');
+        if (roomName.length > 20) throw bad('房间名不能超过 20 个字符');
+        if (src.description != null && typeof src.description !== 'string') throw bad('房间简介格式不正确');
+        const description = String(src.description == null ? '' : src.description).replace(/\r\n?/g, '\n').trim();
+        if (description.length > 1000) throw bad('房间简介不能超过 1000 个字符');
+        return { name, roomName, description };
+    }
+
+    _normalizeRoomPresetRecord(p) {
+        if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.id !== 'string' || !p.id) return null;
+        try {
+            const fields = this._normalizeRoomPresetInput(p);
+            return {
+                id: p.id,
+                ...fields,
+                createdAt: Number(p.createdAt) || 0,
+                updatedAt: Number(p.updatedAt) || 0
+            };
+        } catch { return null; }
+    }
+
+    _loadRoomPresets() {
+        const raw = loadJSONFile(this._roomPresetsFile(), []);
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const item of raw) {
+            const rec = this._normalizeRoomPresetRecord(item);
+            if (!rec || seen.has(rec.id)) continue;
+            seen.add(rec.id);
+            out.push(rec);
+        }
+        return out;
+    }
+
+    _saveRoomPresets(list) {
+        if (!saveJSONFile(this._roomPresetsFile(), list)) throw new Error('写入房间预设文件失败');
+    }
+
+    _roomPresetSummary(p) {
+        return {
+            id: p.id,
+            name: p.name,
+            roomName: p.roomName,
+            description: p.description,
+            createdAt: Number(p.createdAt) || 0,
+            updatedAt: Number(p.updatedAt) || 0
         };
     }
 

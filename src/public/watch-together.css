@@ -1,7 +1,7 @@
 /* ============================================================
    一起看视频模块样式（独立文件；使用面板主题变量，跟随所有皮肤）
-   - 悬浮媒体框：不遮挡整页、不拦截聊天输入与账号切换、可等比例缩放
-   - 点播栏：位于播放控制行最前，点击后向下展开链接输入栏
+    - 悬浮框模式：不遮挡整页聊天，可拖动/缩放；左侧「带边框视频 + 下方控制条」+ 右侧可折叠侧栏
+    - 移动端（≤760px）：侧栏从右侧覆盖舞台，不产生横向溢出
    ============================================================ */
 
 .wt-float {
@@ -9,10 +9,13 @@
     top: 68px;
     right: 14px;
     z-index: 95;
-    width: min(460px, calc(100vw - 20px));
-    max-height: calc(100vh - 82px);
+    width: min(760px, calc(100vw - 20px));
+    height: auto;
+    max-height: calc(100vh - 14px);
+    margin: 0;
+    padding: 0 320px 0 0;
     display: none;
-    flex-direction: column;
+    flex-direction: row;
     overflow: hidden;
     background: var(--panel-solid, #17151f);
     color: var(--txt, #ece9f5);
@@ -22,21 +25,109 @@
     font-family: inherit;
     font-size: 12.5px;
     line-height: 1.4;
-    container-type: inline-size;
-    container-name: wtfloat;
+    box-sizing: border-box;
 }
 .wt-float.open { display: flex; }
 .wt-float[hidden], .wt-float [hidden] { display: none !important; }
-.wt-float.wt-resizing { user-select: none; }
+.wt-float.wt-resizing, .wt-float.wt-dragging { user-select: none; }
+.wt-float.wt-side-closed .wt-side { display: none; }
+.wt-float.wt-side-closed { padding-right: 0; }
+
+/* ---- 左侧舞台：上方带边框 16:9 视频画面，下方播放控制条 ---- */
+.wt-stage-shell {
+    position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 7px 6px 7px 8px;
+    background: var(--panel-solid, #17151f);
+    overflow: hidden;
+}
+.wt-video-wrap {
+    position: relative;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    flex: 0 0 auto;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 8px;
+    background: #000;
+    overflow: hidden;
+}
+/* 边框画在视频之上的覆盖层，不占布局尺寸：容器宽高比与真实视频严格一致，避免 1px 比例误差产生黑边 */
+.wt-video-wrap::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    border: 1px solid var(--line-strong, rgba(255, 255, 255, .18));
+    border-radius: 8px;
+    pointer-events: none;
+    box-sizing: border-box;
+}
+.wt-stage-shell .wt-controls {
+    flex: 0 0 auto;
+    width: 100%;
+    min-width: 0;
+}
+.wt-side-expand {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 6;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, .22);
+    background: rgba(15, 14, 22, .78);
+    color: #ece9f5;
+    font-size: 12px;
+    line-height: 1.2;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.wt-side-expand:hover { border-color: var(--acc, #a855f7); color: var(--acc2, #c084fc); }
+
+/* ---- 右侧栏 ---- */
+.wt-side {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 320px;
+    max-width: 100%;
+    flex: 0 0 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--panel-solid, #121019);
+    color: var(--txt, #ece9f5);
+    border-left: 1px solid var(--line-strong, rgba(255, 255, 255, .16));
+    box-sizing: border-box;
+}
+.wt-side, .wt-side * { box-sizing: border-box; }
 
 .wt-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 4px;
-    padding: 2px 5px 2px 7px;
-    min-height: 18px;
-    background: var(--panel-2, rgba(16, 14, 22, .86));
+    gap: 8px;
+    padding: 7px 8px 7px 10px;
+    min-height: 38px;
+    background: var(--panel-2, rgba(16, 14, 22, .9));
     border-bottom: 1px solid var(--line, rgba(255, 255, 255, .09));
     cursor: move;
     touch-action: none;
@@ -44,15 +135,41 @@
     flex-shrink: 0;
 }
 .wt-float.wt-dragging .wt-head { cursor: grabbing; }
+.wt-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--soft, #e6e2f0);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .wt-head-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.wt-drag-mark { color: var(--muted, #6f6a80); font-size: 11px; letter-spacing: -1px; line-height: 1; }
+.wt-side .wt-head button.wt-side-collapse {
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--dim, #9b96ab);
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 1;
+}
+.wt-side .wt-head button.wt-side-collapse:hover {
+    background: var(--hover, rgba(255, 255, 255, .08));
+    color: var(--txt, #ece9f5);
+}
 .wt-x {
-    width: 18px; height: 18px;
+    width: 24px; height: 24px;
     display: inline-flex; align-items: center; justify-content: center;
     border-radius: 6px;
     color: var(--dim, #9b96ab);
     cursor: pointer;
-    font-size: 10px;
+    font-size: 11px;
     line-height: 1;
 }
 .wt-x:hover { background: var(--hover, rgba(255, 255, 255, .08)); color: var(--txt, #ece9f5); }
@@ -66,9 +183,12 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 7px 9px 9px;
+    padding: 8px 10px 12px;
     overflow-y: auto;
+    overflow-x: hidden;
     min-height: 0;
+    flex: 1 1 auto;
+    overscroll-behavior: contain;
 }
 .wt-body button {
     cursor: pointer;
@@ -91,9 +211,9 @@
 .wt-body input[type="text"]:focus, .wt-body input[type="password"]:focus, .wt-body select:focus {
     border-color: var(--acc, #a855f7);
 }
-.wt-body .row-inline { align-items: center; gap: 5px; }
+.wt-body .row-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
 .wt-body .row-inline label { font-size: 11.5px; color: var(--dim, #9b96ab); white-space: nowrap; }
-.wt-body .row-inline input[type="text"], .wt-body .row-inline input[type="password"] { flex: 1; width: auto; }
+.wt-body .row-inline input[type="text"], .wt-body .row-inline input[type="password"] { flex: 1 1 140px; width: auto; }
 .wt-body .hint { font-size: 11.5px; line-height: 1.5; color: var(--dim, #9b96ab); }
 .wt-body .hint.wt-bad { color: var(--bad, #f87171); }
 .wt-body .hint.wt-ok { color: var(--ok, #34d399); }
@@ -303,22 +423,16 @@
     min-width: 0;
     min-height: 0;
 }
+/* 右侧栏内的同步/点播/列表/收藏纵向排列；播放控制条在左侧视频下方 */
 .wt-stage {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 7px;
     min-width: 0;
 }
-.wt-video-wrap {
-    position: relative;
-    width: 100%;
-    aspect-ratio: 16 / 9;
-    background: #000;
-    border: 1px solid var(--line, rgba(255, 255, 255, .09));
-    border-radius: 8px;
-    overflow: hidden;
-}
 .wt-video-wrap video {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     display: block;
@@ -326,6 +440,31 @@
     background: #000;
 }
 .wt-video-wrap audio { display: none; }
+/* 隐藏预加载容器：仅用于预热下一项，不显示、不响应鼠标、绝不发声 */
+.wt-preload-host {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+    z-index: -1;
+}
+.wt-video-wrap .wt-preload-host video,
+.wt-video-wrap .wt-preload-host video.wt-preload-media {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    min-width: 0;
+    min-height: 0;
+    opacity: 0;
+    pointer-events: none;
+    background: transparent;
+}
 .wt-danmaku-canvas {
     position: absolute;
     inset: 0;
@@ -508,14 +647,282 @@
 .wt-pick-box .wt-source #wtBiliPart { flex: 1 1 96px; max-width: 100%; min-width: 80px; width: auto; }
 .wt-pick-box .hint { font-size: 10.5px; line-height: 1.4; }
 
-/* ---- 等比例缩放拖柄（右下角） ---- */
+/* ---- 播放列表（常显于点播栏外，全员可见；仅房主可管理） ---- */
+.wt-playlist-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px 8px;
+    background: var(--panel-2, rgba(16, 14, 22, .72));
+    color: var(--txt, #ece9f5);
+    border: 1px solid var(--line, rgba(255, 255, 255, .12));
+    border-radius: 8px;
+    box-sizing: border-box;
+}
+.wt-pl-head, .wt-fav-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 11.5px;
+    line-height: 1.3;
+}
+/* 折叠区标题按钮：箭头 + 标题 + 计数 */
+.wt-body .wt-collapse-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--soft, #c9c4d8);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.wt-body .wt-collapse-head:hover:not(:disabled) {
+    border-color: transparent;
+    color: var(--acc2, #c084fc);
+}
+.wt-collapse-arrow {
+    display: inline-block;
+    width: 10px;
+    text-align: center;
+    color: var(--dim, #9b96ab);
+    font-size: 10px;
+    line-height: 1;
+}
+.wt-collapse-title { font-weight: 600; }
+.wt-pl-heading { font-weight: 600; color: var(--soft, #c9c4d8); white-space: nowrap; }
+.wt-pl-count, .wt-fav-count { margin-left: 2px; font-size: 10.5px; font-weight: 400; color: var(--dim, #9b96ab); }
+.wt-pl-body, .wt-fav-body {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+}
+.wt-pl-autonext {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    color: var(--txt, #ece9f5);
+    font-size: 11px;
+}
+.wt-pl-autonext.wt-disabled { opacity: .55; cursor: default; }
+.wt-pl-autonext input[type="checkbox"] {
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    accent-color: var(--acc, #a855f7);
+}
+.wt-pl-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 150px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+.wt-pl-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 5px;
+    min-width: 0;
+    border: 1px solid var(--line, rgba(255, 255, 255, .09));
+    border-radius: 6px;
+    background: rgba(0, 0, 0, .14);
+}
+.wt-pl-item[draggable="true"] { cursor: grab; }
+.wt-pl-item.wt-pl-current {
+    border-color: rgba(168, 85, 247, .55);
+    background: rgba(168, 85, 247, .12);
+}
+.wt-pl-item.wt-pl-readonly { cursor: default; }
+.wt-pl-item.wt-pl-dragging { opacity: .45; }
+.wt-pl-item.wt-pl-dragover {
+    border-color: var(--acc, #a855f7);
+    box-shadow: 0 0 0 1px rgba(168, 85, 247, .35) inset;
+}
+.wt-pl-handle {
+    flex: 0 0 auto;
+    color: var(--dim, #9b96ab);
+    font-size: 11px;
+    line-height: 1;
+    cursor: inherit;
+    user-select: none;
+}
+.wt-pl-readonly .wt-pl-handle { opacity: .35; }
+.wt-pl-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.wt-pl-title-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+.wt-pl-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--txt, #ece9f5);
+}
+.wt-pl-url {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10px;
+    color: var(--dim, #9b96ab);
+}
+.wt-pl-badge {
+    flex: 0 0 auto;
+    padding: 0 5px;
+    border-radius: 999px;
+    border: 1px solid rgba(52, 211, 153, .4);
+    background: rgba(52, 211, 153, .1);
+    color: var(--ok, #34d399);
+    font-size: 9.5px;
+    line-height: 1.45;
+    white-space: nowrap;
+}
+.wt-pl-preload {
+    flex: 0 0 auto;
+    margin-left: auto;
+    font-size: 9.5px;
+    color: var(--dim, #9b96ab);
+    white-space: nowrap;
+}
+.wt-pl-preload-ready { color: var(--ok, #34d399); }
+.wt-pl-preload-error { color: var(--bad, #f87171); }
+.wt-pl-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; }
+.wt-body .wt-pl-actions button {
+    padding: 1px 5px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong, rgba(255, 255, 255, .18));
+    background: var(--chip-bg, rgba(255, 255, 255, .07));
+    color: var(--txt, #ece9f5);
+    font-size: 10px;
+    line-height: 1.2;
+}
+.wt-body .wt-pl-actions button:hover:not(:disabled) {
+    border-color: var(--acc, #a855f7);
+    color: var(--acc2, #c084fc);
+}
+.wt-pl-empty { padding: 4px 2px; font-size: 11px; color: var(--dim, #9b96ab); }
+.wt-pl-hint { font-size: 10.5px; line-height: 1.4; }
+
+/* ---- 本地收藏（仅本机 localStorage；全员可见，房主可播放/加入播放列表） ---- */
+.wt-fav-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px 8px;
+    background: var(--panel-2, rgba(16, 14, 22, .72));
+    color: var(--txt, #ece9f5);
+    border: 1px solid var(--line, rgba(255, 255, 255, .12));
+    border-radius: 8px;
+    box-sizing: border-box;
+}
+.wt-fav-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.wt-body .wt-fav-actions button {
+    padding: 2px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong, rgba(255, 255, 255, .18));
+    background: var(--chip-bg, rgba(255, 255, 255, .07));
+    color: var(--txt, #ece9f5);
+    font-size: 10.5px;
+    line-height: 1.25;
+}
+.wt-body .wt-fav-actions button:hover:not(:disabled) {
+    border-color: var(--acc, #a855f7);
+    color: var(--acc2, #c084fc);
+}
+.wt-fav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 220px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+.wt-fav-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 5px;
+    min-width: 0;
+    border: 1px solid var(--line, rgba(255, 255, 255, .09));
+    border-radius: 6px;
+    background: rgba(0, 0, 0, .14);
+}
+.wt-fav-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.wt-fav-title-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+.wt-fav-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--txt, #ece9f5);
+}
+.wt-fav-duration {
+    flex: 0 0 auto;
+    margin-left: auto;
+    font-size: 9.5px;
+    color: var(--dim, #9b96ab);
+    white-space: nowrap;
+}
+.wt-fav-url {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10px;
+    color: var(--dim, #9b96ab);
+}
+.wt-fav-item .wt-fav-actions { flex: 0 0 auto; flex-wrap: nowrap; gap: 2px; }
+.wt-fav-item .wt-fav-actions button { padding: 1px 5px; font-size: 10px; line-height: 1.2; }
+.wt-fav-empty { padding: 4px 2px; font-size: 11px; color: var(--dim, #9b96ab); }
+.wt-fav-hint { font-size: 10.5px; line-height: 1.4; }
+
+/* ---- 悬浮框右下角缩放手柄 ---- */
 .wt-resize {
     position: absolute;
     right: 1px;
     bottom: 1px;
     width: 16px;
     height: 16px;
-    z-index: 6;
+    z-index: 8;
     cursor: nwse-resize;
     touch-action: none;
     opacity: .55;
@@ -530,21 +937,33 @@
 }
 .wt-resize:hover, .wt-float.wt-resizing .wt-resize { opacity: 1; }
 
-/* ---- 房间栏随悬浮框宽度逐步缩略 ---- */
-@container wtfloat (max-width: 440px) {
-    .wt-status-inline .wt-st-k { display: none; }
-}
-@container wtfloat (max-width: 360px) {
-    .wt-status-inline .wt-st-skew,
-    .wt-status-inline .wt-st-ver { display: none; }
-}
-@container wtfloat (max-width: 280px) {
-    .wt-status-inline { display: none; }
-}
-
-@media (max-width: 560px) {
-    .wt-float { top: 58px; right: 8px; width: calc(100vw - 16px); max-height: calc(100vh - 70px); }
-    .wt-body { padding: 6px 7px 8px; }
+/* ---- 移动端：右侧栏覆盖在舞台上 ---- */
+@media (max-width: 760px) {
+    .wt-float {
+        top: 58px;
+        right: 8px;
+        width: calc(100vw - 16px);
+        height: auto;
+        max-width: calc(100vw - 16px);
+        max-height: calc(100vh - 14px);
+        padding-right: 0;
+        overflow: hidden;
+    }
+    .wt-stage-shell { width: 100%; flex: 1 1 100%; min-width: 0; }
+    .wt-side {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: min(380px, 92vw);
+        max-width: 92vw;
+        z-index: 10;
+        border-left: 1px solid var(--line-strong, rgba(255, 255, 255, .18));
+        box-shadow: -12px 0 34px rgba(0, 0, 0, .45);
+    }
+    .wt-head { padding: 8px 8px 8px 10px; min-height: 40px; }
+    .wt-body { padding: 7px 8px 10px; }
     .wt-controls #wtVolume { width: 46px; }
     .wt-bar .spacer { display: none; }
+    .wt-body .row-inline { flex-wrap: wrap; }
 }

@@ -47,7 +47,6 @@
             <div class="top-actions" role="group" aria-label="顶部操作">
                 <button id="btnMusic" title="音乐" aria-label="音乐"><span class="tb-ico">🎵</span><span class="tb-txt">音乐</span></button>
                 <button id="btnLounge" title="大厅" aria-label="大厅"><span class="tb-ico">🌐</span><span class="tb-txt">大厅</span></button>
-                <button id="btnExport" title="导出聊天记录" aria-label="导出聊天记录"><span class="tb-ico">⤓</span><span class="tb-txt">导出</span></button>
                 <button id="btnConfig" class="primary" title="配置" aria-label="配置"><span class="tb-ico">⚙</span><span class="tb-txt">配置</span></button>
             </div>
         </header>
@@ -66,7 +65,7 @@
                     <button type="button" id="btnChatNew" class="chat-new" hidden aria-label="有新消息，点击回到最新" title="有新消息，点击回到最新">0</button>
                 </div>
 
-                <div id="npBar" aria-label="音乐同步听">
+                <div id="npBar" class="np-idle np-idle-collapsed" aria-label="音乐同步听">
                     <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐">🔓 锁定当前房间</button>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
@@ -76,16 +75,22 @@
                     <input id="npVol" type="range" min="0" max="1" step="0.01" value="0.3" title="同步听音量（默认 30%，调整后自动记住）">
                     <span id="npVolVal" class="npvol-val" title="当前同步听音量">30%</span>
                     <a id="npOpen" href="#" target="_blank" rel="noopener noreferrer" style="display:none"><span class="np-open-full">打开源</span><span class="np-open-short">源</span></a>
+                    <button id="npIdleToggle" class="np-idle-toggle" type="button" aria-expanded="false" aria-label="展开同步听控制（房间锁、音量）" title="展开同步听控制（房间锁、音量）"><span class="np-idle-main"><span class="np-idle-ico" aria-hidden="true">♪</span><span id="npIdleText">暂无播放</span></span><span class="np-idle-end"><span id="npIdleAction">同步听</span><span class="np-idle-chev" aria-hidden="true">▾</span></span></button>
                     <audio id="npAudio" preload="auto"></audio>
                 </div>
 
                 <div id="trays">
                     <button id="traysToggle" type="button" aria-expanded="false" title="展开 / 收起思考与日志">
-                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span>
+                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span><span id="traysErrBadge" class="tr-badge" hidden></span>
                     </button>
                     <div id="traysBody">
                         <div id="thought" class="tray">💭 等待思考...</div>
-                        <div id="ailog" class="tray"><div>&gt; 系统就绪</div></div>
+                        <div id="trayTabs" class="tray-tabs" role="tablist" aria-label="日志类型">
+                            <button type="button" id="trayTabLog" class="tray-tab on" role="tab" aria-selected="true" aria-controls="ailog">运行日志</button>
+                            <button type="button" id="trayTabErr" class="tray-tab" role="tab" aria-selected="false" aria-controls="ailogErr">异常 <span id="trayTabErrCount" class="tray-tab-count" hidden>0</span></button>
+                        </div>
+                        <div id="ailog" class="tray log-panel" role="tabpanel" aria-labelledby="trayTabLog"><div>&gt; 系统就绪</div></div>
+                        <div id="ailogErr" class="tray log-panel log-err-panel" role="tabpanel" aria-labelledby="trayTabErr" hidden></div>
                     </div>
                 </div>
 
@@ -332,7 +337,7 @@
 <script src="/public/bot-events.js"></script>
 <script src="/public/personal.js"></script>
 <script src="/public/app.js"></script>
-<!-- 临时聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
+<!-- 聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
 <script src="/public/temp-log-viewer.js"></script>
 <!-- 一起看视频（模块化；移除本行、watch-together.js/css 与 index.html 的 #btnWatch 即可整块去掉） -->
 <script src="/public/watch-mse.js"></script>

@@ -24,7 +24,10 @@
 
 - **房间**：DRRR 绑定房由 `POST /api/watch/drrr/enter` 按真实房间 ID 派生稳定的 `dr_<24hex>`；手动建房 `w_<8hex>` 仅为兼容保留。同房间所有客户端得到同一个同步房。第一个进入者成为一起看房主，与 DRRR 聊天室房主无关；房主可在成员列表转交。
 - **身份**：成员有 `memberId` 与成员密钥 `memberKey`，房主另有可轮换的 `hostToken`。密钥只发给对应成员；`publicState/publicMember` 和聊天/成员广播不得带出成员密钥或房主令牌。重连凭 `memberKey` 找回身份，转交后旧房主令牌失效。
-- **控制**：`POST /api/watch/rooms/:roomId/state` 默认 `controlPolicy:'host'` 时只有房主（或 `everyone` 策略下的成员）可提交视频/暂停/进度/速率/标题/列表/策略/转交；其他观看者只在自己浏览器本地操作。服务端校验后递增 `version` 并广播权威状态。
+- **控制**：`POST /api/watch/rooms/:roomId/state` 默认 `controlPolicy:'host'` 时只有房主（或 `everyone` 策略下的成员）可提交视频/暂停/进度/速率/标题/策略/转交；`playlist` 与 `autoNext` 始终仅房主可提交（有效 `hostToken`），`everyone` 策略下非房主提交返回 403「只有房主可以管理播放列表和自动连播」且不修改任何字段。其他观看者只在自己浏览器本地操作。服务端校验后递增 `version` 并广播权威状态。
+- **播放列表与自动连播**：房间状态含 `playlist`（最多 `MAX_PLAYLIST` 项，逐项经 `sanitizeVideo` 规范化、丢弃无效项）、`autoNext`（boolean，默认 false）与 `ended`（boolean，默认 false，表示房主自然播完的终态）。`ended:true` 且未同时提交新 `video` 时强制执行 `ended:true/paused:true/position:0`（覆盖 `paused:false`）并递增 `version` 广播；任何新 `video`、非终态的 `paused/position/rate` 修改或 `ended:false` 都把 `ended` 清为 false，仅改 `playlist/autoNext/title` 不动 `ended`。旧客户端不传时保持默认 false。
+- **视频字段规范化**：`sanitizeVideo` 对 `kind:'bilibili'` 保留 `kind/bvid/cid/title/duration` 并新增 `page`（正整数，缺省 1）与仅由 `bvid`+`page` 推导的展示地址 `url`（`https://www.bilibili.com/video/<bvid>`，`page>1` 时追加 `?p=<page>`），忽略客户端任意 `url`；`kind:'url'` 保留原 `url` 并补 `duration`（缺失为 0）。对 `room.video` 与 `room.playlist` 均生效。
+- **清理**：无人/最后成员离开时 `_clearRoomVideo` 清空 `video/playlist/autoNext/ended` 并重置 `paused:true/position:0/rate:1`、递增 `version`；即使 `video` 为空但仍有 `playlist/autoNext/ended` 也会清理。
 - **SSE**：`GET /api/watch/rooms/:roomId/stream?memberId=&key=` 首帧 `state`，随后按需发送 `role`、`members`、`chat-log`、`state`、`chat`、`tick`；连接本身刷新在线，另有心跳/离线超时。最后一人离开或超时回收后清空视频并重置权威状态。
 - **部署防护**：`--base-path` 隐藏无前缀路由；`--token` 使所有非 OPTIONS 请求（含健康检查/时间/peek/SSE）都要 `X-Watch-Access`；内置按 IP 限流、房间/成员/SSE 配额、请求超时和聊天冷却。参数、默认值与部署建议见[详细参考的「运行同步服务」「同步协议」](watch-together-reference.md)。
 

@@ -150,17 +150,22 @@ function sanitizeVideo(v) {
         if (u.username || u.password) return null;
         const url = u.href.slice(0, MAX_URL);
         const title = cleanText(v.title, MAX_TITLE) || decodeURIComponentSafe(u.pathname.split('/').pop() || '') || '直链视频';
-        return { kind: 'url', url, title };
+        return { kind: 'url', url, title, duration: clampPosition(v.duration) };
     }
     const bvid = String(v.bvid || '').trim();
     if (!BVID_RE.test(bvid)) return null;
     const cid = Math.max(0, Math.floor(Number(v.cid) || 0));
+    const pageNum = Number(v.page);
+    const page = Number.isSafeInteger(pageNum) && pageNum > 0 ? pageNum : 1;
+    const url = `https://www.bilibili.com/video/${bvid}${page > 1 ? `?p=${page}` : ''}`;
     return {
         kind: 'bilibili',
         bvid,
         cid,
         title: cleanText(v.title, MAX_TITLE) || bvid,
-        duration: clampPosition(v.duration)
+        duration: clampPosition(v.duration),
+        page,
+        url
     };
 }
 
@@ -271,7 +276,9 @@ function publicState(room) {
         controlPolicy: room.controlPolicy,
         members,
         version: room.version,
-        playlist: room.playlist.map((v) => ({ ...v }))
+        playlist: room.playlist.map((v) => ({ ...v })),
+        autoNext: !!room.autoNext,
+        ended: !!room.ended
     };
 }
 
@@ -506,6 +513,8 @@ class WatchSyncServer {
             controlPolicy: opts.controlPolicy === 'everyone' ? 'everyone' : 'host',
             version: 1,
             playlist: sanitizePlaylist(opts.playlist),
+            autoNext: !!opts.autoNext,
+            ended: !!opts.ended,
             members: new Map(),
             chat: [],
             chatSeq: 0,
@@ -596,11 +605,15 @@ class WatchSyncServer {
         return next;
     }
 
-    /** 房间已无人时清空视频/播放状态，避免残留视频继续被加载播放或随快照保存 */
+    /** 房间已无人时清空视频/播放列表/自动连播/片尾状态，避免残留状态继续被加载或随快照保存 */
     _clearRoomVideo(room) {
-        if (!room || !room.video) return false;
+        if (!room) return false;
+        const hasPlaylist = Array.isArray(room.playlist) && room.playlist.length > 0;
+        if (!room.video && !hasPlaylist && !room.autoNext && !room.ended) return false;
         room.video = null;
         room.playlist = [];
+        room.autoNext = false;
+        room.ended = false;
         room.paused = true;
         room.position = 0;
         room.rate = 1;
@@ -917,37 +930,59 @@ class WatchSyncServer {
         const isHostToken = tokenMatches(room.hostToken, token);
         const isEveryone = room.controlPolicy === 'everyone'
             && !!member && tokenMatches(member.key, body.key);
+        // 播放列表与自动连播仅房主可管理；即使 everyone 策略也在修改任何字段前拒绝
+        if ((body.playlist !== undefined || body.autoNext !== undefined) && !isHostToken) {
+            return sendJson(res, 403, { ok: false, error: '只有房主可以管理播放列表和自动连播' });
+        }
         if (!isHostToken && !isEveryone) {
             return sendJson(res, 403, { ok: false, error: '只有房主可以控制播放（或房间控制策略为所有人）' });
         }
+        const hasVideoField = 'video' in body;
+        let nextVideo = null;
+        if (hasVideoField) {
+            nextVideo = sanitizeVideo(body.video);
+            if (body.video != null && !nextVideo) return sendJson(res, 400, { ok: false, error: '视频信息无效（仅支持 http/https 直链或 B 站 BV 号）' });
+        }
+        let transferTarget = null;
+        if (body.transferHostTo !== undefined && isHostToken) {
+            transferTarget = room.members.get(String(body.transferHostTo || ''));
+            if (!transferTarget) return sendJson(res, 400, { ok: false, error: '目标成员不存在' });
+        }
         const now = Date.now();
         let changed = false;
+        const terminalEnd = body.ended === true && !(hasVideoField && body.video != null);
 
         if (body.title !== undefined) {
             room.title = cleanTitle(body.title);
             changed = true;
         }
-        if ('video' in body) {
-            const nextVideo = sanitizeVideo(body.video);
-            if (body.video != null && !nextVideo) return sendJson(res, 400, { ok: false, error: '视频信息无效（仅支持 http/https 直链或 B 站 BV 号）' });
+        if (hasVideoField) {
             room.video = nextVideo;
             if (body.position === undefined) room.position = 0;
+            room.ended = false;
             changed = true;
         }
         if (body.paused !== undefined) {
             room.paused = !!body.paused;
+            if (!terminalEnd) room.ended = false;
             changed = true;
         }
         if (body.position !== undefined) {
             room.position = clampPosition(body.position);
+            if (!terminalEnd) room.ended = false;
             changed = true;
         }
         if (body.rate !== undefined) {
             room.rate = clampRate(body.rate);
+            if (!terminalEnd) room.ended = false;
             changed = true;
         }
         if (body.playlist !== undefined) {
             room.playlist = sanitizePlaylist(body.playlist);
+            changed = true;
+        }
+        if (body.autoNext !== undefined) {
+            room.autoNext = !!body.autoNext;
             changed = true;
         }
         if (body.controlPolicy !== undefined && isHostToken) {
@@ -957,13 +992,20 @@ class WatchSyncServer {
                 changed = true;
             }
         }
-        if (body.transferHostTo !== undefined && isHostToken) {
-            const target = room.members.get(String(body.transferHostTo || ''));
-            if (!target) return sendJson(res, 400, { ok: false, error: '目标成员不存在' });
-            if (target.id !== room.host) {
-                this._transferHost(room, target.id);
+        if (body.transferHostTo !== undefined && isHostToken && transferTarget) {
+            if (transferTarget.id !== room.host) {
+                this._transferHost(room, transferTarget.id);
                 changed = true;
             }
+        }
+        if (terminalEnd) {
+            room.ended = true;
+            room.paused = true;
+            room.position = 0;
+            changed = true;
+        } else if (body.ended === false && room.ended) {
+            room.ended = false;
+            changed = true;
         }
         if (!changed) {
             return sendJson(res, 200, { ok: true, state: publicState(room) });
@@ -1122,6 +1164,8 @@ class WatchSyncServer {
                 controlPolicy: r.controlPolicy === 'everyone' ? 'everyone' : 'host',
                 version: Math.max(1, Math.floor(Number(r.version) || 1)),
                 playlist: sanitizePlaylist(r.playlist),
+                autoNext: !!r.autoNext,
+                ended: !!r.ended,
                 members: new Map(),
                 chat: Array.isArray(r.chat) ? r.chat.slice(-MAX_CHAT_LOG) : [],
                 chatSeq: Math.floor(Number(r.chatSeq) || 0),

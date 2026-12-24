@@ -6,7 +6,7 @@
 
 - `src/watch.js` 导出 `WatchBridge`，由 `PanelServer` 构造并持有为 `this.watch`；它是浏览器访问一起看的**同源 `/api/watch/*` 入口**。职责是本地配置、转发同步服务、本机媒体代理、B 站解析与弹幕抓取，不维护同步房间状态机（那是[同步服务](watch-sync-server.md)）。
 - 本地配置单独存 `data/watch.json`（默认包含 `syncUrl/nickname/lastRoomId/enabled/accessToken` 等），**不写 `config.json`**；因此不要把它合并进账号配置或 `client.*`。
-- 文件顶部的 `LOCKED_WATCH_SYNC_URL` / `LOCKED_WATCH_ACCESS_TOKEN` 支持代码层锁定同步服务：真实值与是否填写由发布构建/部署决定，未锁定则走面板配置。不要把真实地址/令牌写进文档、日志、测试或发布说明。
+- 文件顶部的 `LOCKED_WATCH_SYNC_URL` / `LOCKED_WATCH_ACCESS_TOKEN` 支持代码层锁定同步服务：**分发版必须保留真实的同步服务地址和访问令牌，这是一起看能连接共享同步服务的内置配置，不是需要移除的私人凭据。发布到更新分支/打 ZIP/脱敏审查时严禁清空、打码、替换或删除这两个常量，也不要把它们移到 `data/watch.json`。** 未填写时才会退回面板手动配置；源码旁的醒目注释和根/开发 AGENTS、发布清单都写明了这一例外。公开文档、回执、日志和回复里只说明机制，不要抄录常量值；其它凭据（`config.json`、session、GitHub PAT 等）仍按原规则脱敏。
 
 ## 代码地图
 
@@ -35,4 +35,3 @@
 - `src/lanshare.js` 的 `DEFAULT_ALLOW` 与 `DEFAULT_POST_FIELDS` 定义分享端可见的 watch 路径与字段；新增本地敏感配置时先检查脱敏，不要把 access token、上游同步令牌或成员密钥放进公开 `state`。
 - 代理与解析属于本机网络边界：不要为图方便跳过 `assertPublicUrl` 或把任意 URL 交给服务端/客户端直连；重定向每一跳都要重新校验。
 - `.command` 等启动器无关；本模块无 npm 依赖、无构建，修改后 `node --check src/watch.js`。离线测试用假 `fetchImpl`/本机假上游 + 唯一端口，不请求真实面板或真实账号。
-

@@ -2610,7 +2610,7 @@ class AccountRuntime {
 
     /**
      * 查看器格式导出：JSON，含头像颜色 / 名字 / Tripcode / 设备 / 时间 / 消息类型 / 私聊 / 轻言轻语 / 系统事件
-     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由临时聊天记录查看器（temp-log-viewer.js）直接导入
+     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由聊天记录查看器（temp-log-viewer.js）直接导入
      */
     exportRich(roomKey = '') {
         const bucket = this._resolveHistoryBucket(roomKey);

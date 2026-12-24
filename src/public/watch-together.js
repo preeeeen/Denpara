@@ -12,12 +12,15 @@
     var WT_KEY_VOLUME = 'denpara.watch.volume';
     var WT_KEY_ROOM_LOCK = 'drrr-watch-room-lock';
     var WT_KEY_FLOAT_POS = 'denpara.watch.float.pos';
-    var WT_KEY_FLOAT_SIZE = 'denpara.watch.float.size';
+    var WT_KEY_FLOAT_SIZE = 'denpara.watch.float.size.v2';
     var WT_KEY_QUALITY = 'denpara.watch.quality.v1';
     var WT_KEY_DANMAKU = 'denpara.watch.danmaku.v1';
     var WT_KEY_AUTOSYNC = 'denpara.watch.autosync.v1';
-    var FLOAT_MIN_W = 240;
-    var FLOAT_MAX_W = 1200;
+    var WT_KEY_SIDE = 'denpara.watch.side.v1';
+    var WT_KEY_PLAYLIST_OPEN = 'denpara.watch.playlist.open.v1';
+    var WT_KEY_FAVORITES = 'denpara.watch.favorites.v1';
+    var WT_KEY_FAVORITES_OPEN = 'denpara.watch.favorites.open.v1';
+    var FLOAT_MIN_W = 560;
     var TICK_MS = 500;
     var PING_MS = 10000;
     var CONTEXT_POLL_MS = 1000;
@@ -33,11 +36,27 @@
     var DM_OPACITY_MIN = 0.1;
     var DM_FONT_MIN = 12;
     var DM_FONT_MAX = 32;
+    var MAX_PLAYLIST = 100;
+    var MAX_FAVORITES = 100;
+    var FAVORITE_TITLE_MAX = 120;
+    var FAVORITE_URL_MAX = 2048;
+    var PRELOAD_NEAR_END_MIN_SEC = 3;
+    var PRELOAD_NEAR_END_MAX_SEC = 20;
+    var PRELOAD_NEAR_END_RATIO = 0.2;
+    var ENDING_SEGMENT_SEC = 3;
+    var PENDING_NEXT_FALLBACK_MS = 5000;
 
     var WT = {
         inited: false,
         modalEl: null,
         modalOpen: false,
+        videoAspect: 16 / 9,
+        sideOpen: true,
+        playlistOpen: true,
+        favOpen: true,
+        favorites: [],
+        favSig: '',
+        favLinkBusy: false,
         config: { syncUrl: '', nickname: '', lastRoomId: '', enabled: true, hasAccessToken: false, locked: false },
         healthOk: false,
         lock: null,
@@ -102,6 +121,19 @@
         retryKey: '',
         endedKey: '',
         endedVersion: 0,
+        pendingNext: null,
+        pendingNextTimer: null,
+        pendingHardAlign: false,
+        preloads: new Map(),
+        preloadDone: new Set(),
+        playlistBusy: false,
+        playlistDragging: false,
+        playlistDragFrom: -1,
+        playlistDragList: null,
+        playlistDragRow: null,
+        playlistDragOverEl: null,
+        playlistSig: '',
+        playlistRenderDeferred: false,
         volume: 0.8,
         muted: false,
         dragging: false,
@@ -268,14 +300,37 @@
 
     function modalTemplate() {
         return '' +
-            '<div class="wt-float" id="watchMask" role="dialog" aria-label="一起看视频（悬浮媒体框）">' +
-            '  <div class="wt-head" id="wtDragHandle" title="按住拖动悬浮媒体框">' +
-            '    <span class="wt-drag-mark" aria-hidden="true">⠿</span>' +
-            '    <span class="wt-head-right">' +
-            '      <span class="wt-x" id="wtCloseX" role="button" tabindex="0" title="关闭悬浮媒体框">✖</span>' +
-            '    </span>' +
+            '<div class="wt-float" id="watchMask" role="dialog" aria-label="一起看视频">' +
+            '  <div class="wt-stage-shell" id="wtStageShell">' +
+            '    <div class="wt-video-wrap" id="wtVideoWrap">' +
+            '      <video id="wtVideo" playsinline preload="auto"></video>' +
+            '      <audio id="wtAudio" preload="auto"></audio>' +
+            '      <div class="wt-preload-host" id="wtPreloadHost" aria-hidden="true"></div>' +
+            '      <canvas class="wt-danmaku-canvas" id="wtDanmakuCanvas" aria-hidden="true"></canvas>' +
+            '      <div class="wt-overlay" id="wtOverlay">等待房主选择视频</div>' +
+            '    </div>' +
+            '    <div class="wt-controls" id="wtControls">' +
+            '      <button type="button" id="wtPickToggle" class="wt-pick-toggle" aria-expanded="false" title="展开/收起点播栏">＋ 点播</button>' +
+            '      <button type="button" id="wtPlayBtn" disabled title="播放">▶</button>' +
+            '      <input type="range" id="wtSeek" min="0" max="1000" step="1" value="0" disabled>' +
+            '      <span class="wt-time" id="wtTime">00:00 / 00:00</span>' +
+            '      <span class="wt-vol-group">' +
+            '        <button type="button" id="wtMuteBtn" title="静音">🔊</button>' +
+            '        <input type="range" id="wtVolume" min="0" max="1" step="0.01" value="0.8" title="音量">' +
+            '      </span>' +
+            '      <button type="button" id="wtFullBtn" title="全屏">⛶</button>' +
+            '    </div>' +
+            '    <button type="button" id="wtSideExpand" class="wt-side-expand" hidden title="展开右侧栏">◂ 侧栏</button>' +
             '  </div>' +
-            '  <div class="wt-body">' +
+            '  <aside class="wt-side" id="wtSide">' +
+            '    <div class="wt-head" id="wtDragHandle" title="按住拖动悬浮框">' +
+            '      <span class="wt-title">⠿ 📺 一起看</span>' +
+            '      <span class="wt-head-right">' +
+            '        <button type="button" id="wtSideCollapse" class="wt-side-collapse" title="收起右侧栏" aria-label="收起右侧栏">▸</button>' +
+            '        <span class="wt-x" id="wtCloseX" role="button" tabindex="0" title="关闭一起看">✖</span>' +
+            '      </span>' +
+            '    </div>' +
+            '    <div class="wt-body">' +
             '      <div class="wt-setup" id="wtSetup">' +
             '        <div class="wt-setup-toggle-row"><span class="wt-toggle-slot" id="wtSetupToggleSlot"><button type="button" id="wtToggle" class="wt-toggle" title="点击关闭一起看">关闭一起看</button></span></div>' +
             '        <div class="wt-conn-box" id="wtConnBox">' +
@@ -298,7 +353,6 @@
             '          <span id="wtNoRoomMsg">请先在 Denpara 加入或创建任意 DRRR 房间，再打开这里——同一房间内的成员打开「📺」会自动进入同一个一起看房间，无需另外建房或输入房间号。</span>' +
             '        </div>' +
             '      </div>' +
-            '' +
             '      <div class="wt-room" id="wtRoomPanel" hidden>' +
             '        <div class="wt-bar">' +
             '          <span class="wt-room-name" id="wtRoomLabel"></span>' +
@@ -321,27 +375,10 @@
             '        </div>' +
             '        <div class="wt-main">' +
             '          <div class="wt-stage">' +
-            '            <div class="wt-video-wrap" id="wtVideoWrap">' +
-            '              <video id="wtVideo" playsinline preload="auto"></video>' +
-            '              <audio id="wtAudio" preload="auto"></audio>' +
-            '              <canvas class="wt-danmaku-canvas" id="wtDanmakuCanvas" aria-hidden="true"></canvas>' +
-            '              <div class="wt-overlay" id="wtOverlay">等待房主选择视频</div>' +
-            '            </div>' +
             '            <div class="wt-sync-row">' +
             '              <label class="wt-auto-sync" id="wtAutoSyncLabel" title="勾选：房主播放/暂停、拖动、换片时自动硬对齐；不勾选：本机自由播放，只有点「同步到房主」才对齐"><input type="checkbox" id="wtAutoSync" checked> 自动同步房主</label>' +
             '              <button type="button" id="wtResync" title="立即对齐房主当前播放的视频、进度与播放状态">同步到房主</button>' +
             '              <span class="wt-drift-hint" id="wtDriftHint"></span>' +
-            '            </div>' +
-            '            <div class="wt-controls">' +
-            '              <button type="button" id="wtPickToggle" class="wt-pick-toggle" aria-expanded="false" title="展开/收起点播栏">＋ 点播</button>' +
-            '              <button type="button" id="wtPlayBtn" disabled title="播放">▶</button>' +
-            '              <input type="range" id="wtSeek" min="0" max="1000" step="1" value="0" disabled>' +
-            '              <span class="wt-time" id="wtTime">00:00 / 00:00</span>' +
-            '              <span class="wt-vol-group">' +
-            '                <button type="button" id="wtMuteBtn" title="静音">🔊</button>' +
-            '                <input type="range" id="wtVolume" min="0" max="1" step="0.01" value="0.8" title="音量">' +
-            '              </span>' +
-            '              <button type="button" id="wtFullBtn" title="全屏">⛶</button>' +
             '            </div>' +
             '            <div class="wt-dm-bar" id="wtDanmakuBar" hidden>' +
             '              <label class="wt-dm-enable" title="只影响本机弹幕显示"><input type="checkbox" id="wtDanmakuEnabled" checked> 弹幕</label>' +
@@ -356,6 +393,8 @@
             '                  <button type="button" id="wtLoadSource" class="primary">播放此链接</button>' +
             '                </div>' +
             '                <div class="wt-source-actions">' +
+            '                  <button type="button" id="wtAddPlaylist" title="把输入框中的视频加入播放列表（仅房主）">＋ 加入播放列表</button>' +
+            '                  <button type="button" id="wtFavLink" title="把输入框中的视频收藏到本机（所有成员可用）">☆ 收藏链接</button>' +
             '                  <button type="button" id="wtReloadBili" hidden title="重新向 B 站获取播放地址">重新解析</button>' +
             '                  <select id="wtBiliPart" hidden title="选择 B 站视频分P（房主切换会同步全房）"></select>' +
             '                  <select id="wtQuality" hidden title="本机清晰度（只影响自己观看）"></select>' +
@@ -363,11 +402,36 @@
             '              </div>' +
             '              <div class="hint" id="wtSourceHint">房主粘贴视频链接后即可同步播放；观众自动跟随。B 站清晰度仅影响自己本机画面。</div>' +
             '            </div>' +
+            '            <div class="wt-playlist-box" id="wtPlaylistBox">' +
+            '              <div class="wt-pl-head">' +
+            '                <button type="button" id="wtPlaylistCollapse" class="wt-collapse-head" aria-expanded="true" title="收起播放列表"><span class="wt-collapse-arrow" id="wtPlaylistArrow">▾</span><span class="wt-collapse-title wt-pl-heading">播放列表</span><span class="wt-pl-count" id="wtPlaylistCount">0/100</span></button>' +
+            '                <label class="wt-pl-autonext" id="wtAutoNextLabel" title="仅房主可修改；自然播完后自动播放列表下一项"><input type="checkbox" id="wtAutoNext"> 自动连播</label>' +
+            '              </div>' +
+            '              <div class="wt-pl-body" id="wtPlaylistBody">' +
+            '                <div class="wt-pl-list" id="wtPlaylistList"></div>' +
+            '                <div class="wt-pl-empty" id="wtPlaylistEmpty">播放列表为空</div>' +
+            '                <div class="hint wt-pl-hint" id="wtPlaylistHint">房主可添加视频并拖动排序；自动连播默认关闭。</div>' +
+            '              </div>' +
+            '            </div>' +
+            '            <div class="wt-fav-box" id="wtFavBox">' +
+            '              <div class="wt-fav-head">' +
+            '                <button type="button" id="wtFavCollapse" class="wt-collapse-head" aria-expanded="true" title="收起收藏"><span class="wt-collapse-arrow" id="wtFavArrow">▾</span><span class="wt-collapse-title">收藏</span><span class="wt-fav-count" id="wtFavCount">0/100</span></button>' +
+            '              </div>' +
+            '              <div class="wt-fav-body" id="wtFavBody">' +
+            '                <div class="wt-fav-actions">' +
+            '                  <button type="button" id="wtFavCurrent" disabled title="当前没有播放中的视频">☆ 收藏当前</button>' +
+            '                </div>' +
+            '                <div class="wt-fav-list" id="wtFavList"></div>' +
+            '                <div class="wt-fav-empty" id="wtFavEmpty">暂无本地收藏</div>' +
+            '                <div class="hint wt-fav-hint" id="wtFavHint">收藏仅保存在本机浏览器；房主可一键播放或加入播放列表。</div>' +
+            '              </div>' +
+            '            </div>' +
             '          </div>' +
             '        </div>' +
             '      </div>' +
-            '  </div>' +
-            '  <div class="wt-resize" id="wtResizeHandle" title="拖动等比例调整大小" aria-hidden="true"></div>' +
+            '    </div>' +
+            '  </aside>' +
+            '  <div class="wt-resize" id="wtResizeHandle" title="拖动调整悬浮框大小" aria-hidden="true"></div>' +
             '</div>';
     }
 
@@ -390,15 +454,16 @@
         applyVolume();
     }
 
-    // ---------------- 悬浮媒体框：拖动 / 点播小框 ----------------
+    // ---------------- 悬浮框：拖动 / 缩放 / 位置与尺寸记忆 ----------------
 
     function setFloatPos(left, top) {
         var box = el('watchMask');
         if (!box) return;
-        var w = box.offsetWidth || 440;
-        var h = box.offsetHeight || 300;
-        var maxLeft = Math.max(0, window.innerWidth - Math.min(w, 96));
-        var maxTop = Math.max(0, window.innerHeight - Math.min(h, 44));
+        var w = box.offsetWidth || 760;
+        var h = box.offsetHeight || 500;
+        // 悬浮框（含放大后的视频/右栏）完整留在视口内；放大时若贴到右/下边缘会自动向左上回退。
+        var maxLeft = Math.max(0, window.innerWidth - w);
+        var maxTop = Math.max(0, window.innerHeight - h);
         left = Math.max(0, Math.min(maxLeft, left));
         top = Math.max(0, Math.min(maxTop, top));
         box.style.left = Math.round(left) + 'px';
@@ -417,20 +482,78 @@
         }
     }
 
-    function floatMaxWidth() {
-        return Math.max(FLOAT_MIN_W, Math.min(FLOAT_MAX_W, window.innerWidth - 12));
+    function activeVideoAspect() {
+        var ar = Number(WT.videoAspect);
+        return isFinite(ar) && ar >= 0.2 && ar <= 5 ? ar : 16 / 9;
     }
 
+    /** 读取视频真实像素宽高，驱动左列视频外框比例；容器与视频同比例，object-fit:contain 不再额外产生黑边。 */
+    function syncVideoAspect() {
+        var v = el('wtVideo');
+        if (!v) return;
+        var vw = Number(v.videoWidth) || 0;
+        var vh = Number(v.videoHeight) || 0;
+        if (!(vw > 0 && vh > 0)) return;
+        var ar = vw / vh;
+        if (!(ar >= 0.2 && ar <= 5)) return;
+        WT.videoAspect = ar;
+        var wrap = el('wtVideoWrap');
+        if (wrap && wrap.style) wrap.style.aspectRatio = vw + ' / ' + vh;
+        var box = el('watchMask');
+        if (box) {
+            var cur = parseFloat(box.style.width) || box.offsetWidth || 0;
+            if (cur > 0) setFloatWidth(cur);
+        }
+    }
+
+    function resetVideoAspect() {
+        WT.videoAspect = 16 / 9;
+        var wrap = el('wtVideoWrap');
+        if (wrap && wrap.style) wrap.style.aspectRatio = '';
+    }
+
+    function floatMaxWidth() {
+        // 不设固定像素上限：以当前视频真实宽高比为准，让悬浮框加大到视口能容纳的最大无黑边尺寸。
+        var maxViewportW = Math.max(120, window.innerWidth - 20);
+        var box = el('watchMask');
+        if (!box) return maxViewportW;
+        var maxH = floatMaxHeight(box);
+        var controls = el('wtControls');
+        var controlsH = controls && controls.offsetHeight > 0 ? controls.offsetHeight : 32;
+        var side = el('wtSide');
+        var sideW = (side && !side.hidden && window.innerWidth > 760) ? (side.offsetWidth || 320) : 0;
+        // 根高 = 视频高 + 控制条高 + 上下内边距/间距/边框(22)；根宽 = 视频宽 + 侧栏宽 + 左右内边距/边框(16)。
+        var maxVideoH = Math.max(90, maxH - controlsH - 22);
+        var byHeight = maxVideoH * activeVideoAspect() + sideW + 16;
+        return Math.max(120, Math.min(maxViewportW, byHeight));
+    }
+
+    function floatMaxHeight(box) {
+        var top = 68;
+        if (box && box.style && box.style.top) {
+            var parsedTop = parseFloat(box.style.top);
+            if (isFinite(parsedTop)) top = Math.max(0, parsedTop);
+        }
+        return Math.max(180, window.innerHeight - top - 14);
+    }
+
+    /** 只设置悬浮框宽度；高度由视频真实宽高比 + 下方控制条自动撑开，保证视频画面按比例放大且无额外黑边。 */
     function setFloatWidth(width) {
         var box = el('watchMask');
         if (!box) return;
         var w = Number(width);
         if (!isFinite(w) || w <= 0) return;
-        w = Math.max(FLOAT_MIN_W, Math.min(floatMaxWidth(), w));
-        box.style.width = Math.round(w) + 'px';
+        var maxW = floatMaxWidth();
+        var minW = Math.min(FLOAT_MIN_W, maxW);
+        box.style.width = Math.round(Math.max(minW, Math.min(maxW, w))) + 'px';
+        box.style.height = '';
         if (box.style.left) {
             setFloatPos(parseFloat(box.style.left) || 0, parseFloat(box.style.top) || 0);
         }
+    }
+
+    function setFloatSize(width) {
+        setFloatWidth(width);
     }
 
     function restoreFloatSize() {
@@ -452,7 +575,16 @@
         grip.addEventListener('pointerdown', function (ev) {
             if (ev.button !== undefined && ev.button !== 0) return;
             var rect = box.getBoundingClientRect();
-            rz = { w: rect.width || 440, h: rect.height || 300, x: ev.clientX, y: ev.clientY };
+            var wrap = el('wtVideoWrap');
+            var wrapRect = wrap && wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : null;
+            var startW = rect.width || 760;
+            rz = {
+                w: startW,
+                h: rect.height || 300,
+                vw: (wrapRect && wrapRect.width) || Math.max(120, startW - 336),
+                x: ev.clientX,
+                y: ev.clientY
+            };
             try { grip.setPointerCapture(ev.pointerId); } catch (e) { /* 忽略 */ }
             box.classList.add('wt-resizing');
             if (ev.preventDefault) ev.preventDefault();
@@ -460,13 +592,14 @@
         });
         grip.addEventListener('pointermove', function (ev) {
             if (!rz) return;
-            var dx = ev.clientX - rz.x;
-            var dy = ev.clientY - rz.y;
-            var sx = (rz.w + dx) / rz.w;
-            var sy = (rz.h + dy) / rz.h;
+            // 以视频画面真实宽高比为基准：拖动时只按比例设定视频显示宽度，悬浮框高度随视频比例
+            // 与下方控制条自动变化，因此不会出现宽度/高度失配导致的上下或左右黑框。
+            var sx = (rz.w + (ev.clientX - rz.x)) / rz.w;
+            var sy = (rz.h + (ev.clientY - rz.y)) / rz.h;
             var scale = Math.abs(sx - 1) >= Math.abs(sy - 1) ? sx : sy;
-            scale = Math.max(0.1, scale);
-            setFloatWidth(rz.w * scale);
+            if (!isFinite(scale) || scale <= 0.05) scale = 0.05;
+            var targetVideoW = rz.vw * scale;
+            setFloatWidth(rz.w + (targetVideoW - rz.vw));
         });
         function finishResize(ev) {
             if (!rz) return;
@@ -512,12 +645,76 @@
         handle.addEventListener('pointercancel', finishDrag);
         window.addEventListener('resize', function () {
             if (!WT.modalOpen) return;
-            if (box.style.width) setFloatWidth(parseFloat(box.style.width) || 0);
+            if (box.style.width) setFloatWidth(parseFloat(box.style.width) || box.offsetWidth || 760);
             if (!box.style.left) return;
             var rect = box.getBoundingClientRect();
             setFloatPos(rect.left, rect.top);
         });
     }
+
+    // ---------------- 全屏布局：右侧栏 / 折叠区开关（只影响布局，不碰播放器） ----------------
+
+    function loadWatchUiPrefs() {
+        try { WT.sideOpen = localStorage.getItem(WT_KEY_SIDE) !== '0'; } catch (e) { WT.sideOpen = true; }
+        try { WT.playlistOpen = localStorage.getItem(WT_KEY_PLAYLIST_OPEN) !== '0'; } catch (e) { WT.playlistOpen = true; }
+        try { WT.favOpen = localStorage.getItem(WT_KEY_FAVORITES_OPEN) !== '0'; } catch (e) { WT.favOpen = true; }
+    }
+
+    function applySidebarUi() {
+        var mask = el('watchMask');
+        var side = el('wtSide');
+        var expand = el('wtSideExpand');
+        var open = WT.sideOpen !== false;
+        if (side) side.hidden = !open;
+        if (expand) expand.hidden = open;
+        if (mask && mask.classList) mask.classList.toggle('wt-side-closed', !open);
+    }
+
+    function setSideOpen(open) {
+        WT.sideOpen = !!open;
+        try { localStorage.setItem(WT_KEY_SIDE, WT.sideOpen ? '1' : '0'); } catch (e) { /* 忽略 */ }
+        applySidebarUi();
+    }
+
+    function applyPlaylistOpenUi() {
+        var body = el('wtPlaylistBody');
+        var btn = el('wtPlaylistCollapse');
+        var arrow = el('wtPlaylistArrow');
+        var open = WT.playlistOpen !== false;
+        if (body) body.hidden = !open;
+        if (btn) {
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            btn.title = open ? '收起播放列表' : '展开播放列表';
+        }
+        if (arrow) arrow.textContent = open ? '▾' : '▸';
+    }
+
+    function setPlaylistOpen(open) {
+        WT.playlistOpen = !!open;
+        try { localStorage.setItem(WT_KEY_PLAYLIST_OPEN, WT.playlistOpen ? '1' : '0'); } catch (e) { /* 忽略 */ }
+        applyPlaylistOpenUi();
+    }
+
+    function applyFavOpenUi() {
+        var body = el('wtFavBody');
+        var btn = el('wtFavCollapse');
+        var arrow = el('wtFavArrow');
+        var open = WT.favOpen !== false;
+        if (body) body.hidden = !open;
+        if (btn) {
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            btn.title = open ? '收起收藏' : '展开收藏';
+        }
+        if (arrow) arrow.textContent = open ? '▾' : '▸';
+    }
+
+    function setFavOpen(open) {
+        WT.favOpen = !!open;
+        try { localStorage.setItem(WT_KEY_FAVORITES_OPEN, WT.favOpen ? '1' : '0'); } catch (e) { /* 忽略 */ }
+        applyFavOpenUi();
+    }
+
+    // ---------------- 点播小框 ----------------
 
     function setPickOpen(open) {
         var box = el('wtPickBox');
@@ -1158,6 +1355,11 @@
         stopSyncTimers();
         closeStream();
         stopMedia();
+        destroyAllPreloads();
+        WT.preloadDone = new Set();
+        clearPendingNext();
+        WT.pendingHardAlign = false;
+        resetPlaylistUiState();
         WT.roomId = ''; WT.memberId = ''; WT.memberKey = ''; WT.hostToken = '';
         WT.isHost = false; WT.state = null; WT.roomState = null; WT.prevVersion = 0; WT.initialStateApplied = false; WT.syncOffline = false; WT.offlinePending = false; WT.members = []; WT.chat = [];
         WT.loadedKey = ''; WT.media = null; WT.loadSeq++;
@@ -1167,6 +1369,7 @@
         WT.dmItems = []; WT.dmLayout = []; WT.dmLayoutKey = ''; WT.dmCid = 0; WT.dmStatus = 'idle'; WT.dmError = '';
         clearDanmakuCanvas();
         syncDanmakuForVideo();
+        resetVideoAspect();
         if (el('wtRoomPanel')) el('wtRoomPanel').hidden = true;
         updateRoomUi();
         if (roomId && memberId) {
@@ -1203,6 +1406,11 @@
             updateRoomUi();
             return;
         }
+        destroyAllPreloads();
+        WT.preloadDone = new Set();
+        clearPendingNext();
+        WT.pendingHardAlign = false;
+        resetPlaylistUiState();
         WT.state = null; WT.roomState = null; WT.prevVersion = 0; WT.initialStateApplied = false; WT.syncOffline = false; WT.offlinePending = false; WT.members = []; WT.chat = [];
         WT.loadedKey = ''; WT.media = null; WT.offsetSamples = []; WT.offset = 0; WT.pingBusy = false; WT.clockEpoch++;
         WT.retryKey = ''; WT.stage = '空闲';
@@ -1352,6 +1560,9 @@
                 WT.members = list;
                 syncHostFromMembers();
                 updateBadges();
+                updateControlsEnabled();
+                renderPlaylist();
+                refreshPreloads();
             }
         });
         es.addEventListener('chat-log', function (ev) {
@@ -1544,6 +1755,9 @@
     function updateRoomUi() {
         updateLockUi();
         renderMembersPanel();
+        renderPlaylist();
+        refreshPreloads();
+        renderFavorites();
         var setup = el('wtSetup');
         if (setup) setup.hidden = !!WT.roomId;
         var panel = el('wtRoomPanel');
@@ -1576,14 +1790,23 @@
     function updateControlsEnabled() {
         var can = canControl();
         var hasVideo = !!(WT.state && WT.state.video);
-        if (el('wtSourceInput')) el('wtSourceInput').disabled = !can;
+        // 输入框对所有房间成员可编辑（可用来解析并加入本地收藏）；真正换片仍只由可控成员执行。
+        if (el('wtSourceInput')) el('wtSourceInput').disabled = false;
         if (el('wtLoadSource')) el('wtLoadSource').disabled = !can || !!(el('wtLoadSource').dataset.busy);
+        var addBtn = el('wtAddPlaylist');
+        if (addBtn) {
+            addBtn.hidden = !WT.isHost;
+            addBtn.disabled = !WT.isHost || WT.playlistBusy || !WT.roomId;
+            addBtn.dataset.busy = WT.playlistBusy ? '1' : '';
+            addBtn.textContent = WT.playlistBusy ? '解析中…' : '＋ 加入播放列表';
+        }
         if (el('wtPlayBtn')) el('wtPlayBtn').disabled = !hasVideo;
         // 所有观看者都可以拖动自己的进度条（手动本地拖动；房主/可控成员仍提交房间状态）。
         if (el('wtSeek')) el('wtSeek').disabled = !hasVideo;
         if (el('wtBiliPart')) el('wtBiliPart').disabled = !can || !!WT.partBusy;
         updateSyncUi();
         updatePlayButtonLabel();
+        renderFavorites();
     }
 
     function updateSyncUi() {
@@ -1627,6 +1850,13 @@
             return;
         }
         var rs = WT.roomState;
+        if (WT.pendingNext) {
+            var pendingVideo = (WT.pendingNext && WT.pendingNext.video) || rs.video;
+            hint.textContent = '等待本机播完后切换';
+            hint.classList.add('wt-drift-off');
+            hint.title = '房主已切到下一项：' + ((pendingVideo && pendingVideo.title) || '新视频') + '；本机当前视频自然播完后自动切换并硬对齐';
+            return;
+        }
         if (!WT.state || !WT.state.video) {
             hint.textContent = WT.autoSync ? '等待对齐房主…' : '未同步到房主';
             hint.title = '点击「同步到房主」加载房主正在播放的视频';
@@ -1636,6 +1866,26 @@
             hint.textContent = '房主已换视频';
             hint.classList.add('wt-drift-off');
             hint.title = '房主当前播放：' + (rs.video.title || '另一视频') + '；点「同步到房主」切换并硬对齐';
+            return;
+        }
+        if (rs.ended === true) {
+            var endedLatched = !!(WT.endedKey && WT.media && WT.endedKey === WT.media.key);
+            var ev = el('wtVideo');
+            if (endedLatched || (ev && ev.ended)) {
+                hint.textContent = '已结束';
+                hint.classList.add('wt-drift-ok');
+                hint.title = '房主与本机均已播完当前视频';
+            } else {
+                hint.textContent = '房主已播完，本机继续播完';
+                hint.classList.add('wt-drift-off');
+                hint.title = '房主已播完当前视频；本机仍在播放最后一段，将在自然播完后显示已结束';
+            }
+            return;
+        }
+        if (WT.endedKey && WT.media && WT.endedKey === WT.media.key) {
+            hint.textContent = '本机已播完，等待房主';
+            hint.classList.add('wt-drift-off');
+            hint.title = '本机已播完当前视频，等待房主状态同步';
             return;
         }
         var v = el('wtVideo');
@@ -1698,7 +1948,7 @@
         var r = await wtPost('/api/watch/rooms/' + encodeURIComponent(WT.roomId) + '/state', body);
         // 本地缓存的 isHost 仍为 true 但 hostToken 已过期/丢失时，服务端会以 403「只有房主可以控制播放」拒绝。
         // 自动向同步服务重新认证一次身份；仍可控制则以新令牌重试原操作，否则把最新角色同步到界面。
-        if (!identityRetried && r && r.ok === false && /只有房主可以控制/.test(String(r.error || ''))) {
+        if (!identityRetried && r && r.ok === false && /只有房主可以/.test(String(r.error || ''))) {
             var recovered = await wtRefreshWatchIdentity();
             if (recovered && canControl()) return submitState(patch, true);
             if (recovered) {
@@ -1722,12 +1972,1213 @@
 
     function qualityPrefKey(bvid, cid) { return String(bvid) + ':' + String(cid || 0); }
 
+    // ---------------- 播放列表（房主管理 / 全员可见）与预加载 ----------------
+
+    function biliCanonicalUrl(video) {
+        if (!video) return '';
+        var bvid = String(video.bvid || '').trim();
+        if (!bvid) return '';
+        var page = Math.floor(Number(video.page) || 0);
+        if (page < 1 && video.url) {
+            try {
+                var u = new URL(String(video.url));
+                var p = parseInt(u.searchParams && u.searchParams.get('p'), 10);
+                if (isFinite(p) && p > 0) page = p;
+            } catch (e) { /* 忽略旧数据地址解析失败 */ }
+        }
+        if (page < 1) page = 1;
+        return 'https://www.bilibili.com/video/' + bvid + (page > 1 ? '?p=' + page : '');
+    }
+
+    function playlistTitleText(video) {
+        if (!video) return '未命名视频';
+        var title = String(video.title || '').trim();
+        if (title) return title;
+        if (video.kind === 'bilibili') return String(video.bvid || 'B 站视频');
+        if (video.kind === 'url') {
+            try {
+                var u = new URL(String(video.url || ''));
+                var tail = decodeURIComponent(u.pathname.split('/').pop() || '');
+                if (tail) return tail.slice(0, 120);
+            } catch (e) { /* 忽略 */ }
+            return String(video.url || '直链视频');
+        }
+        return '未命名视频';
+    }
+
+    function playlistUrlText(video) {
+        if (!video) return '';
+        if (video.kind === 'bilibili') return biliCanonicalUrl(video);
+        if (video.kind === 'url') return String(video.url || '');
+        return '';
+    }
+
+    function roomPlaylist() {
+        var rs = WT.roomState || WT.state;
+        return rs && Array.isArray(rs.playlist) ? rs.playlist.slice() : [];
+    }
+
+    function roomAutoNext() {
+        var rs = WT.roomState || WT.state;
+        return !!(rs && rs.autoNext === true);
+    }
+
+    function playlistKeysSig(list) {
+        var arr = Array.isArray(list) ? list : [];
+        var out = [];
+        for (var i = 0; i < arr.length; i++) out.push(mediaSourceKey(arr[i]));
+        return out.join('|');
+    }
+
+    /** 播放列表“下一项”规则：当前项在列表下标 i 时取 i+1（最后一项无下一项），不在列表中时取 playlist[0]。 */
+    function nextPlaylistItem(currentVideo) {
+        var list = roomPlaylist();
+        if (!list.length) return null;
+        var key = mediaSourceKey(currentVideo);
+        var idx = -1;
+        if (key) {
+            for (var i = 0; i < list.length; i++) {
+                if (mediaSourceKey(list[i]) === key) { idx = i; break; }
+            }
+        }
+        if (idx >= 0) return idx + 1 < list.length ? list[idx + 1] : null;
+        return list[0];
+    }
+
+    /** 与 loadSourceFromInput 共用的输入解析：B 站走 /api/watch/resolve 并写入解析缓存/分P缓存，直链校验 http(s)。 */
+    async function parseSourceInput(raw, opts) {
+        opts = opts || {};
+        raw = String(raw || '').trim();
+        if (!raw) { wtNotify('请先粘贴视频链接或 BV 号'); return null; }
+        if (raw.length > 2048) { wtNotify('链接过长'); return null; }
+        var video = null;
+        var isBili = /BV[0-9A-Za-z]{10}/.test(raw) || /bilibili\.com|b23\.tv|bili2233\.cn/i.test(raw);
+        if (isBili) {
+            var r = await wtPost('/api/watch/resolve', { url: raw });
+            if (!r || !r.ok) { wtNotify('B 站解析失败：' + ((r && r.error) || '未知错误'), 4200); return null; }
+            if (r.kind === 'bilibili') {
+                var pages = Array.isArray(r.pages) ? r.pages : [];
+                var matchedPage = null;
+                for (var i = 0; i < pages.length; i++) {
+                    var pg = pages[i] || {};
+                    if (Number(pg.cid) === Number(r.cid)) { matchedPage = pg; break; }
+                }
+                var pageNum = Math.floor(Number(r.page || (matchedPage && matchedPage.page) || 1) || 1);
+                if (pageNum < 1) pageNum = 1;
+                video = {
+                    kind: 'bilibili',
+                    bvid: r.bvid,
+                    cid: r.cid || 0,
+                    title: r.title || r.bvid,
+                    duration: Number(r.duration) || 0,
+                    page: pageNum
+                };
+                WT.resolveCache.set(qualityPrefKey(r.bvid, r.cid), { at: Date.now(), result: r });
+                rememberBiliPages(r);
+                if (opts.renderQuality === true) renderQualitySelect(r);
+            } else if (r.kind === 'url') {
+                video = { kind: 'url', url: r.url, title: r.title || '直链视频', duration: Number(r.duration) || 0 };
+            }
+        } else {
+            var u;
+            try { u = new URL(raw); } catch (e) { wtNotify('链接格式无效（仅支持 http/https 直链或 B 站链接/BV 号）'); return null; }
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') { wtNotify('仅支持 http/https 链接'); return null; }
+            if (u.username || u.password) { wtNotify('链接不能包含账号密码'); return null; }
+            var name = '';
+            try { name = decodeURIComponent((u.pathname.split('/').pop() || '')).slice(0, 120); } catch (e) { name = ''; }
+            video = { kind: 'url', url: u.href, title: name || '直链视频', duration: 0 };
+        }
+        if (!video) { wtNotify('未识别到可播放的视频链接'); return null; }
+        return video;
+    }
+
+    function finishPlaylistDrag() {
+        if (WT.playlistDragRow && WT.playlistDragRow.classList) {
+            try { WT.playlistDragRow.classList.remove('wt-pl-dragging'); } catch (e) { /* 忽略 */ }
+        }
+        if (WT.playlistDragOverEl && WT.playlistDragOverEl.classList) {
+            try { WT.playlistDragOverEl.classList.remove('wt-pl-dragover'); } catch (e) { /* 忽略 */ }
+        }
+        WT.playlistDragRow = null;
+        WT.playlistDragOverEl = null;
+        WT.playlistDragging = false;
+        WT.playlistDragFrom = -1;
+        WT.playlistDragList = null;
+        if (WT.playlistRenderDeferred) {
+            WT.playlistRenderDeferred = false;
+            renderPlaylist();
+        }
+    }
+
+    function renderPlaylist() {
+        var box = el('wtPlaylistBox');
+        var listEl = el('wtPlaylistList');
+        var countEl = el('wtPlaylistCount');
+        var emptyEl = el('wtPlaylistEmpty');
+        var hintEl = el('wtPlaylistHint');
+        var cb = el('wtAutoNext');
+        var cbLabel = el('wtAutoNextLabel');
+        var list = roomPlaylist();
+        var autoNext = roomAutoNext();
+        if (countEl) countEl.textContent = list.length + '/' + MAX_PLAYLIST;
+        if (cb) {
+            cb.checked = autoNext;
+            cb.disabled = !WT.isHost;
+            cb.title = WT.isHost ? '自然播完后自动播放列表下一项' : '仅房主可修改自动连播';
+        }
+        if (cbLabel) {
+            cbLabel.classList.toggle('wt-disabled', !WT.isHost);
+            cbLabel.title = WT.isHost
+                ? '自然播完后自动播放列表下一项（仅房主可修改）'
+                : '自动连播（仅房主可修改）';
+        }
+        if (emptyEl) emptyEl.hidden = list.length > 0;
+        if (hintEl) {
+            if (WT.isHost) {
+                hintEl.textContent = list.length
+                    ? '拖动左侧手柄排序；▶ 播放，✕ 移除；自动连播默认关闭。'
+                    : '在点播输入栏填写链接后点「＋ 加入播放列表」；自动连播默认关闭。';
+            } else if (list.length) {
+                hintEl.textContent = autoNext ? '自动连播已开启（仅房主可修改）。' : '仅房主可管理播放列表与自动连播。';
+            } else {
+                hintEl.textContent = '播放列表为空（仅房主可添加）。';
+            }
+        }
+        if (!box || !listEl) return;
+        if (WT.playlistDragging) { WT.playlistRenderDeferred = true; return; }
+        var currentVideo = (WT.state && WT.state.video) || (WT.media && WT.media.sourceVideo) || null;
+        var currentKey = mediaSourceKey(currentVideo);
+        var sigParts = [WT.isHost ? '1' : '0', autoNext ? '1' : '0', currentKey, String(list.length)];
+        for (var si = 0; si < list.length; si++) {
+            var itSig = list[si] || {};
+            var slotSig = WT.preloads.get(mediaSourceKey(itSig));
+            sigParts.push([
+                mediaSourceKey(itSig),
+                playlistTitleText(itSig),
+                playlistUrlText(itSig),
+                slotSig ? slotSig.status : '',
+                isFavoriteVideo(itSig) ? '1' : '0'
+            ].join('~'));
+        }
+        var sig = sigParts.join('|');
+        if (sig === WT.playlistSig) return;
+        WT.playlistSig = sig;
+        listEl.textContent = '';
+        for (var i = 0; i < list.length; i++) {
+            (function (item, idx) {
+                if (!item) return;
+                var key = mediaSourceKey(item);
+                var isCurrent = !!key && key === currentKey;
+                var row = document.createElement('div');
+                row.className = 'wt-pl-item' + (isCurrent ? ' wt-pl-current' : '');
+                row.setAttribute('data-index', String(idx));
+                row.setAttribute('data-key', key);
+                row.draggable = !!WT.isHost;
+                if (!WT.isHost) row.classList.add('wt-pl-readonly');
+
+                var handle = document.createElement('span');
+                handle.className = 'wt-pl-handle';
+                handle.textContent = '⠿';
+                handle.setAttribute('aria-hidden', 'true');
+                handle.title = WT.isHost ? '拖动排序' : '仅房主可拖动排序';
+                row.appendChild(handle);
+
+                var main = document.createElement('div');
+                main.className = 'wt-pl-main';
+                var titleRow = document.createElement('div');
+                titleRow.className = 'wt-pl-title-row';
+                var titleEl = document.createElement('span');
+                titleEl.className = 'wt-pl-title';
+                titleEl.textContent = playlistTitleText(item);
+                titleEl.title = titleEl.textContent;
+                titleRow.appendChild(titleEl);
+                if (isCurrent) {
+                    var curTag = document.createElement('span');
+                    curTag.className = 'wt-pl-badge';
+                    curTag.textContent = '播放中';
+                    titleRow.appendChild(curTag);
+                }
+                var slot = WT.preloads.get(key);
+                if (slot && slot.status) {
+                    var preEl = document.createElement('span');
+                    preEl.className = 'wt-pl-preload wt-pl-preload-' + slot.status;
+                    preEl.textContent = slot.status === 'loading' ? '加载中…'
+                        : (slot.status === 'ready' ? '已预加载' : (slot.status === 'error' ? '加载失败' : ''));
+                    if (preEl.textContent) titleRow.appendChild(preEl);
+                }
+                main.appendChild(titleRow);
+                var urlEl = document.createElement('div');
+                urlEl.className = 'wt-pl-url';
+                urlEl.textContent = playlistUrlText(item);
+                urlEl.title = urlEl.textContent;
+                main.appendChild(urlEl);
+                row.appendChild(main);
+
+                var actions = document.createElement('div');
+                actions.className = 'wt-pl-actions';
+                var faved = isFavoriteVideo(item);
+                var favBtn = document.createElement('button');
+                favBtn.type = 'button';
+                favBtn.className = 'wt-pl-fav';
+                favBtn.textContent = faved ? '★' : '☆';
+                favBtn.title = faved ? '已收藏到本机（点击不会重复添加）' : '收藏到本机';
+                favBtn.setAttribute('aria-pressed', faved ? 'true' : 'false');
+                favBtn.addEventListener('click', function (ev) {
+                    if (ev && ev.preventDefault) ev.preventDefault();
+                    if (ev && ev.stopPropagation) ev.stopPropagation();
+                    addFavorite(item);
+                });
+                actions.appendChild(favBtn);
+                if (WT.isHost) {
+                    var playBtn = document.createElement('button');
+                    playBtn.type = 'button';
+                    playBtn.className = 'wt-pl-play';
+                    playBtn.textContent = '▶';
+                    playBtn.title = '播放此视频';
+                    playBtn.addEventListener('click', function (ev) {
+                        if (ev && ev.preventDefault) ev.preventDefault();
+                        if (ev && ev.stopPropagation) ev.stopPropagation();
+                        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+                        playPlaylistItem(item);
+                    });
+                    actions.appendChild(playBtn);
+                    var delBtn = document.createElement('button');
+                    delBtn.type = 'button';
+                    delBtn.className = 'wt-pl-remove';
+                    delBtn.textContent = '✕';
+                    delBtn.title = '从列表移除';
+                    delBtn.addEventListener('click', function (ev) {
+                        if (ev && ev.preventDefault) ev.preventDefault();
+                        if (ev && ev.stopPropagation) ev.stopPropagation();
+                        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+                        removePlaylistItem(idx);
+                    });
+                    actions.appendChild(delBtn);
+                }
+                row.appendChild(actions);
+
+                if (WT.isHost) {
+                    row.addEventListener('dragstart', function (ev) {
+                        if (!WT.isHost) { if (ev && ev.preventDefault) ev.preventDefault(); return; }
+                        WT.playlistDragging = true;
+                        WT.playlistDragFrom = idx;
+                        WT.playlistDragList = roomPlaylist();
+                        WT.playlistDragRow = row;
+                        try { row.classList.add('wt-pl-dragging'); } catch (e) { /* 忽略 */ }
+                        try {
+                            if (ev && ev.dataTransfer) {
+                                ev.dataTransfer.effectAllowed = 'move';
+                                if (ev.dataTransfer.setData) ev.dataTransfer.setData('text/plain', String(idx));
+                            }
+                        } catch (e) { /* 忽略 */ }
+                    });
+                    row.addEventListener('dragover', function (ev) {
+                        if (!WT.isHost || !WT.playlistDragging || WT.playlistDragFrom < 0) return;
+                        if (ev && ev.preventDefault) ev.preventDefault();
+                        try { if (ev && ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'; } catch (e) { /* 忽略 */ }
+                        if (WT.playlistDragOverEl && WT.playlistDragOverEl !== row && WT.playlistDragOverEl.classList) {
+                            try { WT.playlistDragOverEl.classList.remove('wt-pl-dragover'); } catch (e) { /* 忽略 */ }
+                        }
+                        WT.playlistDragOverEl = row;
+                        try { row.classList.add('wt-pl-dragover'); } catch (e) { /* 忽略 */ }
+                    });
+                    row.addEventListener('dragleave', function () {
+                        if (WT.playlistDragOverEl === row) {
+                            try { row.classList.remove('wt-pl-dragover'); } catch (e) { /* 忽略 */ }
+                            WT.playlistDragOverEl = null;
+                        }
+                    });
+                    row.addEventListener('drop', function (ev) {
+                        if (!WT.isHost) return;
+                        if (ev && ev.preventDefault) ev.preventDefault();
+                        if (ev && ev.stopPropagation) ev.stopPropagation();
+                        var from = WT.playlistDragFrom;
+                        var dragList = Array.isArray(WT.playlistDragList) ? WT.playlistDragList.slice() : roomPlaylist();
+                        finishPlaylistDrag();
+                        if (from < 0 || from === idx || from >= dragList.length || idx >= dragList.length) {
+                            renderPlaylist();
+                            return;
+                        }
+                        var moved = dragList.splice(from, 1)[0];
+                        dragList.splice(idx, 0, moved);
+                        submitPlaylistChange({ playlist: dragList }, { failMsg: '播放列表排序同步失败，已恢复原顺序' });
+                    });
+                    row.addEventListener('dragend', function () { finishPlaylistDrag(); });
+                }
+                listEl.appendChild(row);
+            })(list[i], i);
+        }
+    }
+
+    async function submitPlaylistChange(patch, opts) {
+        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return false; }
+        if (!WT.roomId) return false;
+        opts = opts || {};
+        var base = WT.roomState || WT.state || {};
+        var prevPlaylist = Array.isArray(base.playlist) ? base.playlist.slice() : [];
+        var prevAutoNext = !!base.autoNext;
+        var nextPlaylist = patch.playlist !== undefined ? patch.playlist.slice() : prevPlaylist.slice();
+        var nextAutoNext = patch.autoNext !== undefined ? !!patch.autoNext : prevAutoNext;
+        WT.roomState = Object.assign({}, WT.roomState || base, { playlist: nextPlaylist, autoNext: nextAutoNext });
+        if (WT.state) WT.state = Object.assign({}, WT.state, { playlist: nextPlaylist, autoNext: nextAutoNext });
+        renderPlaylist();
+        refreshPreloads();
+        updateControlsEnabled();
+        updateDriftHint();
+        var sentPatch = Object.assign({}, patch);
+        if (sentPatch.playlist !== undefined) sentPatch.playlist = nextPlaylist;
+        if (sentPatch.autoNext !== undefined) sentPatch.autoNext = nextAutoNext;
+        var ok = await submitState(sentPatch);
+        if (!ok) {
+            var cur = WT.roomState || WT.state || {};
+            var stillSame = true;
+            if (patch.playlist !== undefined && playlistKeysSig(cur.playlist) !== playlistKeysSig(nextPlaylist)) stillSame = false;
+            if (patch.autoNext !== undefined && !!cur.autoNext !== nextAutoNext) stillSame = false;
+            if (stillSame) {
+                if (WT.roomState) WT.roomState = Object.assign({}, WT.roomState, { playlist: prevPlaylist.slice(), autoNext: prevAutoNext });
+                if (WT.state) WT.state = Object.assign({}, WT.state, { playlist: prevPlaylist.slice(), autoNext: prevAutoNext });
+            }
+            renderPlaylist();
+            refreshPreloads();
+            updateControlsEnabled();
+            updateDriftHint();
+            wtNotify(opts.failMsg || '播放列表同步失败，已恢复原状', 3200);
+            return false;
+        }
+        renderPlaylist();
+        refreshPreloads();
+        updateControlsEnabled();
+        updateDriftHint();
+        return true;
+    }
+
+    async function addInputToPlaylist() {
+        var inp = el('wtSourceInput');
+        var btn = el('wtAddPlaylist');
+        if (!inp) return;
+        var raw = inp.value.trim();
+        if (!raw) { wtNotify('请先粘贴视频链接或 BV 号'); return; }
+        if (!WT.roomId) { wtNotify('请先创建或加入房间'); return; }
+        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+        if (WT.playlistBusy) return;
+        if (raw.length > 2048) { wtNotify('链接过长'); return; }
+        WT.playlistBusy = true;
+        if (btn) { btn.disabled = true; btn.dataset.busy = '1'; btn.textContent = '解析中…'; }
+        updateControlsEnabled();
+        try {
+            var video = await parseSourceInput(raw, { renderQuality: false });
+            if (!video) return;
+            if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+            var list = roomPlaylist();
+            if (list.length >= MAX_PLAYLIST) { wtNotify('播放列表已达上限（' + MAX_PLAYLIST + ' 项）', 3200); return; }
+            var key = mediaSourceKey(video);
+            for (var i = 0; i < list.length; i++) {
+                if (mediaSourceKey(list[i]) === key) {
+                    wtNotify('播放列表中已存在同源同分P的视频，未重复添加', 3200);
+                    return;
+                }
+            }
+            list.push(video);
+            var ok = await submitPlaylistChange({ playlist: list });
+            if (ok) {
+                inp.dataset.dirty = '';
+                wtNotify('已加入播放列表：' + playlistTitleText(video), 2600);
+            }
+        } finally {
+            WT.playlistBusy = false;
+            if (btn) { btn.disabled = false; btn.dataset.busy = ''; btn.textContent = '＋ 加入播放列表'; }
+            updateControlsEnabled();
+        }
+    }
+
+    async function playPlaylistItem(item) {
+        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+        if (!WT.roomId || !item) return;
+        var ok = await submitState({ video: item, position: 0, paused: false, rate: 1 });
+        if (ok) wtNotify('已播放：' + playlistTitleText(item), 2200);
+    }
+
+    async function removePlaylistItem(index) {
+        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+        var list = roomPlaylist();
+        if (index < 0 || index >= list.length) return;
+        list.splice(index, 1);
+        await submitPlaylistChange({ playlist: list }, { failMsg: '移除播放列表项失败，已恢复原列表' });
+    }
+
+    // ---------------- 本地收藏（仅 localStorage，不进入房间状态） ----------------
+
+    function cleanFavoriteTitle(value) {
+        return String(value == null ? '' : value)
+            .replace(/[\u0000-\u001f\u007f]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, FAVORITE_TITLE_MAX);
+    }
+
+    function normalizeFavoriteDuration(value) {
+        var n = Number(value);
+        if (!isFinite(n) || n < 0) return 0;
+        return Math.min(n, 24 * 60 * 60);
+    }
+
+    function favoriteBiliPage(raw) {
+        var n = Math.floor(Number(raw && raw.page));
+        if (isFinite(n) && n >= 1) return n;
+        if (raw && raw.url) {
+            try {
+                var u = new URL(String(raw.url));
+                var p = parseInt(u.searchParams && u.searchParams.get('p'), 10);
+                if (isFinite(p) && p >= 1) return Math.floor(p);
+            } catch (e) { /* 忽略无效 url，回退 p=1 */ }
+        }
+        return 1;
+    }
+
+    function normalizeFavoriteEntry(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        var kind = raw.kind === 'bilibili' ? 'bilibili' : (raw.kind === 'url' ? 'url' : '');
+        if (!kind) return null;
+        var savedAt = Number(raw.savedAt);
+        if (!isFinite(savedAt) || savedAt <= 0) savedAt = 0;
+        else savedAt = Math.floor(savedAt);
+        var duration = normalizeFavoriteDuration(raw.duration);
+        if (kind === 'url') {
+            var rawUrl = String(raw.url == null ? '' : raw.url).trim();
+            if (!rawUrl || rawUrl.length > FAVORITE_URL_MAX) return null;
+            var u;
+            try { u = new URL(rawUrl); } catch (e) { return null; }
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+            if (u.username || u.password) return null;
+            var href = u.href;
+            if (!href || href.length > FAVORITE_URL_MAX) return null;
+            var tail = '';
+            try { tail = decodeURIComponent((u.pathname.split('/').pop() || '')).slice(0, FAVORITE_TITLE_MAX); } catch (e) { tail = ''; }
+            var title = cleanFavoriteTitle(raw.title) || cleanFavoriteTitle(tail) || '直链视频';
+            return { kind: 'url', url: href, title: title, duration: duration, savedAt: savedAt };
+        }
+        var bvid = String(raw.bvid == null ? '' : raw.bvid).trim();
+        if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) return null;
+        var cidNum = Number(raw.cid);
+        var cid = isFinite(cidNum) && cidNum > 0 ? Math.floor(cidNum) : 0;
+        var page = favoriteBiliPage(raw);
+        var btitle = cleanFavoriteTitle(raw.title) || bvid;
+        return {
+            kind: 'bilibili',
+            bvid: bvid,
+            cid: cid,
+            title: btitle,
+            duration: duration,
+            page: page,
+            url: biliCanonicalUrl({ bvid: bvid, page: page }),
+            savedAt: savedAt
+        };
+    }
+
+    function normalizeFavoritesList(list) {
+        if (!Array.isArray(list)) return [];
+        var valid = [];
+        for (var i = 0; i < list.length; i++) {
+            var entry = normalizeFavoriteEntry(list[i]);
+            if (entry) valid.push({ entry: entry, idx: i });
+        }
+        valid.sort(function (a, b) {
+            if (b.entry.savedAt !== a.entry.savedAt) return b.entry.savedAt - a.entry.savedAt;
+            return a.idx - b.idx;
+        });
+        var out = [];
+        var seen = {};
+        for (var j = 0; j < valid.length; j++) {
+            var it = valid[j].entry;
+            var key = mediaSourceKey(it);
+            if (!key || Object.prototype.hasOwnProperty.call(seen, key)) continue;
+            seen[key] = true;
+            out.push(it);
+            if (out.length >= MAX_FAVORITES) break;
+        }
+        return out;
+    }
+
+    /** 仅在 init() 中读取并规范化本地收藏；坏 JSON / 非数组回退为空数组。 */
+    function loadFavorites() {
+        WT.favorites = [];
+        WT.favSig = '';
+        try {
+            var raw = localStorage.getItem(WT_KEY_FAVORITES);
+            if (!raw) return;
+            var parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return;
+            WT.favorites = normalizeFavoritesList(parsed);
+        } catch (e) {
+            WT.favorites = [];
+        }
+    }
+
+    function saveFavorites() {
+        try { localStorage.setItem(WT_KEY_FAVORITES, JSON.stringify(WT.favorites)); } catch (e) { /* 本地存储不可用时仅本次页面生效 */ }
+    }
+
+    function isFavoriteVideo(video) {
+        if (!video) return false;
+        var key = mediaSourceKey(video);
+        if (!key) return false;
+        for (var i = 0; i < WT.favorites.length; i++) {
+            if (mediaSourceKey(WT.favorites[i]) === key) return true;
+        }
+        return false;
+    }
+
+    function favoriteToVideo(fav) {
+        if (!fav) return null;
+        if (fav.kind === 'bilibili') {
+            return {
+                kind: 'bilibili',
+                bvid: fav.bvid,
+                cid: fav.cid || 0,
+                title: fav.title || fav.bvid,
+                duration: fav.duration || 0,
+                page: fav.page || 1,
+                url: fav.url || biliCanonicalUrl(fav)
+            };
+        }
+        if (fav.kind === 'url') {
+            return { kind: 'url', url: fav.url, title: fav.title || '直链视频', duration: fav.duration || 0 };
+        }
+        return null;
+    }
+
+    function invalidateFavoriteUi() {
+        WT.favSig = '';
+        WT.playlistSig = '';
+        renderFavorites();
+        renderPlaylist();
+    }
+
+    function removeFavoriteAt(index) {
+        if (index < 0 || index >= WT.favorites.length) return;
+        var removed = WT.favorites.splice(index, 1)[0];
+        saveFavorites();
+        invalidateFavoriteUi();
+        if (removed) wtNotify('已删除本地收藏：' + removed.title, 2000);
+    }
+
+    function addFavorite(video) {
+        if (!video) { wtNotify('当前没有可收藏的视频', 2400); return false; }
+        var entry = normalizeFavoriteEntry({
+            kind: video.kind,
+            url: video.url,
+            bvid: video.bvid,
+            cid: video.cid,
+            title: video.title,
+            duration: video.duration,
+            page: video.page,
+            savedAt: Date.now()
+        });
+        if (!entry) { wtNotify('无法收藏：视频信息无效', 2600); return false; }
+        var key = mediaSourceKey(entry);
+        for (var i = 0; i < WT.favorites.length; i++) {
+            if (mediaSourceKey(WT.favorites[i]) === key) {
+                wtNotify('该视频已在本地收藏中', 2400);
+                return false;
+            }
+        }
+        if (WT.favorites.length >= MAX_FAVORITES) {
+            wtNotify('本地收藏已达上限（' + MAX_FAVORITES + ' 项）', 3000);
+            return false;
+        }
+        WT.favorites.unshift(entry);
+        if (WT.favorites.length > MAX_FAVORITES) WT.favorites = WT.favorites.slice(0, MAX_FAVORITES);
+        saveFavorites();
+        invalidateFavoriteUi();
+        wtNotify('已收藏到本机：' + entry.title, 2400);
+        return true;
+    }
+
+    function collectCurrentFavorite() {
+        var video = WT.state && WT.state.video ? WT.state.video : null;
+        if (!video) { wtNotify('当前没有正在播放的视频', 2400); return false; }
+        return addFavorite(video);
+    }
+
+    async function addLinkFavorite() {
+        if (WT.favLinkBusy) return false;
+        var inp = el('wtSourceInput');
+        var raw = inp ? String(inp.value || '').trim() : '';
+        WT.favLinkBusy = true;
+        updateFavLinkBusyUi();
+        try {
+            var video = await parseSourceInput(raw, { renderQuality: false });
+            if (!video) return false;
+            return addFavorite(video);
+        } finally {
+            WT.favLinkBusy = false;
+            updateFavLinkBusyUi();
+        }
+    }
+
+    async function playFavoriteItem(fav) {
+        if (!WT.isHost) { wtNotify('只有房主可以控制播放', 3000); return false; }
+        if (!WT.roomId || !fav) return false;
+        var video = favoriteToVideo(fav);
+        if (!video) return false;
+        var ok = await submitState({ video: video, position: 0, paused: false, rate: 1 });
+        if (ok) wtNotify('已播放：' + playlistTitleText(video), 2200);
+        return ok;
+    }
+
+    async function addFavoriteToPlaylist(fav) {
+        if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return false; }
+        if (!WT.roomId || !fav) return false;
+        var video = favoriteToVideo(fav);
+        if (!video) return false;
+        var list = roomPlaylist();
+        if (list.length >= MAX_PLAYLIST) { wtNotify('播放列表已达上限（' + MAX_PLAYLIST + ' 项）', 3200); return false; }
+        var key = mediaSourceKey(video);
+        for (var i = 0; i < list.length; i++) {
+            if (mediaSourceKey(list[i]) === key) {
+                wtNotify('播放列表中已存在同源同分P的视频，未重复添加', 3200);
+                return false;
+            }
+        }
+        list.push(video);
+        var ok = await submitPlaylistChange({ playlist: list });
+        if (ok) wtNotify('已加入播放列表：' + playlistTitleText(video), 2600);
+        return ok;
+    }
+
+    function updateFavLinkBusyUi() {
+        var btn = el('wtFavLink');
+        if (!btn) return;
+        btn.disabled = !!WT.favLinkBusy;
+        btn.dataset.busy = WT.favLinkBusy ? '1' : '';
+        btn.textContent = WT.favLinkBusy ? '解析中…' : '☆ 收藏链接';
+        btn.title = WT.favLinkBusy ? '正在解析输入框中的链接' : '把输入框中的视频收藏到本机（所有成员可用）';
+    }
+
+    function favoritesSignature(curVideo, curFav) {
+        var parts = [
+            WT.isHost ? '1' : '0',
+            WT.roomId ? '1' : '0',
+            mediaSourceKey(curVideo),
+            curFav ? '1' : '0'
+        ];
+        for (var i = 0; i < WT.favorites.length; i++) {
+            var f = WT.favorites[i] || {};
+            parts.push([
+                f.kind || '',
+                f.url || '',
+                f.title || '',
+                String(f.duration || 0),
+                String(f.savedAt || 0),
+                f.bvid || '',
+                String(f.cid || 0),
+                String(f.page || 1)
+            ].join('~'));
+        }
+        return parts.join('|');
+    }
+
+    function renderFavorites(force) {
+        var box = el('wtFavBox');
+        var listEl = el('wtFavList');
+        if (!box || !listEl) return;
+        var countEl = el('wtFavCount');
+        var emptyEl = el('wtFavEmpty');
+        var hintEl = el('wtFavHint');
+        var curBtn = el('wtFavCurrent');
+        var curVideo = (WT.state && WT.state.video) ? WT.state.video : null;
+        var curFav = !!curVideo && isFavoriteVideo(curVideo);
+        var sig = favoritesSignature(curVideo, curFav);
+        if (!force && sig === WT.favSig) return;
+        WT.favSig = sig;
+        if (countEl) countEl.textContent = WT.favorites.length + '/' + MAX_FAVORITES;
+        if (emptyEl) emptyEl.hidden = WT.favorites.length > 0;
+        if (hintEl) {
+            hintEl.textContent = WT.isHost
+                ? '收藏仅保存在本机浏览器；▶ 播放，＋ 加入播放列表，✕ 删除。'
+                : '收藏仅保存在本机浏览器；仅房主可播放或加入播放列表。';
+        }
+        if (curBtn) {
+            curBtn.disabled = !curVideo;
+            curBtn.textContent = curFav ? '★ 已收藏当前' : '☆ 收藏当前';
+            curBtn.title = !curVideo
+                ? '当前没有播放中的视频'
+                : (curFav ? '当前视频已在本地收藏中' : '收藏当前播放视频（仅保存在本机浏览器）');
+        }
+        updateFavLinkBusyUi();
+        listEl.textContent = '';
+        for (var i = 0; i < WT.favorites.length; i++) {
+            (function (fav, idx) {
+                if (!fav) return;
+                var key = mediaSourceKey(fav);
+                var row = document.createElement('div');
+                row.className = 'wt-fav-item';
+                row.setAttribute('data-index', String(idx));
+                row.setAttribute('data-key', key);
+
+                var main = document.createElement('div');
+                main.className = 'wt-fav-main';
+                var titleRow = document.createElement('div');
+                titleRow.className = 'wt-fav-title-row';
+                var titleEl = document.createElement('span');
+                titleEl.className = 'wt-fav-title';
+                titleEl.textContent = playlistTitleText(fav);
+                titleEl.title = titleEl.textContent;
+                titleRow.appendChild(titleEl);
+                if (Number(fav.duration) > 0) {
+                    var durEl = document.createElement('span');
+                    durEl.className = 'wt-fav-duration';
+                    durEl.textContent = fmtTime(fav.duration);
+                    titleRow.appendChild(durEl);
+                }
+                main.appendChild(titleRow);
+                var urlEl = document.createElement('div');
+                urlEl.className = 'wt-fav-url';
+                urlEl.textContent = fav.url || playlistUrlText(fav);
+                urlEl.title = urlEl.textContent;
+                main.appendChild(urlEl);
+                row.appendChild(main);
+
+                var actions = document.createElement('div');
+                actions.className = 'wt-fav-actions';
+                var playBtn = document.createElement('button');
+                playBtn.type = 'button';
+                playBtn.className = 'wt-fav-play';
+                playBtn.textContent = '▶';
+                playBtn.disabled = !WT.isHost;
+                playBtn.title = WT.isHost ? '播放此收藏视频' : '仅房主可播放';
+                playBtn.addEventListener('click', function (ev) {
+                    if (ev && ev.preventDefault) ev.preventDefault();
+                    if (ev && ev.stopPropagation) ev.stopPropagation();
+                    if (!WT.isHost) { wtNotify('只有房主可以控制播放', 3000); return; }
+                    playFavoriteItem(fav);
+                });
+                actions.appendChild(playBtn);
+
+                var addBtn = document.createElement('button');
+                addBtn.type = 'button';
+                addBtn.className = 'wt-fav-add';
+                addBtn.textContent = '＋';
+                addBtn.disabled = !WT.isHost;
+                addBtn.title = WT.isHost ? '加入播放列表' : '仅房主可加入播放列表';
+                addBtn.addEventListener('click', function (ev) {
+                    if (ev && ev.preventDefault) ev.preventDefault();
+                    if (ev && ev.stopPropagation) ev.stopPropagation();
+                    if (!WT.isHost) { wtNotify('只有房主可以管理播放列表和自动连播', 3000); return; }
+                    addFavoriteToPlaylist(fav);
+                });
+                actions.appendChild(addBtn);
+
+                var delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'wt-fav-remove';
+                delBtn.textContent = '✕';
+                delBtn.title = '删除本地收藏';
+                delBtn.addEventListener('click', function (ev) {
+                    if (ev && ev.preventDefault) ev.preventDefault();
+                    if (ev && ev.stopPropagation) ev.stopPropagation();
+                    removeFavoriteAt(idx);
+                });
+                actions.appendChild(delBtn);
+                row.appendChild(actions);
+                listEl.appendChild(row);
+            })(WT.favorites[i], i);
+        }
+    }
+
+    function ensurePreloadHost() {
+        var host = el('wtPreloadHost');
+        if (host) return host;
+        var wrap = el('wtVideoWrap');
+        if (!wrap) return null;
+        host = document.createElement('div');
+        host.id = 'wtPreloadHost';
+        host.className = 'wt-preload-host';
+        host.setAttribute('aria-hidden', 'true');
+        wrap.appendChild(host);
+        return host;
+    }
+
+    function destroyPreloadSlot(key) {
+        var slot = WT.preloads.get(key);
+        if (!slot) return;
+        WT.preloads.delete(key);
+        slot.dead = true;
+        slot.attempt = (slot.attempt || 0) + 1;
+        if (slot.msePlayer) {
+            try { slot.msePlayer.destroy(); } catch (e) { /* 忽略 */ }
+            slot.msePlayer = null;
+        }
+        slot.mseState = null;
+        var mediaEl = slot.media;
+        if (mediaEl) {
+            try { mediaEl.pause(); } catch (e) { /* 忽略 */ }
+            try { mediaEl.removeAttribute('src'); } catch (e) { /* 忽略 */ }
+            try { mediaEl.load(); } catch (e) { /* 忽略 */ }
+            try {
+                if (mediaEl.parentNode && mediaEl.parentNode.removeChild) mediaEl.parentNode.removeChild(mediaEl);
+            } catch (e) { /* 忽略 */ }
+        }
+    }
+
+    function destroyAllPreloads() {
+        var keys = Array.from(WT.preloads.keys());
+        for (var i = 0; i < keys.length; i++) destroyPreloadSlot(keys[i]);
+        WT.preloads = new Map();
+    }
+
+    function setPreloadStatus(slot, status) {
+        if (!slot || slot.dead) return;
+        if (slot.status === status) return;
+        slot.status = status;
+        if (WT.playlistDragging) { WT.playlistRenderDeferred = true; return; }
+        renderPlaylist();
+    }
+
+    function loadPreloadNative(slot, url) {
+        if (!slot || slot.dead) return;
+        var mediaEl = slot.media;
+        if (!mediaEl) { setPreloadStatus(slot, 'error'); return; }
+        slot.mode = 'native';
+        if (slot.msePlayer) {
+            try { slot.msePlayer.destroy(); } catch (e) { /* 忽略 */ }
+            slot.msePlayer = null;
+        }
+        slot.mseState = null;
+        if (slot.mseMediaError && mediaEl.removeEventListener) {
+            try { mediaEl.removeEventListener('error', slot.mseMediaError); } catch (e) { /* 忽略 */ }
+        }
+        slot.mseMediaError = null;
+        if (slot.nativeHandlers && mediaEl.removeEventListener) {
+            try { mediaEl.removeEventListener('canplay', slot.nativeHandlers.ready); } catch (e) { /* 忽略 */ }
+            try { mediaEl.removeEventListener('loadeddata', slot.nativeHandlers.ready); } catch (e) { /* 忽略 */ }
+            try { mediaEl.removeEventListener('error', slot.nativeHandlers.error); } catch (e) { /* 忽略 */ }
+        }
+        slot.nativeHandlers = null;
+        if (!url) { setPreloadStatus(slot, 'error'); return; }
+        setPreloadStatus(slot, 'loading');
+        var onReady = function () {
+            if (slot.dead || slot.mode !== 'native') return;
+            setPreloadStatus(slot, 'ready');
+        };
+        var onError = function () {
+            if (slot.dead || slot.mode !== 'native') return;
+            setPreloadStatus(slot, 'error');
+        };
+        slot.nativeHandlers = { ready: onReady, error: onError };
+        try {
+            mediaEl.addEventListener('canplay', onReady);
+            mediaEl.addEventListener('loadeddata', onReady);
+            mediaEl.addEventListener('error', onError);
+        } catch (e) { /* 忽略 */ }
+        try {
+            mediaEl.pause();
+            mediaEl.muted = true;
+            mediaEl.defaultMuted = true;
+            mediaEl.controls = false;
+            mediaEl.preload = 'auto';
+            mediaEl.playsInline = true;
+            if (mediaEl.setAttribute) {
+                mediaEl.setAttribute('muted', '');
+                mediaEl.setAttribute('playsinline', '');
+                mediaEl.setAttribute('aria-hidden', 'true');
+            }
+        } catch (e) { /* 忽略 */ }
+        var oldSrc = '';
+        try { oldSrc = String(mediaEl.src || ''); } catch (e) { oldSrc = ''; }
+        if (oldSrc) {
+            try { mediaEl.removeAttribute('src'); } catch (e) { /* 忽略 */ }
+            try { mediaEl.load(); } catch (e) { /* 忽略 */ }
+        }
+        try { mediaEl.src = url; } catch (e) { setPreloadStatus(slot, 'error'); return; }
+        try { mediaEl.load(); } catch (e) { /* 忽略 */ }
+    }
+
+    function preloadFallbackNative(slot, q, attempt) {
+        if (!slot || slot.dead || slot.attempt !== attempt || slot.mode !== 'mse') return;
+        slot.mode = 'native';
+        var player = slot.msePlayer;
+        slot.msePlayer = null;
+        slot.mseState = null;
+        if (player) { try { player.destroy(); } catch (e) { /* 忽略 */ } }
+        var url = q && q.url ? proxyUrl(q.url, 'https://www.bilibili.com/') : '';
+        if (!url) { setPreloadStatus(slot, 'error'); return; }
+        loadPreloadNative(slot, url);
+    }
+
+    function createPreloadSlot(key, video) {
+        var host = ensurePreloadHost();
+        if (!host) return null;
+        var slot = {
+            key: key,
+            video: video,
+            status: 'loading',
+            mode: '',
+            media: null,
+            msePlayer: null,
+            mseState: null,
+            dead: false,
+            attempt: 0,
+            nativeHandlers: null,
+            mseMediaError: null
+        };
+        var mediaEl = document.createElement('video');
+        try {
+            mediaEl.className = 'wt-preload-media';
+            mediaEl.muted = true;
+            mediaEl.defaultMuted = true;
+            mediaEl.controls = false;
+            mediaEl.preload = 'auto';
+            mediaEl.playsInline = true;
+            if (mediaEl.setAttribute) {
+                mediaEl.setAttribute('muted', '');
+                mediaEl.setAttribute('playsinline', '');
+                mediaEl.setAttribute('aria-hidden', 'true');
+            }
+        } catch (e) { /* 忽略 */ }
+        slot.media = mediaEl;
+        try { host.appendChild(mediaEl); } catch (e) { /* 忽略 */ }
+        WT.preloads.set(key, slot);
+        return slot;
+    }
+
+    async function startPreloadSlot(slot) {
+        if (!slot || slot.dead) return;
+        var video = slot.video;
+        var attempt = ++slot.attempt;
+        try {
+            if (!video) { setPreloadStatus(slot, 'error'); return; }
+            if (video.kind === 'url') {
+                var rawUrl = String(video.url || '').trim();
+                if (!rawUrl) { setPreloadStatus(slot, 'error'); return; }
+                var playUrl = isHlsUrl(rawUrl) ? rawUrl : proxyUrl(rawUrl, '');
+                loadPreloadNative(slot, playUrl);
+                return;
+            }
+            if (video.kind !== 'bilibili') { setPreloadStatus(slot, 'error'); return; }
+            var r = await wtPost('/api/watch/resolve', { bvid: video.bvid, cid: video.cid || 0 });
+            if (slot.dead || attempt !== slot.attempt) return;
+            if (!r || !r.ok || r.kind !== 'bilibili') { setPreloadStatus(slot, 'error'); return; }
+            WT.resolveCache.set(qualityPrefKey(r.bvid, r.cid), { at: Date.now(), result: r });
+            rememberBiliPages(r);
+            var qualities = Array.isArray(r.qualities) ? r.qualities : [];
+            if (!qualities.length) { setPreloadStatus(slot, 'error'); return; }
+            var prefKey = qualityPrefKey(r.bvid, r.cid);
+            var qid = WT.qualityPref.get(prefKey);
+            var q = qualities.find(function (x) { return x.id === qid; }) || qualities[qualities.length - 1];
+            var duration = Number(r.duration || video.duration) || 0;
+            var mseKey = prefKey + ':' + q.id;
+            var canMse = !WT.mseFailed[mseKey] && typeof window !== 'undefined' && window.WatchMse &&
+                typeof window.WatchMse.canPlay === 'function' && window.WatchMse.canPlay(q) &&
+                typeof window.WatchMse.DashMsePlayer === 'function';
+            if (!canMse) {
+                loadPreloadNative(slot, proxyUrl(q.url, 'https://www.bilibili.com/'));
+                return;
+            }
+            slot.mode = 'mse';
+            var mediaEl = slot.media;
+            if (!mediaEl) { setPreloadStatus(slot, 'error'); return; }
+            if (slot.nativeHandlers && mediaEl.removeEventListener) {
+                try { mediaEl.removeEventListener('canplay', slot.nativeHandlers.ready); } catch (e) { /* 忽略 */ }
+                try { mediaEl.removeEventListener('loadeddata', slot.nativeHandlers.ready); } catch (e) { /* 忽略 */ }
+                try { mediaEl.removeEventListener('error', slot.nativeHandlers.error); } catch (e) { /* 忽略 */ }
+            }
+            slot.nativeHandlers = null;
+            var audioInfo = q.audio || (q.audioUrl ? { url: q.audioUrl, backupUrls: q.audioBackupUrls || [], mimeType: 'audio/mp4', codecs: 'mp4a.40.2', segmentBase: null } : null);
+            var mseState = { active: true, failed: false, error: null, player: null };
+            slot.mseState = mseState;
+            var player = null;
+            try {
+                var onMseMediaError = function () {
+                    if (slot.dead || slot.attempt !== attempt || slot.mode !== 'mse') return;
+                    mseState.error = new Error('预加载媒体元素错误');
+                    mseState.failed = true;
+                    preloadFallbackNative(slot, q, attempt);
+                };
+                slot.mseMediaError = onMseMediaError;
+                try { mediaEl.addEventListener('error', onMseMediaError); } catch (e) { /* 忽略 */ }
+                try {
+                    mediaEl.pause();
+                    mediaEl.muted = true;
+                    mediaEl.defaultMuted = true;
+                    mediaEl.controls = false;
+                    mediaEl.preload = 'auto';
+                } catch (e) { /* 忽略 */ }
+                player = new window.WatchMse.DashMsePlayer({
+                    video: mediaEl,
+                    info: q,
+                    duration: duration,
+                    videoUrls: proxyBiliUrls([q.url].concat(q.backupUrls || [])),
+                    audioUrls: proxyBiliUrls([(audioInfo && audioInfo.url) || ''].concat((audioInfo && audioInfo.backupUrls) || [])),
+                    onError: function (err) {
+                        if (slot.dead || slot.attempt !== attempt) return;
+                        if (slot.mseState !== mseState) return;
+                        mseState.error = err || new Error('预加载 MSE 失败');
+                        mseState.failed = true;
+                        preloadFallbackNative(slot, q, attempt);
+                    }
+                });
+                mseState.player = player;
+                slot.msePlayer = player;
+                await player.start(0);
+            } catch (mseErr) {
+                if (slot.dead || slot.attempt !== attempt) {
+                    try { if (player) player.destroy(); } catch (e) { /* 忽略 */ }
+                    return;
+                }
+                if (slot.msePlayer === player) slot.msePlayer = null;
+                slot.mseState = null;
+                try { if (player) player.destroy(); } catch (e) { /* 忽略 */ }
+                if (slot.mode === 'mse') preloadFallbackNative(slot, q, attempt);
+                return;
+            }
+            if (slot.dead || attempt !== slot.attempt) {
+                try { if (player) player.destroy(); } catch (e) { /* 忽略 */ }
+                return;
+            }
+            if (slot.mode !== 'mse' || slot.mseState !== mseState) return;
+            if (mseState.error || mseState.failed || (player && player._failed)) {
+                if (slot.msePlayer === player) slot.msePlayer = null;
+                slot.mseState = null;
+                try { if (player) player.destroy(); } catch (e) { /* 忽略 */ }
+                preloadFallbackNative(slot, q, attempt);
+                return;
+            }
+            setPreloadStatus(slot, 'ready');
+        } catch (e) {
+            if (slot.dead || attempt !== slot.attempt) return;
+            setPreloadStatus(slot, 'error');
+        }
+    }
+
+    function localPlaybackRemaining() {
+        var v = el('wtVideo');
+        if (!v) return null;
+        var dur = (isFinite(v.duration) && v.duration > 0) ? v.duration : ((WT.media && WT.media.duration) || (WT.state && WT.state.video && Number(WT.state.video.duration)) || 0);
+        if (!(dur > 0)) return null;
+        if (v.ended) return 0;
+        var cur = Number(v.currentTime) || 0;
+        return Math.max(0, dur - cur);
+    }
+
+    function isLocalNearEndForPreload() {
+        var rem = localPlaybackRemaining();
+        if (rem == null) return false;
+        var v = el('wtVideo');
+        var dur = (isFinite(v && v.duration) && v.duration > 0) ? v.duration
+            : ((WT.media && WT.media.duration) || (WT.state && WT.state.video && Number(WT.state.video.duration)) || 0);
+        if (!(dur > 0)) return false;
+        var threshold = Math.max(PRELOAD_NEAR_END_MIN_SEC, Math.min(PRELOAD_NEAR_END_MAX_SEC, dur * PRELOAD_NEAR_END_RATIO));
+        return rem <= threshold;
+    }
+
+    function isLocalInEndingSegment() {
+        if (!WT.media || !WT.state || !WT.state.video) return false;
+        if (WT.state.paused) return false;
+        if (WT.endedKey && WT.media && WT.endedKey === WT.media.key) return false;
+        if (mediaSourceKey(WT.media.sourceVideo) !== mediaSourceKey(WT.state.video)) return false;
+        var v = el('wtVideo');
+        if (!v || v.ended) return false;
+        var rem = localPlaybackRemaining();
+        if (rem == null) return false;
+        return rem <= ENDING_SEGMENT_SEC;
+    }
+
+    function computeNeededPreloads() {
+        var want = new Map();
+        var list = roomPlaylist();
+        if (!list.length) return want;
+        var mainVideo = (WT.state && WT.state.video) || (WT.media && WT.media.sourceVideo) || null;
+        var mainKey = mediaSourceKey(mainVideo);
+        if (mainKey) {
+            // 已经实际成为主播放项的条目视为已消费，之后不再因仍是列表第一项而重复下载。
+            for (var mi = 0; mi < list.length; mi++) {
+                if (mediaSourceKey(list[mi]) === mainKey) { WT.preloadDone.add(mainKey); break; }
+            }
+        }
+        var first = list[0];
+        var firstKey = mediaSourceKey(first);
+        if (first && firstKey !== mainKey && !WT.preloadDone.has(firstKey)) want.set(firstKey, first);
+        if (roomAutoNext() && mainVideo && isLocalNearEndForPreload()) {
+            var next = nextPlaylistItem(mainVideo);
+            if (next) {
+                var nk = mediaSourceKey(next);
+                if (nk && nk !== mainKey && !WT.preloadDone.has(nk)) want.set(nk, next);
+            }
+        }
+        return want;
+    }
+
+    function updatePreloadsInner() {
+        if (!WT.roomId) { destroyAllPreloads(); return; }
+        var want = computeNeededPreloads();
+        var keys = Array.from(WT.preloads.keys());
+        for (var i = 0; i < keys.length; i++) {
+            if (!want.has(keys[i])) destroyPreloadSlot(keys[i]);
+        }
+        want.forEach(function (video, key) {
+            if (WT.preloads.has(key)) return;
+            if (!video) return;
+            var slot = createPreloadSlot(key, video);
+            if (!slot) return;
+            startPreloadSlot(slot).catch(function () {
+                if (!slot.dead) setPreloadStatus(slot, 'error');
+            });
+        });
+        renderPlaylist();
+    }
+
+    function refreshPreloads() {
+        try { updatePreloadsInner(); } catch (e) { /* 预加载失败不能影响主播放 */ }
+    }
+
+    function clearPendingNextTimer() {
+        if (WT.pendingNextTimer) {
+            clearTimeout(WT.pendingNextTimer);
+            WT.pendingNextTimer = null;
+        }
+    }
+
+    function clearPendingNext() {
+        WT.pendingNext = null;
+        clearPendingNextTimer();
+    }
+
+    /** 应用等待中的下一项：始终取最新 roomState，强制语义（可从已结束状态切换）并硬对齐一次到房主当前估计进度。 */
+    function applyPendingNextNow() {
+        var latest = WT.roomState || WT.pendingNext;
+        clearPendingNext();
+        if (!latest || !WT.roomId) return;
+        wtApplyState(latest, true);
+    }
+
+    function armPendingNextFallback() {
+        if (WT.pendingNextTimer) return;
+        WT.pendingNextTimer = setTimeout(function () {
+            WT.pendingNextTimer = null;
+            if (!WT.pendingNext || !WT.roomId) return;
+            applyPendingNextNow();
+        }, PENDING_NEXT_FALLBACK_MS);
+    }
+
+    function resetPlaylistUiState() {
+        WT.playlistSig = '';
+        WT.playlistBusy = false;
+        WT.playlistDragging = false;
+        WT.playlistDragFrom = -1;
+        WT.playlistDragList = null;
+        WT.playlistDragRow = null;
+        WT.playlistDragOverEl = null;
+        WT.playlistRenderDeferred = false;
+    }
+
     /** 切换自动同步；重新勾选时立即按房主当前状态做一次硬对齐（apply=false 用于拖动自动转手动）。 */
     function setAutoSync(on, opts) {
         opts = opts || {};
         var next = !!on;
         var changed = next !== (WT.autoSync !== false);
         WT.autoSync = next;
+        if (!next) clearPendingNext();
         saveAutoSyncPref();
         updateSyncUi();
         if (!changed) return;
@@ -1772,6 +3223,8 @@
         if (!follow) {
             updateRoomUi();
             renderPartSelect();
+            renderPlaylist();
+            refreshPreloads();
             updateDriftHint();
             return;
         }
@@ -1780,10 +3233,46 @@
         if (wasOffline && WT.isHost && WT.media && WT.state && WT.state.video) {
             updateRoomUi();
             renderPartSelect();
+            renderPlaylist();
+            refreshPreloads();
             syncDanmakuForVideo();
             updateControlsEnabled();
             return;
         }
+        var nextVideoKey = mediaSourceKey(st.video);
+        var incomingMedia = WT.media;
+        var sameLocalVideo = !!(nextVideoKey && incomingMedia && mediaSourceKey(incomingMedia.sourceVideo) === nextVideoKey);
+        // 观众收到同一视频的 ended:true 时，如果本机仍在正常播放（最后一段），不打断本地播放：
+        // 只更新 roomState / 界面 / 播放列表 / 漂移提示，等本机自然播完后停在“已结束”，不提交任何状态。
+        if (!WT.isHost && force !== true && st.ended === true && sameLocalVideo &&
+            WT.state && WT.state.video && !WT.state.paused && !WT.endedKey &&
+            mediaSourceKey(WT.state.video) === nextVideoKey) {
+            var localEl = el('wtVideo');
+            if (!localEl || !localEl.ended) {
+                updateRoomUi();
+                renderPartSelect();
+                renderPlaylist();
+                refreshPreloads();
+                updateDriftHint();
+                return;
+            }
+        }
+        // 自动同步观众正在播放旧视频最后一段（剩余 ≤3s）时，房主直接广播下一项不切断旧视频：
+        // 记录 pendingNext 并等待本机自然播完（或 5s 兜底）后再强制切换并硬对齐一次。
+        var viewerAutoFollow = !WT.isHost && WT.autoSync !== false && force !== true;
+        if (viewerAutoFollow && st.video && incomingMedia && nextVideoKey &&
+            mediaSourceKey(incomingMedia.sourceVideo) !== nextVideoKey &&
+            isLocalInEndingSegment()) {
+            WT.pendingNext = st;
+            armPendingNextFallback();
+            updateRoomUi();
+            renderPartSelect();
+            renderPlaylist();
+            refreshPreloads();
+            updateDriftHint();
+            return;
+        }
+        if (WT.pendingNext) clearPendingNext();
         var versionChanged = st.version !== WT.prevVersion;
         WT.state = st;
         WT.prevVersion = st.version;
@@ -1791,26 +3280,47 @@
         if (force === true) {
             WT.endedKey = '';
             WT.endedVersion = 0;
+            WT.pendingHardAlign = false;
             WT.pendingGesture = false;
             WT.dragging = false;
             cancelScrubPreview();
+            clearPendingNext();
         }
-        // 播完锁存只在收到新的权威房间状态后解除：暂停归零的响应/广播，或同片重新开播的新版本。
-        if (WT.endedKey && (st.paused || st.version !== WT.endedVersion)) {
-            WT.endedKey = '';
-            WT.endedVersion = 0;
+        // 播完锁存只在换片或同片新版本（且不是终态 ended:true）时解除；
+        // ended:true 保持锁存并记录版本上限，防止旧 playing 时间线/500ms tick 把末尾重新拉回重播。
+        var incomingEnded = st.ended === true;
+        var sameMediaAsIncoming = !!(incomingMedia && nextVideoKey && mediaSourceKey(incomingMedia.sourceVideo) === nextVideoKey);
+        if (WT.endedKey) {
+            if (!sameMediaAsIncoming) {
+                WT.endedKey = '';
+                WT.endedVersion = 0;
+            } else if (!incomingEnded) {
+                var latchVersion = Number(WT.endedVersion) || 0;
+                var incomingVersion = Number(st.version) || 0;
+                if (incomingVersion > latchVersion) {
+                    WT.endedKey = '';
+                    WT.endedVersion = 0;
+                }
+            } else {
+                WT.endedVersion = Math.max(Number(WT.endedVersion) || 0, Number(st.version) || 0);
+            }
+        }
+        if (incomingEnded && sameMediaAsIncoming && incomingMedia) {
+            WT.endedKey = incomingMedia.key;
+            WT.endedVersion = Math.max(Number(WT.endedVersion) || 0, Number(st.version) || 0);
         }
         updateRoomUi();
         renderPartSelect();
         syncDanmakuForVideo();
 
-        var nextVideoKey = mediaSourceKey(st.video);
         if (!st.video) {
+            clearPendingNext();
             if (WT.media || WT.loadedKey) {
                 stopMedia();
                 WT.loadedKey = '';
                 WT.media = null;
             }
+            resetVideoAspect();
             setOverlay('等待房主选择视频');
             setSourceHint('等待房主粘贴视频链接…');
             setStage('空闲');
@@ -1824,11 +3334,16 @@
                 el('wtSourceInput').value = st.video.url;
             }
             loadVideoFromState(st.video, false).then(function () {
-                if (WT.state && mediaSourceKey(WT.state.video) === nextVideoKey) syncPlayer(true);
+                if (WT.state && mediaSourceKey(WT.state.video) === nextVideoKey &&
+                    WT.media && mediaSourceKey(WT.media.sourceVideo) === nextVideoKey) {
+                    syncPlayer(WT.pendingHardAlign === true);
+                }
             });
         } else {
             updatePlayButtonLabel();
-            syncPlayer(force === true || firstApply || versionChanged);
+            var needHard = force === true || firstApply || versionChanged;
+            if (needHard) WT.pendingHardAlign = true;
+            syncPlayer(needHard);
         }
         updateControlsEnabled();
     }
@@ -1853,6 +3368,7 @@
         }
         WT.pendingGesture = false;
         WT.syncBusy = false;
+        WT.pendingHardAlign = false;
         WT.endedKey = '';
         WT.endedVersion = 0;
     }
@@ -2263,14 +3779,26 @@
         WT.mseFailed[mseKey] = true;
         wtNotify('MSE 播放异常，已回退原生双轨：' + ((err && err.message) || err || '未知错误'), 4200);
         loadVideoFromState(video, false).then(function () {
-            if (WT.state && mediaSourceKey(WT.state.video) === mediaSourceKey(video) && !WT.state.paused) syncPlayer(true);
+            if (WT.state && mediaSourceKey(WT.state.video) === mediaSourceKey(video) &&
+                (!WT.state.paused || WT.pendingHardAlign)) syncPlayer(WT.pendingHardAlign === true);
         });
+    }
+
+    /** 新视频加载完成后若当前房间状态已是 ended:true（如刷新/重连进已结束房间），补上播完锁存以保持“已结束”显示。 */
+    function syncEndedLatchAfterLoad(srcKey) {
+        if (WT.state && WT.state.ended === true && WT.state.video &&
+            mediaSourceKey(WT.state.video) === srcKey &&
+            WT.media && mediaSourceKey(WT.media.sourceVideo) === srcKey) {
+            WT.endedKey = WT.media.key;
+            WT.endedVersion = Math.max(Number(WT.endedVersion) || 0, Number(WT.state.version) || 0);
+        }
     }
 
     async function loadVideoFromState(video, force) {
         if (!video) return;
         var seq = ++WT.loadSeq;
         WT.loadingSource = true;
+        WT.pendingHardAlign = true;
         WT.endedKey = '';
         WT.endedVersion = 0;
         var v = el('wtVideo'), a = el('wtAudio');
@@ -2400,6 +3928,7 @@
         } catch (e) {
             if (seq !== WT.loadSeq) return;
             WT.loadingSource = false;
+            WT.pendingHardAlign = false;
             var msg = e && e.message ? e.message : String(e);
             setOverlay('解析/加载失败：' + msg);
             setSourceHint('视频加载失败：' + msg + '（可点「重新解析」重试）');
@@ -2415,6 +3944,7 @@
             try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) { /* 忽略 */ }
             v.muted = false;
             WT.loadingSource = false;
+            syncEndedLatchAfterLoad(srcKey);
             applyVolume();
             setOverlay('');
             setStage(WT.state && WT.state.paused ? '已暂停' : '缓冲中');
@@ -2431,6 +3961,7 @@
         try { v.load(); } catch (e) { /* 忽略 */ }
         if (WT.media.audioUrl) { try { a.load(); } catch (e) { /* 忽略 */ } }
         WT.loadingSource = false;
+        syncEndedLatchAfterLoad(srcKey);
         applyVolume();
         setOverlay('');
         setStage(WT.state && WT.state.paused ? '已暂停' : '缓冲中');
@@ -2492,7 +4023,7 @@
      */
     function drawVideoFrameKeepAlive() {
         var media = WT.media, st = WT.state, v = el('wtVideo');
-        if (!media || !media.audioUrl || !st || st.paused || WT.endedKey || !v) {
+        if (!media || !media.audioUrl || !st || st.paused || st.ended === true || WT.endedKey || !v) {
             stopVideoFrameKeepAlive();
             return;
         }
@@ -2511,7 +4042,7 @@
 
     function syncVideoFrameKeepAlive() {
         var media = WT.media, st = WT.state, v = el('wtVideo');
-        var need = !!(media && media.audioUrl && st && !st.paused && !WT.endedKey && v);
+        var need = !!(media && media.audioUrl && st && !st.paused && st.ended !== true && !WT.endedKey && v);
         if (!need) { stopVideoFrameKeepAlive(); return; }
         if (!WT.frameKeepTimer) {
             WT.frameKeepTimer = setInterval(drawVideoFrameKeepAlive, FRAME_KEEPALIVE_MS);
@@ -2534,11 +4065,19 @@
 
         // 播完锁存：本地已触发 ended 并把进度归零，但在服务端确认 paused/新版本前，
         // 不能用仍为“播放中”的旧时间线重新 seek/play，否则会反复冲回片尾重播最后几帧/几秒（鬼畜）。
-        if (WT.endedKey && WT.endedKey === media.key) {
+        // 房间权威状态 ended:true 同样停在“已结束”，不自动重播（刷新/重连进入已结束房间也如此）。
+        var endedLatch = !!(WT.endedKey && WT.endedKey === media.key);
+        var roomEnded = st.ended === true;
+        if (endedLatch || roomEnded) {
             try { v.pause(); } catch (e) { /* 忽略 */ }
             if (a) { try { a.pause(); } catch (e) { /* 忽略 */ } }
             v.playbackRate = baseRate;
             if (a) a.playbackRate = baseRate;
+            if (roomEnded) {
+                try { if (Math.abs(Number(v.currentTime) || 0) > 0.001) v.currentTime = 0; } catch (e) { /* 忽略 */ }
+                try { if (a && a.src && Math.abs(Number(a.currentTime) || 0) > 0.001) a.currentTime = 0; } catch (e) { /* 忽略 */ }
+            }
+            WT.pendingHardAlign = false;
             setOverlay('');
             setStage('已结束');
             return;
@@ -2549,7 +4088,10 @@
             if (a) { try { a.pause(); } catch (e) { /* 忽略 */ } }
             if (v) v.playbackRate = baseRate;
             if (a) a.playbackRate = baseRate;
-            if (hard && v.readyState >= 1) seekBoth(v, a, expected);
+            if (hard && v.readyState >= 1) {
+                seekBoth(v, a, expected);
+                WT.pendingHardAlign = false;
+            }
             setOverlay('');
             setStage('已暂停');
             return;
@@ -2568,6 +4110,7 @@
         if (a) a.playbackRate = baseRate;
         if (hard) {
             seekBoth(v, a, expected);
+            if (v.readyState >= 1) WT.pendingHardAlign = false;
             setStage('硬对齐');
         } else {
             setStage(WT.syncOffline ? '本机播放（同步离线）' : '播放中');
@@ -2651,6 +4194,7 @@
         WT.tickTimer = setInterval(function () {
             if (!WT.roomId) return;
             updateTimeUi();
+            refreshPreloads();
             if (WT.dragging || WT.pendingGesture) return;
             if (!WT.state || WT.state.paused || !WT.media) return;
             syncPlayer(false);
@@ -2731,29 +4275,8 @@
         if (raw.length > 2048) { wtNotify('链接过长'); return; }
         if (btn) { btn.disabled = true; btn.dataset.busy = '1'; btn.textContent = '解析中…'; }
         try {
-            var video = null;
-            var isBili = /BV[0-9A-Za-z]{10}/.test(raw) || /bilibili\.com|b23\.tv|bili2233\.cn/i.test(raw);
-            if (isBili) {
-                var r = await wtPost('/api/watch/resolve', { url: raw });
-                if (!r || !r.ok) { wtNotify('B 站解析失败：' + ((r && r.error) || '未知错误'), 4200); return; }
-                if (r.kind === 'bilibili') {
-                    video = { kind: 'bilibili', bvid: r.bvid, cid: r.cid || 0, title: r.title || r.bvid, duration: r.duration || 0 };
-                    WT.resolveCache.set(qualityPrefKey(r.bvid, r.cid), { at: Date.now(), result: r });
-                    rememberBiliPages(r);
-                    renderQualitySelect(r);
-                } else if (r.kind === 'url') {
-                    video = { kind: 'url', url: r.url, title: r.title || '直链视频' };
-                }
-            } else {
-                var u;
-                try { u = new URL(raw); } catch (e) { wtNotify('链接格式无效（仅支持 http/https 直链或 B 站链接/BV 号）'); return; }
-                if (u.protocol !== 'http:' && u.protocol !== 'https:') { wtNotify('仅支持 http/https 链接'); return; }
-                if (u.username || u.password) { wtNotify('链接不能包含账号密码'); return; }
-                var name = '';
-                try { name = decodeURIComponent((u.pathname.split('/').pop() || '')).slice(0, 120); } catch (e) { name = ''; }
-                video = { kind: 'url', url: u.href, title: name || '直链视频' };
-            }
-            if (!video) { wtNotify('未识别到可播放的视频链接'); return; }
+            var video = await parseSourceInput(raw, { renderQuality: true });
+            if (!video) return;
             var ok = await submitState({ video: video, position: 0, paused: false, rate: 1 });
             if (ok) {
                 inp.dataset.dirty = '';
@@ -2769,7 +4292,7 @@
         if (!WT.state || !WT.state.video || WT.state.video.kind !== 'bilibili') { wtNotify('当前不是 B 站视频'); return; }
         WT.resolveCache.delete(qualityPrefKey(WT.state.video.bvid, WT.state.video.cid));
         await loadVideoFromState(WT.state.video, true);
-        if (WT.state && !WT.state.paused) syncPlayer(true);
+        if (WT.state && (!WT.state.paused || WT.pendingHardAlign)) syncPlayer(WT.pendingHardAlign === true);
         wtNotify('已重新解析 B 站播放地址');
     }
 
@@ -2820,11 +4343,11 @@
                 try { v.currentTime = 0; } catch (e) { /* 忽略 */ }
                 try { if (a && a.src) a.currentTime = 0; } catch (e) { /* 忽略 */ }
             }
-            WT.state = Object.assign({}, WT.state, { paused: false, position: pos, serverTime: serverNow() });
+            WT.state = Object.assign({}, WT.state, { paused: false, ended: false, position: pos, serverTime: serverNow() });
             syncPlayer(false);
         } else {
             var t = Number(v.currentTime) || 0;
-            WT.state = Object.assign({}, WT.state, { paused: true, position: t, serverTime: serverNow() });
+            WT.state = Object.assign({}, WT.state, { paused: true, ended: false, position: t, serverTime: serverNow() });
             try { v.pause(); } catch (e) { /* 忽略 */ }
             try { if (a) a.pause(); } catch (e) { /* 忽略 */ }
             setOverlay('');
@@ -2832,6 +4355,7 @@
         }
         updatePlayButtonLabel();
         updateControlsEnabled();
+        refreshPreloads();
         updateTimeUi();
     }
 
@@ -2937,6 +4461,12 @@
             var box = el('wtPickBox');
             setPickOpen(!(box && !box.hidden));
         };
+        if (el('wtSideCollapse')) el('wtSideCollapse').onclick = function () { setSideOpen(false); };
+        if (el('wtSideExpand')) el('wtSideExpand').onclick = function () { setSideOpen(true); };
+        if (el('wtPlaylistCollapse')) el('wtPlaylistCollapse').onclick = function () { setPlaylistOpen(!WT.playlistOpen); };
+        if (el('wtFavCollapse')) el('wtFavCollapse').onclick = function () { setFavOpen(!WT.favOpen); };
+        if (el('wtFavCurrent')) el('wtFavCurrent').onclick = function () { collectCurrentFavorite(); };
+        if (el('wtFavLink')) el('wtFavLink').onclick = function () { addLinkFavorite(); };
         if (el('wtResync')) el('wtResync').onclick = function () { forceSyncToHost(); };
         var autoSyncCb = el('wtAutoSync');
         if (autoSyncCb) autoSyncCb.addEventListener('change', function () {
@@ -2990,7 +4520,7 @@
                     // 观看者：本地自由拖动，只改自己的 WT.state 时间线，不提交房间状态。
                     if (!WT.state || !WT.state.video) { updateTimeUi(); return; }
                     WT.endedKey = ''; WT.endedVersion = 0; WT.pendingGesture = false;
-                    WT.state = Object.assign({}, WT.state, { position: pos, serverTime: serverNow() });
+                    WT.state = Object.assign({}, WT.state, { ended: false, position: pos, serverTime: serverNow() });
                     seekBoth(v, a, pos);
                     syncPlayer(false);
                     updatePlayButtonLabel();
@@ -3002,7 +4532,7 @@
                 // 乐观更新：松手立即本地跳转并沿用当前房间暂停/播放状态，不等服务器 RTT。
                 var savedState = WT.state, savedPrevVersion = WT.prevVersion;
                 WT.endedKey = ''; WT.endedVersion = 0; WT.pendingGesture = false;
-                var optimistic = Object.assign({}, WT.state, { position: pos, serverTime: serverNow() });
+                var optimistic = Object.assign({}, WT.state, { ended: false, position: pos, serverTime: serverNow() });
                 WT.state = optimistic;
                 seekBoth(v, a, pos);
                 updatePlayButtonLabel();
@@ -3071,6 +4601,16 @@
         if (el('wtLoadSource')) el('wtLoadSource').onclick = loadSourceFromInput;
         if (el('wtSourceInput')) el('wtSourceInput').addEventListener('input', function () { el('wtSourceInput').dataset.dirty = '1'; });
         if (el('wtSourceInput')) el('wtSourceInput').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); loadSourceFromInput(); } });
+        if (el('wtAddPlaylist')) el('wtAddPlaylist').addEventListener('click', function () { addInputToPlaylist(); });
+        var plAutoNext = el('wtAutoNext');
+        if (plAutoNext) plAutoNext.addEventListener('change', function () {
+            if (!WT.isHost) {
+                plAutoNext.checked = roomAutoNext();
+                wtNotify('只有房主可以管理播放列表和自动连播', 3000);
+                return;
+            }
+            submitPlaylistChange({ autoNext: !!plAutoNext.checked }, { failMsg: '自动连播同步失败，已恢复原状态' });
+        });
         if (el('wtReloadBili')) el('wtReloadBili').onclick = reloadBilibili;
         if (el('wtBiliPart')) el('wtBiliPart').addEventListener('change', async function () {
             if (!WT.state || !WT.state.video || WT.state.video.kind !== 'bilibili') { renderPartSelect(); return; }
@@ -3118,7 +4658,7 @@
             WT.qualityPref.set(key, Number(el('wtQuality').value));
             saveQualityPrefs();
             loadVideoFromState(WT.state.video, false).then(function () {
-                if (WT.state && !WT.state.paused) syncPlayer(true);
+                if (WT.state && (!WT.state.paused || WT.pendingHardAlign)) syncPlayer(WT.pendingHardAlign === true);
             });
         });
 
@@ -3126,9 +4666,13 @@
         var v = el('wtVideo'), a = el('wtAudio');
         if (v) {
             v.addEventListener('loadedmetadata', function () {
+                syncVideoAspect();
                 updateTimeUi();
-                if (WT.state && !WT.state.paused) syncPlayer(true);
+                if (WT.state && (!WT.state.paused || WT.pendingHardAlign || WT.state.ended === true)) {
+                    syncPlayer(WT.pendingHardAlign === true);
+                }
             });
+            v.addEventListener('resize', function () { syncVideoAspect(); });
             v.addEventListener('canplay', function () { if (WT.state && !WT.state.paused) syncPlayer(false); });
             v.addEventListener('playing', onMediaPlaying);
             v.addEventListener('error', function () { onMediaError(); });
@@ -3142,6 +4686,7 @@
                 WT.endedKey = endedKey;
                 WT.endedVersion = Number(WT.state.version) || 0;
                 WT.pendingGesture = false;
+                WT.pendingHardAlign = false;
                 try { v.pause(); } catch (e) { /* 忽略 */ }
                 try { if (a) a.pause(); } catch (e) { /* 忽略 */ }
                 try { v.currentTime = 0; } catch (e) { /* 忽略 */ }
@@ -3152,15 +4697,31 @@
                 updateTimeUi();
                 setOverlay('');
                 setStage('已结束');
-                if (canControl()) {
-                    submitState({ paused: true, position: 0 }).then(function (ok) {
-                        if (!ok && WT.endedKey === endedKey) {
-                            // 上报失败时保持本地 00:00 冻结，宁可停在结尾也不要循环鬼畜；换片/重连会清锁存。
-                            setOverlay('');
-                            setStage('已结束');
-                        }
-                    }).catch(function () { /* submitState 内部已提示 */ });
+                if (WT.isHost) {
+                    // 仅房主有权威上报权：自然播完且开启自动连播时有下一项就直接广播新视频，
+                    // 不先广播 paused:true/position:0（避免观众被错误暂停/归零）；否则广播终态 ended:true。
+                    var next = roomAutoNext() ? nextPlaylistItem(WT.state.video) : null;
+                    if (next) {
+                        submitState({ video: next, position: 0, paused: false, rate: 1 }).then(function (ok) {
+                            if (!ok && WT.endedKey === endedKey) {
+                                setOverlay('');
+                                setStage('已结束');
+                            }
+                        }).catch(function () { /* submitState 内部已提示 */ });
+                    } else {
+                        submitState({ paused: true, position: 0, ended: true }).then(function (ok) {
+                            if (!ok && WT.endedKey === endedKey) {
+                                // 上报失败时保持本地 00:00 冻结，宁可停在结尾也不要循环鬼畜；换片/重连会清锁存。
+                                setOverlay('');
+                                setStage('已结束');
+                            }
+                        }).catch(function () { /* submitState 内部已提示 */ });
+                    }
+                    return;
                 }
+                // 观众：本地自然播完不提交任何房间状态；若房主已自动切到下一项并处于等待中，
+                // 立刻应用最新 roomState，强制切换并硬对齐一次到房主当前估计进度。
+                if (WT.pendingNext) applyPendingNextNow();
             });
         }
         if (a) {
@@ -3168,8 +4729,8 @@
             a.addEventListener('playing', onMediaPlaying);
             a.addEventListener('loadedmetadata', function () {
                 if (WT.state && WT.state.video && WT.state.video.kind === 'bilibili') {
-                    // 首次可播时硬对齐，避免音画错位
-                    syncPlayer(true);
+                    // 首次可播时硬对齐（一次性 pendingHardAlign），避免音画错位与重复硬 seek
+                    syncPlayer(WT.pendingHardAlign === true);
                 }
             });
         }
@@ -3188,7 +4749,8 @@
             WT.mseFailed[WT.media.mseKey] = true;
             wtNotify('MSE 播放出错，已回退原生双轨', 3600);
             loadVideoFromState(WT.state.video, false).then(function () {
-                if (WT.state && WT.state.video && WT.state.video.kind === 'bilibili' && !WT.state.paused) syncPlayer(true);
+                if (WT.state && WT.state.video && WT.state.video.kind === 'bilibili' &&
+                    (!WT.state.paused || WT.pendingHardAlign)) syncPlayer(WT.pendingHardAlign === true);
             });
             return;
         }
@@ -3198,7 +4760,7 @@
             setTimeout(function () {
                 if (!WT.state || !WT.state.video || mediaSourceKey(WT.state.video) !== mediaSourceKey(WT.media && WT.media.sourceVideo)) return;
                 loadVideoFromState(WT.state.video, true).then(function () {
-                    if (WT.state && !WT.state.paused) syncPlayer(true);
+                    if (WT.state && (!WT.state.paused || WT.pendingHardAlign)) syncPlayer(WT.pendingHardAlign === true);
                 });
             }, 800);
         }
@@ -3230,6 +4792,10 @@
             restoreFloatPos();
             restoreFloatSize();
         }
+        applySidebarUi();
+        applyPlaylistOpenUi();
+        applyFavOpenUi();
+        renderFavorites();
         startDanmakuLoop();
         startContextPoll();
         await wtLoadState(true);
@@ -3269,7 +4835,13 @@
     function init() {
         if (WT.inited) return;
         WT.inited = true;
+        loadWatchUiPrefs();
+        loadFavorites();
         ensureModal();
+        applySidebarUi();
+        applyPlaylistOpenUi();
+        applyFavOpenUi();
+        renderFavorites();
         var btn = el('btnWatch');
         if (btn) btn.onclick = function () { openModal(true); };
         var btn2 = el('btnWatchTop');

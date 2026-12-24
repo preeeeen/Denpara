@@ -39,14 +39,14 @@
 ## 持久化位置与落盘方式
 - 根 `config.json`：`AccountManager.saveConfig()` → `store.saveJSONFile`（写 `.tmp` → rename 原子）；启动 `load()` 规范化后会立即 `saveConfig()` 写回迁移结果。
 - `data/accounts/<id>/`：`memory.json`（`debouncedSaver` 5s，`stopSavers/saveMemoryNow` flush）、`extra.json`（`markExtraDirty` 同步写 `dailyLogs/aiDiaries`）、`banlist.json`、`colors.json`、`album-resume.json`、`session.json`（`DrrrClient.saveSession` 临时文件+rename，60s 节流）、`chatlogs/index.json` + `room-*.json`（索引延迟 1500ms 保存）、`music-favorites.json`、`music-history.json`。
-- 全局：`data/ai-presets.json`（含 Key，敏感，AI 预设）、`data/bot-presets.json`（纯 Bot 配置，无 Key，独立 Bot 预设，与 AI 预设互不读写）、`data/fonts/index.json`+字体文件（`server /api/fonts`）、`data/logs/`、`data/watchdog-room.json`、`data/updates/`（更新器备份与 `last-update.json`）。
+- 全局：`data/ai-presets.json`（含 Key，敏感，AI 预设）、`data/bot-presets.json`（纯 Bot 配置，无 Key，独立 Bot 预设，与 AI 预设互不读写）、`data/room-presets.json`（房主保存的房间名/简介预设，纯数组 `[{id,name,roomName,description,createdAt,updatedAt}]`，所有账号共享；不含账号/Key/API/模型/音乐，不参与 `config.json`、`_applySave`、AI 预设或 Bot 预设）、`data/fonts/index.json`+字体文件（`server /api/fonts`）、`data/logs/`、`data/watchdog-room.json`、`data/updates/`（更新器备份与 `last-update.json`）。
 - 更新时这些文件由 `src/updater.js copySensitiveInfo` 全量复制到新版本（`data/updates/` 自身除外）：**新增持久化数据/新账号文件时务必检查此规则**。
 
 ## 新增配置字段的 touch list（常规）
 1. `src/config.js`：默认值（root/client/account/ai/music）、`normalizeAccountConfig`/`normalizeAiEntry`/`normalizeRootConfig`、旧字段兼容/清理；必要时 `normalizeStringList`。
-2. `src/server.js`：`_applySave` 读取/范围校验/保留敏感旧值、类型转换、保存后重登/推送；客户端全局项 `/api/client/config`；新预设字段 `_preparePresetAi`（AI 预设，是否包含由设计决定）/`_prepareBotPreset`（Bot 预设，仅白名单 Bot 字段，严格校验后写 `data/bot-presets.json`）。
+2. `src/server.js`：`_applySave` 读取/范围校验/保留敏感旧值、类型转换、保存后重登/推送；客户端全局项 `/api/client/config`；新预设字段 `_preparePresetAi`（AI 预设，是否包含由设计决定）/`_prepareBotPreset`（Bot 预设，仅白名单 Bot 字段，严格校验后写 `data/bot-presets.json`）；独立房间预设走 `/api/room/presets` 与 `_loadRoomPresets`/`_saveRoomPresets`，不经过 `_applySave`。
 3. `src/accounts.js`：`snapshot()`（及 `listAccounts()` 若列表用）返回给前端；运行时消费该字段的位置（`AIBrain`/`MusicManager` 直接读共享 `cfg` 引用）。
-4. `src/public/app.js`：表单生成 `build...Section`/`buildConfigHtml`、回填 `openConfig`/`onState`（注意 `cfgDrawerAccountId`/`render...`）、提交 `saveConfigModule`/`saveFeatureToggle`/`/api/client/config`、预设收集 `collectAiPresetFromForm`/`collectBotPresetFromForm`（Bot 预设独立收集与 `botPresetList`/`botPresets` 状态，不与 AI 预设混用）。
+4. `src/public/app.js`：表单生成 `build...Section`/`buildConfigHtml`、回填 `openConfig`/`onState`（注意 `cfgDrawerAccountId`/`render...`）、提交 `saveConfigModule`/`saveFeatureToggle`/`/api/client/config`、预设收集 `collectAiPresetFromForm`/`collectBotPresetFromForm`（Bot 预设独立收集与 `botPresetList`/`botPresets` 状态，不与 AI 预设混用）；房间预设是房主侧栏弹窗的独立模块（`roomPresetUi`/`openRoomPresetsModal` 等），不放进配置抽屉或任何配置预设。
 5. 文档/README、对应 `features/*.md`、`history/CHANGELOG.md`；如影响更新器复制（新数据文件）更新 `features/updater.md` 和测试。
 
 ## 坑点 / 不变量
