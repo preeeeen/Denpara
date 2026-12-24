@@ -4174,6 +4174,13 @@ let npUnlockHoldKey = '';          // 显式“解除锁定但不切歌”后，
 let npLockPopoverPinned = false;
 let npLockHoverTimer = null;
 let npLockHideTimer = null;
+/** 一起看悬浮窗打开且总开关开启时，音乐全部暂停避让；只读标记，不改写音乐房间锁/播放偏好。 */
+function watchMusicSuppressed() {
+    try {
+        const wt = window.WatchTogether;
+        return !!(wt && typeof wt.isMusicSuppressed === 'function' && wt.isMusicSuppressed());
+    } catch { return false; }
+}
 function npRoomLockWrite() {
     try {
         if (npRoomLockState) localStorage.setItem(NP_ROOM_LOCK_KEY, JSON.stringify(npRoomLockState));
@@ -4830,7 +4837,7 @@ function setNpPlayButton(icon, text) {
     b.title = icon + (text ? ' ' + text : '');
 }
 function syncNpPlay() {
-    if (!syncListenEnabled()) return;
+    if (!syncListenEnabled() || watchMusicSuppressed()) return;
     const info = npActiveInfo();
     if (!info || !info.url) return;
     const audio = $('npAudio');
@@ -4846,7 +4853,7 @@ function syncNpPlay() {
     audio.play().then(() => {
         if (attempt !== npAudioIntentRev) return;
         const lockedNow = npRoomLockGet();
-        if (!syncListenEnabled() || !npActive || !npActive.info || npActive.info.key !== info.key ||
+        if (!syncListenEnabled() || watchMusicSuppressed() || !npActive || !npActive.info || npActive.info.key !== info.key ||
             (lockedNow && npActive.roomId !== lockedNow.roomId)) {
             try { audio.pause(); } catch { /* 忽略 */ }
             return;
@@ -5178,6 +5185,36 @@ function updateNpBar() {
     const viewed = viewedNpInfo();
     const locked = npRoomLockGet();
     npRenderRoomLockButton(locked);
+    if (watchMusicSuppressed()) {
+        // 一起看打开期间：无论当前查看哪个聊天房间、是否开启了音乐房间锁，全部房间音乐都暂停避让。
+        // 保留 npRoomLockGet() 的锁定与 npSyncListenKnown；关闭一起看后由 syncWatchMusicHold 触发本函数恢复，
+        // 恢复顺序仍遵循现有策略：有音乐房间锁时只恢复锁定房间，否则走普通同步听规则。
+        npAudioIntentRev++;
+        npUnlockHoldKey = '';
+        setNpRoomNowUi(false);
+        if (audio && !audio.paused) audio.pause();
+        if (audio && audio.getAttribute('src')) {
+            audio.removeAttribute('src');
+            try { audio.load(); } catch { /* 忽略 */ }
+        }
+        if (audio && audio.dataset) delete audio.dataset.npKey;
+        npWantedPlay = false;
+        npLockedRetryNeeded = false;
+        npActive = null;
+        playBtn.disabled = true;
+        setNpPlayButton('🎬', '一起看避让');
+        titleEl.textContent = '🎬 正在一起看，音乐已暂停避让' + (locked ? '（保留锁定房间）' : '');
+        titleEl.title = '一起看悬浮窗打开期间所有房间的音乐都会暂停；关闭悬浮窗或关闭一起看总开关后自动恢复'
+            + (locked ? '，并优先恢复音乐房间锁定的【' + (locked.roomName || locked.roomId) + '】。' : '。');
+        if (openEl) openEl.style.display = 'none';
+        const heldBox = $('npBox');
+        if (heldBox && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+            heldBox.textContent = '一起看播放中，音乐已暂停避让；关闭一起看后恢复'
+                + (locked ? '锁定房间【' + (locked.roomName || locked.roomId) + '】的音乐。' : '。');
+        }
+        updateNpTime();
+        return;
+    }
     if (!syncListenEnabled()) {
         npAudioIntentRev++;
         npUnlockHoldKey = '';

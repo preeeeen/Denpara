@@ -32,20 +32,27 @@
 | [`features/updater.md`](features/updater.md) | 检查更新/下载安装/敏感信息复制/自动重启 |
 | [`features/frontend-panel.md`](features/frontend-panel.md) | `app.js`/`index.html`/`style.css` 面板交互与状态 |
 | [`features/lanshare.md`](features/lanshare.md) | 局域网分享模块（独立内网端口/可选密码/白名单脱敏/`/api/lanshare`/皮肤弹层入口） |
-| [`features/watch-together.md`](features/watch-together.md) | 一起看视频模块（独立同步服务/本地桥接代理与 B 站解析/📺 面板入口/SSE 同步与漂移校正） |
+| [`features/watch-together.md`](features/watch-together.md) | **一起看视频模块导航（先读）**：组成、接线、跨模块不变量、该选哪张小卡 |
+| [`features/watch-sync-server.md`](features/watch-sync-server.md) | 一起看同步服务：独立进程、房间/成员/房主、控制权、SSE、限流配额、快照 |
+| [`features/watch-bridge.md`](features/watch-bridge.md) | 一起看本地桥接：`WatchBridge`、同源 `/api/watch/*`、锁定模式、媒体代理、B 站解析与弹幕抓取 |
+| [`features/watch-frontend.md`](features/watch-frontend.md) | 一起看前端：悬浮窗、房间锁、自动/手动同步、断线保留本地播放、成员转让、弹幕 Canvas、音乐避让 |
+| [`features/watch-mse.md`](features/watch-mse.md) | 一起看 B 站 DASH→MSE：sidx、`DashMsePlayer`、双 SourceBuffer 缓冲、范围主备、seek/回收、失败回退 |
+| [`features/watch-together-reference.md`](features/watch-together-reference.md) | 一起看详细参考：完整协议表、实现细节、历史方案与逐项验证（按需深挖，非日常入口） |
 | [`features/launcher-watchdog.md`](features/launcher-watchdog.md) | 启动器（Windows 批处理/VBS、macOS）/watchdog 守护/停止脚本与健康探测 |
 | [`features/drrr-protocol.md`](features/drrr-protocol.md) | DRRR HTTP/Socket.IO/PoW/原生命令细节 |
 | [`how-to/with-ai-session.md`](how-to/with-ai-session.md) | 怎么给其他 AI 会话下任务最省 token |
 | [`how-to/testing.md`](how-to/testing.md) | 无真实数据的安全测试方法 |
 | [`how-to/release.md`](how-to/release.md) | 版本号、更新分支、Release、脱敏打包通用清单 |
-| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.2.0 / 1.1.7 / 1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
-| `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑） |
+| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.2.1 / 1.2.0 / 1.1.7 / 1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
+| `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑；识别顶层与 UMD/IIFE 包装模块内函数和 `prototype` 方法） |
 
 ## 维护规则
 
 - **AGENTS.md 是入口**：先改/确认它；任务路由表新增模块时同时加卡片和索引。
 - **功能卡只写稳定契约**：职责边界、入口符号、依赖/被谁调用、拥有的数据、配置字段、验证点、坑。不要复制整段实现，不写会过期的绝对行号。
 - **行号交给 `SYMBOL_MAP.md`**：代码变动后重新生成；不要把行号硬编码进功能卡。
+- **大卡按模块拆小**：一个模块一张「定位小卡」（职责/入口符号/不变量/验证），完整协议表和逐项历史验证可留在 `*-reference.md`；新增卡要同时登记到 [AGENTS.md](AGENTS.md) 任务路由和本 README 目录。
+- **新模块必须有索引**：新增 UMD/IIFE/独立前端模块时先跑刷新工具，确认 `SYMBOL_MAP.md` 不只有文件概览行、还有对应符号段；工具识别不到就扩展工具，不要默认缩进代码会被扫到。
 - **两份同步**：项目 `docs/dev/` 与工作区 `Denpara-开发文档/` 的通用文档保持相同；`LOCAL-WORKSPACE.md` 只在工作区外部版存在。更新时以项目 `docs/dev/` 为主，再把通用文件复制到工作区，保留外部版 `LOCAL-WORKSPACE.md`。
 - **不写敏感信息/本机绝对路径到项目版**：Tripcode、API Key、Cookie、真实房间/账号、Token 文件位置与内容、本机盘符路径都不要进项目 `docs/dev/`。
 - 文档和代码冲突时以源码为准，并当场把卡片改准确。
