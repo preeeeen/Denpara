@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// 扫描 Denpara 根目录的 JS/CSS/HTML，生成 docs/dev/SYMBOL_MAP.md 的符号索引（无依赖）。
+// 扫描 Denpara 源码，生成 docs/dev/SYMBOL_MAP.md 的符号索引（无依赖）。
+// 既识别普通顶层声明，也识别 UMD/IIFE 包装模块内同一缩进层的函数、箭头函数和 prototype 方法。
 // 用法：node docs/dev/tools/refresh-symbol-map.js --root . --out docs/dev/SYMBOL_MAP.md
 'use strict';
 const fs = require('fs');
@@ -58,6 +59,7 @@ const descriptions = {
     'src/colors.js': '名字颜色映射与持久化',
     'src/hanconv.js': '简繁转换',
     'src/server.js': 'PanelServer：HTTP 静态资源/API/SSE/配置保存/更新路由',
+    'src/lanshare.js': '局域网分享网关：独立内网端口 / 可选密码与会话 / 白名单反向代理与脱敏',
     'src/watch-sync-server.js': '一起看视频独立同步服务：房间元数据/成员/SSE/聊天/时间接口与 DRRR 房间自动绑定（零依赖 CLI）',
     'src/watch.js': '一起看视频本地桥接：data/watch.json 配置/同步服务转发/本机媒体代理/B 站解析',
     'src/updater.js': '在线更新：GitHub 分支版本检查 / ZIP 解压 / 敏感信息复制 / 程序替换',
@@ -66,6 +68,7 @@ const descriptions = {
     'src/public/app.js': '面板前端纯 JS：状态/SSE/渲染/配置/音乐/更新',
     'src/public/temp-log-viewer.js': '临时聊天记录查看器（独立模块）',
     'src/public/watch-together.js': '一起看视频前端独立模块（可拖动悬浮媒体框/正方形点播小框/跟随当前 DRRR 房间自动绑定/媒体同步）',
+    'src/public/watch-mse.js': '一起看 B 站 DASH→MSE 轻量播放层（sidx 索引/单 video 双 SourceBuffer 分片加载/seek 与缓存回收）',
     'src/public/avatar-palettes.js': '头像配色预设',
     'src/public/bot-commands.js': 'Bot 指令触发词共享定义/解析/校验（UMD）',
     'src/public/bot-events.js': 'Bot 自定义事件共享定义/校验/匹配/模板（UMD）',
@@ -78,7 +81,7 @@ const files = [];
 for (const rel of ['index.js', 'watchdog.js', ...fs.readdirSync(path.join(root, 'src'), { withFileTypes: true }).filter(e => e.isFile() && e.name.endsWith('.js')).map(e => 'src/' + e.name).sort()]) {
     if (fs.existsSync(path.join(root, rel))) files.push(rel);
 }
-for (const rel of ['src/public/app.js', 'src/public/temp-log-viewer.js', 'src/public/watch-together.js', 'src/public/avatar-palettes.js', 'src/public/bot-commands.js', 'src/public/bot-events.js']) if (fs.existsSync(path.join(root, rel))) files.push(rel);
+for (const rel of ['src/public/app.js', 'src/public/temp-log-viewer.js', 'src/public/watch-mse.js', 'src/public/watch-together.js', 'src/public/avatar-palettes.js', 'src/public/bot-commands.js', 'src/public/bot-events.js']) if (fs.existsSync(path.join(root, rel))) files.push(rel);
 
 function classSpans(lines) {
     const classes = [];
@@ -97,13 +100,38 @@ function classSpans(lines) {
     return classes;
 }
 function topFunctions(lines) {
-    const out = [];
+    const decls = [];
+    const arrows = [];
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const fm = line.match(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/) || line.match(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/);
-        if (fm) out.push({ name: fm[1], line: i + 1 });
+        const fm = line.match(/^(\s*)(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/);
+        if (fm) { decls.push({ name: fm[2], line: i + 1, indent: fm[1].length }); continue; }
+        const am = line.match(/^(\s*)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/);
+        if (am) arrows.push({ name: am[2], line: i + 1, indent: am[1].length });
     }
-    return out;
+    // 普通模块取顶层（缩进 0）；UMD/IIFE 包装模块取工厂函数体所在的缩进层（最小正缩进）。
+    // 不按“出现次数最多的缩进”判断：大函数内部会嵌很多同名回调（如 cleanup/onError），数量可能超过顶层声明。
+    const wrapped = /^\s*\(\s*function\b/m.test(lines.join('\n'));
+    let level = 0;
+    if (wrapped) {
+        const inner = decls.filter(d => d.indent > 0).map(d => d.indent);
+        if (inner.length) level = Math.min(...inner);
+        else {
+            const outer = arrows.filter(a => a.indent > 0).map(a => a.indent);
+            if (outer.length) level = Math.min(...outer);
+        }
+    }
+    return [...decls, ...arrows].filter(f => f.indent === level).sort((a, b) => a.line - b.line);
+}
+function prototypeMethods(lines) {
+    const groups = new Map();
+    for (let i = 0; i < lines.length; i++) {
+        const m = lines[i].match(/^\s*([A-Za-z_$][\w$]*)\.prototype\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\b/);
+        if (!m) continue;
+        if (!groups.has(m[1])) groups.set(m[1], []);
+        groups.get(m[1]).push({ name: m[2], line: i + 1 });
+    }
+    return [...groups.entries()].map(([name, members]) => ({ name, members }));
 }
 
 let md = '# Denpara 符号索引（自动生成）\n\n';
@@ -120,7 +148,8 @@ for (const rel of files) {
     const lines = linesOf(rel);
     const classes = classSpans(lines);
     const funcs = topFunctions(lines).filter(f => !classes.some(c => f.line > c.line && f.line < (c.end || 1e9)));
-    if (!classes.length && !funcs.length) continue;
+    const protos = prototypeMethods(lines);
+    if (!classes.length && !funcs.length && !protos.length) continue;
     md += `\n## ${rel}\n\n`;
     for (const c of classes) {
         md += `- **class \`${c.name}\`** — L${c.line}\n`;
@@ -130,6 +159,9 @@ for (const rel of files) {
     }
     if (funcs.length) {
         md += '- 顶层函数/箭头函数：' + funcs.map(f => `\`${f.name}\` L${f.line}`).join(' · ') + '\n';
+    }
+    for (const p of protos) {
+        md += `- **\`${p.name}.prototype\` 方法**：` + p.members.map(m => `\`${m.name}\` L${m.line}`).join(' · ') + '\n';
     }
 }
 

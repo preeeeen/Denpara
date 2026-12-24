@@ -1,209 +1,29 @@
-<div align="center">
-  <img src="Denpara.png" width="120" height="120" alt="Denpara" />
-  <h1>Denpara</h1>
-  <p>Denpara是一款同时管理ai与账号的drrr第三方客户端——不开面板也能守护房间。</p>
-  <p>
-    <img alt="Node.js" src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
-    <img alt="Platform" src="https://img.shields.io/badge/Windows-%E5%8F%8C%E5%87%BB%E5%8D%B3%E7%94%A8-0078D6?style=flat-square&logo=windows&logoColor=white" />
-    <img alt="Dependencies" src="https://img.shields.io/badge/npm%20install-%E6%97%A0%E9%9C%80-4B32C3?style=flat-square" />
-    <img alt="WebSocket" src="https://img.shields.io/badge/realtime-WebSocket-010101?style=flat-square&logo=socketdotio&logoColor=white" />
-  </p>
-</div>
+> **一起看测试版本不代表最终品质**
 
----
+# Denpara 1.2.1
 
-## ⚠️ 注意事项
+更新内容
 
-- 本项目为第三方 DRRR 客户端，与 DRRR 官方无关。
-- 请遵守 DRRR 社区规则！
-- 发言有官方限速（分段间隔 1.5~2.3 秒），触发限速会自动等待重试。
-- 点歌接口有频率限制，手动连点请间隔 10 秒以上。
-- `config.json`、`data/` 内含账号、API Key、会话 Cookie 与聊天记录，**不要上传或分享**。
+本次更新主要围绕「一起看」的播放体验、B 站支持和断线恢复，同时补上了手机分享端看弹幕等细节。
 
-## ✨ 功能一览
+## 一起看
 
-| 功能 | 说明 |
-|---|---|
-| 🤖 多账号并行 | 多账号同时在线，数据与运行状态互不影响。 |
-| 🔄 账号状态 | 在线 / 半静默 / 全静默 / 下线，右键头像切换。 |
-| 🧠 多 AI 大脑 | 每个 bot 可配多个模型与人设，串行回复不串台。 |
-| 🎵 点歌与 FM | 支持点播、专辑连播与 FM 漫游。 |
-| 📝 聊天记录 | 按房间保存不设上限，可多选导出 JSON / TXT。 |
-| 🔁 断线自愈 | WebSocket 优先，1 秒重连，断开房间后自动重进。 |
-| 🪟 后台守护 | 无窗口运行，崩溃自动重启，支持开机自启。 |
+- **B 站改用 MSE 合并音画**：把分开的视频轨和音频轨交给同一个播放器输出，减少切到后台或切换标签页后画面停住、回来又要变速追赶的问题；浏览器不支持或播放失败时会自动回退原来的双轨播放。
+- **自动同步可勾选，也能随时手动对齐**：取消了后台偷偷加减速的微调，改成「自动同步房主」勾选框和「同步到房主」按钮。取消勾选后只按自己的节奏看，想跟上房主时点一下按钮即可。
+- **所有观看者都能本地拖动和暂停**：普通观众拖进度条、暂停或继续只影响自己，不会打扰别人；自动同步中一旦自己动手就会自动转为手动模式。房主的操作仍会同步给保持自动同步的观众。
+- **房主拖动进度条更跟手**：拖动时本地画面实时预览、松手立即跳转，不再等服务器回包时弹回原位；弹幕也会跟着拖动预览走。松手只广播一次最终位置，同步失败会回到原来的房间时间线。
+- **瞬断不再中断本地播放**：同步连接短暂断开时，已经加载的视频会继续播放并在后台自动重连，不再清空画面或突然暂停。自动同步的观众如果发现房主在断线期间改了播放进度，重连后会直接对齐到最新位置。
+- **重连和身份刷新更可靠**：断线重连会重新确认房主身份，房主令牌过期导致控制失败时会自动刷新并重试一次；对时采样也会避开过期数据，减少网络抖动后的误判。
+- **修复缓冲遮罩残留和片尾鬼畜重播**：视频实际开始播放后「正在缓冲…」会自动消失；播完后停在片尾，不再被旧进度反复拉回重播，其他观众的片尾表现也保持一致。
+- **房间锁更省心**：在哪个房间点开小电视就锁定哪个房间，切聊天室或切账号不会打断正在看的内容；只有在另一个房间再次点开小电视时才会询问是否切换。
+- **成员列表和房主转让**：一起看悬浮框里可以展开成员列表，查看在线/离线状态和当前房主；房主可以把一起看的主持权限转给其他在线成员。
+- **看片时音乐自动避让**：打开一起看会暂停同步听并显示提示，关闭后恢复原来的音乐；避让期间不会改掉你锁定的音乐房间。
 
-## 🎨 皮肤界面预览
+## B 站支持
 
-面板左下角 🎨 可切换主题，当前共 10 套配色/皮肤。下面是 4 套独立制作的皮肤截图（左：Windows 桌面端 · 右：手机端）。
+- **清晰度不再只有 360P/480P**：匿名解析补上了未登录试看的公开参数，并优先选择兼容性更好的 AVC 编码，符合公开试看条件的视频可恢复到 720P/1080P。实际能选哪些清晰度仍取决于视频本身和 B 站权限，仍然不需要登录 Cookie。
+- **多 P 视频可选分 P，清晰度会记住**：房主可以在点播栏切换 B 站多 P 视频的分 P，切换后大家从新分 P 的开头一起看；清晰度选择按视频记在本机，下次打开会优先使用上次在该视频用过的档位。
+- **B 站录播弹幕**：支持在视频画面上显示 B 站录播的弹幕，可以单独开关，并调整透明度和字号，设置会记在当前浏览器。弹幕只在本机显示，不会同步给别人；目前只支持有弹幕的录播视频，不支持直播弹幕，通过局域网分享打开面板时也能加载。
+- **回退播放更稳定**：不支持 MSE 或遇到分片失败时自动回退原生双轨；原生双轨补了后台推帧保活，并保留独立音轨的本机音画对齐，减少切标签页后停住或不同步的情况。
 
-### 🏝️ 动物岛 · `island`
-
-> 暖奶油 · 薄荷绿 · 圆润立体
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![动物岛 桌面端](previews/denpara-island-pc.png) | ![动物岛 手机端](previews/denpara-island-mobile.png) |
-
-### 🎞️ 灰阶像素 · `dither`
-
-> 黑白灰 · 抖动网点 · 像素硬边
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![灰阶像素 桌面端](previews/denpara-dither-pc.png) | ![灰阶像素 手机端](previews/denpara-dither-mobile.png) |
-
-### 🖍️ 稚拙涂鸦 · `naive`
-
-> 奶油纸 · 蜡笔色 · 手绘线条
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![稚拙涂鸦 桌面端](previews/denpara-naive-pc.png) | ![稚拙涂鸦 手机端](previews/denpara-naive-mobile.png) |
-
-### 💿 Y2K 千禧未来 · `y2k`
-
-> 金属铬 · 电光蓝 · 像素星与果冻键
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![Y2K 桌面端](previews/denpara-y2k-pc.png) | ![Y2K 手机端](previews/denpara-y2k-mobile.png) |
-
-## 🚀 快速开始
-
-> 环境要求：**Node.js 22+**。无需 `npm install`，下载后直接运行。
-
-**1. 启动**
-
-- Windows：双击 `启动器\启动客户端.bat`
-- macOS：双击 `启动器/启动客户端-macOS.command`（首次若被系统拦截，右键 → 打开）
-- 或在项目目录执行：
-
-```bash
-node index.js
-```
-
-**2. 打开面板**
-
-浏览器访问 <http://127.0.0.1:5151>。首次使用也可以直接在面板左下角 `＋` 添加 bot / 聊天账号。
-
-**3. 填账号**
-
-编辑 `config.json` 的 `accounts`，或在面板中添加：
-
-- `account.name`：DRRR 用户名，上限 10 个字符
-- `account.tripcode`：登录 Tripcode，没有就留空
-- `account.device`（可选）：`desktop` / `mobile` / `tablet` / `tv` / `console` / `glass` / `watch` / `bot`
-
-> 旧版单账号配置会在首次启动时自动迁移，并备份为 `config.v1.bak.json`。
-
-**4. 配置 bot（可选）**
-
-- **AI**：配置 → AI 配置 → 模型，填写 API Key、接口地址（OpenAI 兼容）和模型名
-- **主人**：配置 → 名单 → 主人白名单，填写 `masterTripcode`，多个用逗号分隔
-- **房间**：三选一 —— 房间名（模糊匹配）、房间 ID、勾选「自动进入大厅第一个房间」；也可留空后从「大厅」手动进房
-
-**5. 长期挂机（可选）**
-
-| 方式 | 说明 |
-|---|---|
-| `启动器\启动守护.bat` | 每 10 秒检查客户端，崩溃后自动重启并回到上次房间；单实例锁 `127.0.0.1:5160`，日志在 `data/watchdog.log` |
-| `启动器\启动客户端-后台.vbs` | 无窗口后台运行 + 自动守护；用 `启动器\停止客户端-后台.vbs` 停止，日志在 `data/launcher.log` |
-| 计划任务 `Denpara-Background` | 登录后自动后台运行，详见下方命令 |
-
-> macOS 没有 `.bat` / `.vbs`，请使用 `启动器/启动守护-macOS.command`、`启动器/启动客户端-后台-macOS.command`、`启动器/停止客户端-后台-macOS.command`。
-
-```powershell
-schtasks /Run /TN "Denpara-Background"                  # 启动
-schtasks /End /TN "Denpara-Background"                  # 停止
-schtasks /Change /TN "Denpara-Background" /DISABLE      # 取消自启
-schtasks /Delete /TN "Denpara-Background" /F            # 删除
-```
-
-## 📱 手机版（APK）
-
-> ⚠️ **手机版完全不保活。** 切到后台、锁屏或断网后不会自动重连，也不会继续挂机；只适合临时打开面板手动查看和操作。
-
-- 下载：[Denpara-1.0.2.apk](https://github.com/preeeeen/Denpara/releases/download/v1.0.2/Denpara-1.0.2.apk)（约 124 MB）
-- 或前往 [Releases](https://github.com/preeeeen/Denpara/releases) 查看全部版本。
-- 仓库不收录安装包（超过 GitHub 单文件 100 MB 限制），以 Releases 附件形式提供。
-- 需要长期挂机请使用 Windows 版，并配合 `启动器\启动守护.bat` 或后台启动器。
-
-## 🧾 指令速查
-
-> 在房间聊天里直接发送即可。音乐指令需要该账号开启自动点歌（bot 默认开启，聊天账号默认关闭）；主人指令只对配置了 `masterTripcode` 的主人生效。
-
-### 🎵 音乐
-
-| 指令 | 说明 |
-|---|---|
-| `/点播 歌名` | 点一首歌（唯一点歌入口） |
-| `/点播专辑 专辑名` | 按曲目顺序连播整张专辑（最多 30 首） |
-| `/结束专辑` | 停止专辑连播（也认 `/停止专辑`、`/取消专辑`） |
-| `/继续专辑` | 从上次进度继续（也认 `/接着专辑`、`/继续播放专辑`） |
-| `/FM漫游` | 开启 FM 漫游，点种子歌后自动推荐相似歌曲 |
-| `/FM结束` | 停止 FM 漫游（也认 `/FM停止`、`/FM关掉`、`/FM停`） |
-
-### 👑 主人指令
-
-| 指令 | 说明 |
-|---|---|
-| `/开启模型` `/关闭模型` | 开关 AI 回复 |
-| `/开启报时` `/关闭报时` | 开关定时播报 |
-| `/开启欢迎` `/关闭欢迎` | 开关成员进出的欢迎 / 送别 |
-| `/开启插嘴` `/关闭插嘴` | 开关概率插嘴 |
-| `/房主` | 把房主转让给发送指令的主人（必须带 `/`） |
-| `/房名 [名称]` | 查看 / 修改房间名（需 bot 是房主） |
-| `/简介 [内容]` | 查看 / 修改房间简介（需 bot 是房主） |
-| `/人数 [数字]` | 查看 / 修改房间人数上限（需 bot 是房主） |
-| `/封禁 名字` | 加入黑名单；bot 是房主时立即封禁 |
-| `/解封 名字` | 移出黑名单并解封 |
-| `/黑名单` | 查看当前黑名单 |
-
-> 除 `/房主` 外，主人指令带不带 `/` 都可以；`/房名`、`/简介`、`/人数` 不带参数时返回当前值。
-
-## ⚙️ 工作原理
-
-| 环节 | 实现 |
-|---|---|
-| 登录 | GET `/` 解析 `#challenge` → 解 SHA-256 PoW → POST 官方表单 → 会话 Cookie `drrr-session-1` |
-| 进房 | `GET /lounge?api=json` 取 challenge → 解 PoW → POST `/room` |
-| 收消息 | Socket.IO 实时连接（path `/conn/`、auth `{last_time}`）：WebSocket 优先，失败 3 次回退 polling；`new-talk` 推送，`rewind` 补发；HTTP 轮询兜底 |
-| 成员进出 | 轮询 `room.users` 做列表差分 |
-| 发消息 | `POST /room/?ajax=1&api=json`（`message` / `to` 私聊 / `loudness=3` 悄悄话 / `/me` 为动作） |
-| 点歌 | `POST /room/?ajax=1`（`music=music&url=歌曲页面&name=显示名`） |
-| 限速 | 返回等待秒数或 429/503 时自动退避重试 |
-| 保活 | 维持 `/conn/` 长连接；心跳 ping/pong；断线 1s 快速重连；`last_time` 断线补发；被踢 / 会话过期自动重登 + 重进 |
-| 管理 | `kick` / `ban` / `unban` / `new_host` |
-
-## 📁 文件结构
-
-完整目录与模块说明见 [`docs/文件结构.md`](docs/文件结构.md)。
-
-## 📂 数据目录
-
-运行数据默认保存在客户端目录的 `data/` 下，已通过 `.gitignore` 排除，不会进入仓库：
-
-```text
-data/
-├── accounts/<accountId>/
-│   ├── memory.json             AI 记忆
-│   ├── chatlogs/               聊天记录（room-<房间ID>.json + index.json）
-│   ├── extra.json / banlist.json / album-resume.json / colors.json
-│   ├── session.json            登录会话复用（含 Cookie，请勿分享）
-│   ├── music-favorites.json / music-history.json
-│   └── ...
-├── fonts/                      导入字体（index.json + 字体文件）
-├── ai-presets.json             AI 预设
-├── watchdog.log / launcher.log
-```
-
-- 登录成功后把会话 Cookie 与 profile 保存到 `session.json`，并校验用户名、Tripcode 哈希、icon、设备、语言；重启后身份一致直接复用，身份不匹配或文件损坏会自动忽略并重新登录。
-- 迁移到新客户端：复制 `data/`（含 `data/fonts/`）、`config.json`，以及个人版差异文件 `src/personal.js`、`src/public/personal.js` 即可。
-
-## 👥 Contributors
-
-- [kd1uUNLs4o](https://github.com/kd1uUNLs4o)
-
-## 🚧 待施工
-
-- 鸣谢项目
+> 提示：一起看仍处于测试阶段，不同浏览器、网络和视频源下的表现可能有差异，实际体验不代表最终品质。

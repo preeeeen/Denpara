@@ -13,12 +13,26 @@
     var WT_KEY_ROOM_LOCK = 'drrr-watch-room-lock';
     var WT_KEY_FLOAT_POS = 'denpara.watch.float.pos';
     var WT_KEY_FLOAT_SIZE = 'denpara.watch.float.size';
+    var WT_KEY_QUALITY = 'denpara.watch.quality.v1';
+    var WT_KEY_DANMAKU = 'denpara.watch.danmaku.v1';
+    var WT_KEY_AUTOSYNC = 'denpara.watch.autosync.v1';
     var FLOAT_MIN_W = 240;
     var FLOAT_MAX_W = 1200;
     var TICK_MS = 500;
     var PING_MS = 10000;
     var CONTEXT_POLL_MS = 1000;
     var BIND_RETRY_MS = 5000;
+    var CLOCK_SAMPLE_MAX_AGE_MS = 120000;
+    var CLOCK_SAMPLE_MAX = 8;
+    var RECONNECT_BASE_MS = 1000;
+    var RECONNECT_MAX_MS = 15000;
+    // 仅用于原生双轨回退：Chromium 会在后台标签页暂停无音轨纯视频元素，推帧保活避免画面停住。
+    var FRAME_KEEPALIVE_MS = 1000;
+    var DM_SCROLL_MS = 8000;
+    var DM_FIXED_MS = 4000;
+    var DM_OPACITY_MIN = 0.1;
+    var DM_FONT_MIN = 12;
+    var DM_FONT_MAX = 32;
 
     var WT = {
         inited: false,
@@ -29,8 +43,10 @@
         lock: null,
         lockLoaded: false,
         promptBusy: false,
-        switchDeclined: '',
-        peekCache: new Map(),
+        membersOpen: true,
+        membersSig: '',
+        transferBusyId: '',
+        musicHold: false,
         binding: null,
         bindingBusy: false,
         bindSeq: 0,
@@ -41,14 +57,27 @@
         memberKey: '',
         hostToken: '',
         isHost: false,
+        // state = 本机实际采用的播放时间线（房主/自动同步/手动同步时更新，手动自由播放时只由本机操作更新）；
+        // roomState = 服务端最新权威房间状态（手动模式下仍持续接收，供「同步到房主」和偏差提示使用）。
         state: null,
+        roomState: null,
         prevVersion: 0,
+        initialStateApplied: false,
+        autoSync: true,
+        syncOffline: false,
+        offlinePending: false,
         members: [],
         chat: [],
         es: null,
         connected: false,
         offset: 0,
         offsetSamples: [],
+        pingBusy: false,
+        clockEpoch: 0,
+        reconnectTimer: null,
+        reconnectAttempts: 0,
+        reconnecting: false,
+        reconnectFailedDuringAttempt: false,
         tickTimer: null,
         pingTimer: null,
         media: null,
@@ -56,16 +85,114 @@
         loadSeq: 0,
         resolveCache: new Map(),
         qualityPref: new Map(),
+        partCache: new Map(),
+        partBusy: false,
+        dmEnabled: true,
+        dmOpacity: 0.85,
+        dmFontSize: 22,
+        dmCid: 0,
+        dmStatus: 'idle',
+        dmError: '',
+        dmItems: [],
+        dmLayout: [],
+        dmLayoutKey: '',
+        dmCache: new Map(),
+        dmRaf: 0,
+        dmLastFrameKey: '',
         retryKey: '',
+        endedKey: '',
+        endedVersion: 0,
         volume: 0.8,
         muted: false,
         dragging: false,
+        scrubTarget: 0,
+        scrubRaf: 0,
         pendingGesture: false,
         stage: '空闲',
-        syncBusy: false
+        syncBusy: false,
+        loadingSource: false,
+        mseFailed: {},
+        frameKeepTimer: null,
+        frameKeepCanvas: null,
+        frameKeepCtx: null
     };
 
     function el(id) { return document.getElementById(id); }
+
+    /** 读取/保存 B 站清晰度偏好：按 BV + cid（同一视频不同分P可各自记忆）存 localStorage，不跨页面共享播放状态。 */
+    function loadQualityPrefs() {
+        try {
+            var raw = localStorage.getItem(WT_KEY_QUALITY);
+            if (!raw) return;
+            var obj = JSON.parse(raw);
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+            var keys = Object.keys(obj);
+            for (var i = 0; i < keys.length; i++) {
+                var k = String(keys[i]);
+                var n = Number(obj[k]);
+                if (/^BV[0-9A-Za-z]{10}:\d+$/.test(k) && isFinite(n) && n > 0) WT.qualityPref.set(k, Math.floor(n));
+            }
+        } catch (e) { /* 本地存储坏数据按无偏好处理 */ }
+    }
+
+    function saveQualityPrefs() {
+        try {
+            var entries = Array.from(WT.qualityPref.entries());
+            if (entries.length > 100) entries = entries.slice(entries.length - 100);
+            var obj = {};
+            for (var i = 0; i < entries.length; i++) obj[String(entries[i][0])] = Number(entries[i][1]);
+            localStorage.setItem(WT_KEY_QUALITY, JSON.stringify(obj));
+        } catch (e) { /* 本地存储不可用时仍保留本次页面内存偏好 */ }
+    }
+
+    loadQualityPrefs();
+
+    function loadDanmakuPrefs() {
+        try {
+            var raw = localStorage.getItem(WT_KEY_DANMAKU);
+            if (!raw) return;
+            var obj = JSON.parse(raw);
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+            if (typeof obj.enabled === 'boolean') WT.dmEnabled = obj.enabled;
+            var op = Number(obj.opacity);
+            if (isFinite(op) && op >= DM_OPACITY_MIN && op <= 1) WT.dmOpacity = op;
+            var fs = Number(obj.fontSize);
+            if (isFinite(fs)) WT.dmFontSize = Math.max(DM_FONT_MIN, Math.min(DM_FONT_MAX, Math.round(fs)));
+        } catch (e) { /* 坏数据回退默认设置 */ }
+    }
+
+    function saveDanmakuPrefs() {
+        try {
+            localStorage.setItem(WT_KEY_DANMAKU, JSON.stringify({ enabled: !!WT.dmEnabled, opacity: WT.dmOpacity, fontSize: WT.dmFontSize }));
+        } catch (e) { /* 本地存储不可用时仅当前页面生效 */ }
+    }
+
+    /** 自动同步房主：勾选=跟随房主的明确操作（硬 seek）；不勾选=本机自由播放，只点「同步到房主」才对齐。默认勾选。 */
+    function loadAutoSyncPref() {
+        try {
+            var raw = localStorage.getItem(WT_KEY_AUTOSYNC);
+            if (raw === '0') WT.autoSync = false;
+            else if (raw === '1') WT.autoSync = true;
+        } catch (e) { /* 本地存储不可用时保持默认 true */ }
+    }
+
+    function saveAutoSyncPref() {
+        try { localStorage.setItem(WT_KEY_AUTOSYNC, WT.autoSync ? '1' : '0'); } catch (e) { /* 忽略 */ }
+    }
+
+    loadDanmakuPrefs();
+    loadAutoSyncPref();
+
+    /** 一起看悬浮窗打开且总开关开启时，通知音乐模块暂停避让（不改写音乐房间锁）。 */
+    function syncWatchMusicHold() {
+        var hold = !!(WT.modalOpen && WT.config && WT.config.enabled !== false);
+        if (WT.musicHold === hold) return;
+        WT.musicHold = hold;
+        try {
+            if (typeof window.updateNpBar === 'function') window.updateNpBar();
+        } catch (e) { /* 音乐模块异常不影响一起看 */ }
+    }
+
     function wtNotify(msg, ms) {
         if (typeof window.toast === 'function') { window.toast(msg, ms || 2600); return; }
         var t = el('toast');
@@ -177,6 +304,7 @@
             '          <span class="wt-room-name" id="wtRoomLabel"></span>' +
             '          <span class="wt-badge" id="wtRoleBadge">观众</span>' +
             '          <span class="wt-badge" id="wtOnlineBadge">0 人在线</span>' +
+            '          <button type="button" id="wtMembersToggle" class="wt-members-toggle" aria-expanded="true" title="收起一起看成员列表">成员 ▾</button>' +
             '          <span class="wt-status-inline">' +
             '            <span class="wt-st wt-st-conn"><span class="wt-st-k">连接：</span><b id="wtStatus">未连接</b></span>' +
             '            <span class="wt-st wt-st-skew"><span class="wt-st-k">时间差：</span><b id="wtSkew">-</b></span>' +
@@ -188,16 +316,24 @@
             '          <span class="wt-toggle-slot" id="wtToggleSlot"></span>' +
             '        </div>' +
             '        <div class="hint wt-lock-hint" id="wtLockHint" hidden></div>' +
+            '        <div class="wt-members-panel" id="wtMembersPanel">' +
+            '          <div class="wt-members-list" id="wtMembersList"></div>' +
+            '        </div>' +
             '        <div class="wt-main">' +
             '          <div class="wt-stage">' +
             '            <div class="wt-video-wrap" id="wtVideoWrap">' +
             '              <video id="wtVideo" playsinline preload="auto"></video>' +
             '              <audio id="wtAudio" preload="auto"></audio>' +
+            '              <canvas class="wt-danmaku-canvas" id="wtDanmakuCanvas" aria-hidden="true"></canvas>' +
             '              <div class="wt-overlay" id="wtOverlay">等待房主选择视频</div>' +
+            '            </div>' +
+            '            <div class="wt-sync-row">' +
+            '              <label class="wt-auto-sync" id="wtAutoSyncLabel" title="勾选：房主播放/暂停、拖动、换片时自动硬对齐；不勾选：本机自由播放，只有点「同步到房主」才对齐"><input type="checkbox" id="wtAutoSync" checked> 自动同步房主</label>' +
+            '              <button type="button" id="wtResync" title="立即对齐房主当前播放的视频、进度与播放状态">同步到房主</button>' +
+            '              <span class="wt-drift-hint" id="wtDriftHint"></span>' +
             '            </div>' +
             '            <div class="wt-controls">' +
             '              <button type="button" id="wtPickToggle" class="wt-pick-toggle" aria-expanded="false" title="展开/收起点播栏">＋ 点播</button>' +
-            '              <button type="button" id="wtResync" title="按服务端时间线重新对齐本机播放">同步</button>' +
             '              <button type="button" id="wtPlayBtn" disabled title="播放">▶</button>' +
             '              <input type="range" id="wtSeek" min="0" max="1000" step="1" value="0" disabled>' +
             '              <span class="wt-time" id="wtTime">00:00 / 00:00</span>' +
@@ -207,6 +343,12 @@
             '              </span>' +
             '              <button type="button" id="wtFullBtn" title="全屏">⛶</button>' +
             '            </div>' +
+            '            <div class="wt-dm-bar" id="wtDanmakuBar" hidden>' +
+            '              <label class="wt-dm-enable" title="只影响本机弹幕显示"><input type="checkbox" id="wtDanmakuEnabled" checked> 弹幕</label>' +
+            '              <label class="wt-dm-opt" title="弹幕不透明度（只影响本机）">透明度 <input type="range" id="wtDanmakuOpacity" min="0.1" max="1" step="0.05" value="0.85"></label>' +
+            '              <label class="wt-dm-opt" title="弹幕字号（只影响本机）">字号 <input type="range" id="wtDanmakuSize" min="12" max="32" step="1" value="22"></label>' +
+            '              <span class="wt-dm-status" id="wtDanmakuStatus"></span>' +
+            '            </div>' +
             '            <div class="wt-pick-box" id="wtPickBox" hidden>' +
             '              <div class="wt-source" id="wtSourceRow">' +
             '                <div class="wt-source-main">' +
@@ -215,6 +357,7 @@
             '                </div>' +
             '                <div class="wt-source-actions">' +
             '                  <button type="button" id="wtReloadBili" hidden title="重新向 B 站获取播放地址">重新解析</button>' +
+            '                  <select id="wtBiliPart" hidden title="选择 B 站视频分P（房主切换会同步全房）"></select>' +
             '                  <select id="wtQuality" hidden title="本机清晰度（只影响自己观看）"></select>' +
             '                </div>' +
             '              </div>' +
@@ -406,6 +549,7 @@
             updateToggleUi();
             updateConfigUi();
             updateTokenUi();
+            syncWatchMusicHold();
         } else if (r && r.error) {
             setConnState('读取本地配置失败：' + r.error, true);
         }
@@ -756,20 +900,6 @@
         }
     }
 
-    async function wtPeekRoom(roomId) {
-        if (!roomId) return null;
-        var cached = WT.peekCache.get(roomId);
-        if (cached && Date.now() - cached.at < 4000) return cached.result;
-        var r = await wtGet('/api/watch/drrr/peek?drrrRoomId=' + encodeURIComponent(roomId) + '&_=' + Date.now());
-        var res = (r && r.ok) ? r : null;
-        WT.peekCache.set(roomId, { at: Date.now(), result: res });
-        return res;
-    }
-
-    function lockedVideoActive(lock) {
-        return !!(lock && WT.roomId && WT.binding && WT.binding.drrrRoomId === lock.drrrRoomId && WT.state && WT.state.video);
-    }
-
     async function wtSwitchLockToRoom(room, reason) {
         watchLockSet({
             drrrRoomId: room.roomId,
@@ -777,12 +907,46 @@
             memberName: room.name || '',
             lockedAt: Date.now()
         });
-        WT.switchDeclined = '';
         WT.bindRetryAt = 0;
         await wtLeaveRoom(true);
-        WT.peekCache.clear();
         if (reason) wtNotify(reason, 2600);
         await wtSyncDrrrBinding(true);
+    }
+
+    /**
+     * 只有在悬浮窗已打开时，用户再次点击小电视图标且当前查看的是另一个聊天房间，才询问是否切换一起看房间。
+     * 普通的切账号/切聊天室由 wtSyncDrrrBinding 保持原锁定房间，不自动弹窗、不自动切走。
+     */
+    async function wtPromptSwitchToViewedRoom() {
+        if (!WT.modalOpen || WT.config.enabled === false) return false;
+        if (WT.promptBusy) return false;
+        var active = readDrrrContext();
+        var lock = watchLockRead();
+        if (!lock || !active.ready || !active.inRoom || !active.roomId || active.roomId === lock.drrrRoomId) return false;
+        var oldName = lock.drrrRoomName || lock.drrrRoomId;
+        var newName = active.roomName || active.roomId;
+        WT.promptBusy = true;
+        try {
+            var ok = await wtConfirm(
+                '当前一起看已锁定聊天房间【' + oldName + '】。\n' +
+                '是否解除原来的房间锁定，并切换到当前聊天房间【' + newName + '】的一起看？\n' +
+                '确认切换后原房间的观看将停止；取消则继续保持当前锁定与播放。',
+                { title: '切换一起看房间？', okText: '解除并切换', cancelText: '保持当前' }
+            );
+            if (!ok) return false;
+            var again = readDrrrContext();
+            var curLock = watchLockRead();
+            if (!WT.modalOpen || !curLock || curLock.drrrRoomId !== lock.drrrRoomId) return false;
+            if (!again.ready || !again.inRoom || !again.roomId) return false;
+            await wtSwitchLockToRoom({
+                roomId: again.roomId,
+                roomName: again.roomName,
+                name: again.name
+            }, '已切换到「' + (again.roomName || again.roomId) + '」的一起看');
+            return true;
+        } finally {
+            WT.promptBusy = false;
+        }
     }
 
     function setBindingHint(text, bad) {
@@ -820,7 +984,7 @@
                 if (r && r.ok && r.roomId && r.memberId && r.memberKey) {
                     wtPost('/api/watch/rooms/' + encodeURIComponent(r.roomId) + '/leave', { memberId: r.memberId, key: r.memberKey }).catch(function () {});
                 }
-                return;
+                return false;
             }
             if (!r || !r.ok) {
                 WT.binding = { key: key, drrrRoomId: ctx.roomId, drrrRoomName: ctx.roomName, memberName: ctx.name, syncUrl: WT.config.syncUrl };
@@ -828,7 +992,7 @@
                 var err = (r && r.error) || '未知错误';
                 setBindingHint('加入锁定房间「' + ctx.roomName + '」的一起看失败：' + err + '（稍后自动重试）', true);
                 if (force) wtNotify('一起看连接失败：' + err, 3600);
-                return;
+                return false;
             }
             WT.binding = { key: key, drrrRoomId: ctx.roomId, drrrRoomName: ctx.roomName, memberName: ctx.name, syncUrl: WT.config.syncUrl };
             enterRoom({
@@ -845,12 +1009,14 @@
                 : '已保持锁定房间：' + ctx.roomName + '（当前没有本地在线账号在房，连接与播放保持）',
                 !hasObs);
             if (force) wtNotify((r.isHost ? '已进入一起看（你是房主）：' : '已进入一起看：') + ctx.roomName, 2600);
+            return true;
         } catch (e) {
-            if (seq !== WT.bindSeq) return;
+            if (seq !== WT.bindSeq) return false;
             WT.binding = { key: key, drrrRoomId: ctx.roomId, drrrRoomName: ctx.roomName, memberName: ctx.name, syncUrl: WT.config.syncUrl };
             WT.bindRetryAt = Date.now() + BIND_RETRY_MS;
             setBindingHint('加入一起看失败：' + ((e && e.message) || e) + '（稍后自动重试）', true);
             if (force) wtNotify('一起看连接失败');
+            return false;
         } finally {
             if (seq === WT.bindSeq) WT.bindingBusy = false;
         }
@@ -863,7 +1029,6 @@
             WT.binding = null;
             WT.bindRetryAt = 0;
             watchLockSet(null);
-            WT.switchDeclined = '';
             setNoRoom(false);
             setBindingHint('一起看已关闭；点击右上角「开启一起看」可重新进入当前 DRRR 房间', false);
             updateLockUi();
@@ -933,71 +1098,8 @@
         }
         if (lockChanged) watchLockSet(lock);
 
-        // 当前查看账号进入另一个 DRRR 房间：参考点歌房间锁——
-        // 已有一起看视频或新房间有视频时询问（默认保持锁定不打断播放）；两边都没视频才自动跟随。
-        // 尚未连上锁定房间（不知道其中是否有视频）时先完成锁定房间绑定，下一轮再判断。
-        var lockBoundWithState = !!(WT.roomId && WT.binding && WT.binding.drrrRoomId === lock.drrrRoomId && WT.state);
-        var otherRoom = !!(active.inRoom && active.roomId && active.roomId !== lock.drrrRoomId);
-        if (otherRoom && lockBoundWithState) {
-            var declineKey = String(active.accountId || '') + '|' + active.roomId;
-            if (WT.switchDeclined !== declineKey) {
-                if (WT.promptBusy) return;
-                WT.promptBusy = true;
-                try {
-                    var lockedHasVideo = lockedVideoActive(lock);
-                    var otherInfo = null;
-                    if (!lockedHasVideo) {
-                        otherInfo = await wtPeekRoom(active.roomId);
-                        var curLock0 = watchLockRead();
-                        if (!WT.modalOpen || !curLock0 || curLock0.drrrRoomId !== lock.drrrRoomId) return;
-                        // 查询失败（网络/同步服务暂时不可用）不视为“无视频”，保持锁定等待下一轮
-                        if (!otherInfo) return;
-                    }
-                    var otherHasVideo = !!(otherInfo && otherInfo.hasVideo);
-                    var stillActive = readDrrrContext();
-                    if (!stillActive.ready || !stillActive.inRoom || stillActive.roomId !== active.roomId) return;
-                    if (lockedHasVideo || otherHasVideo) {
-                        var lockedName = lock.drrrRoomName || lock.drrrRoomId;
-                        var otherName = active.roomName || active.roomId;
-                        var msg;
-                        if (lockedHasVideo && otherHasVideo) {
-                            msg = '当前一起看已锁定房间【' + lockedName + '】并正在播放视频；\n当前 DRRR 房间【' + otherName + '】的一起看也正在播放视频。\n是否解除锁定并切换到当前房间？取消将保持锁定，当前播放不会中断。';
-                        } else if (lockedHasVideo) {
-                            msg = '当前一起看已锁定房间【' + lockedName + '】并正在播放视频。\n是否解除锁定并切换到当前 DRRR 房间【' + otherName + '】的一起看？取消将保持锁定，当前播放不会中断。';
-                        } else {
-                            msg = '当前 DRRR 房间【' + otherName + '】的一起看正在播放视频。\n是否解除锁定并切换到当前房间？取消将保持在锁定房间【' + lockedName + '】。';
-                        }
-                        var ok = await wtConfirm(msg, { title: '切换一起看房间？', okText: '解除并切换', cancelText: '保持当前' });
-                        var curLock1 = watchLockRead();
-                        if (!WT.modalOpen || !curLock1 || curLock1.drrrRoomId !== lock.drrrRoomId) return;
-                        if (!ok) {
-                            WT.switchDeclined = declineKey;
-                            updateLockUi();
-                        } else {
-                            var afterPrompt = readDrrrContext();
-                            if (!afterPrompt.ready || !afterPrompt.inRoom || afterPrompt.roomId !== active.roomId) return;
-                            await wtSwitchLockToRoom({
-                                roomId: active.roomId,
-                                roomName: active.roomName,
-                                name: active.name
-                            }, '已切换到当前 DRRR 房间的一起看');
-                            return;
-                        }
-                    } else {
-                        await wtSwitchLockToRoom({
-                            roomId: active.roomId,
-                            roomName: active.roomName,
-                            name: active.name
-                        }, '');
-                        return;
-                    }
-                } finally {
-                    WT.promptBusy = false;
-                }
-            }
-        } else if (!otherRoom && WT.switchDeclined) {
-            WT.switchDeclined = '';
-        }
+        // 切换到其他聊天房间/账号时只保持原一起看房间锁定并继续播放：这里不自动弹窗、不自动跟随。
+        // 只有用户在另一个聊天房间再次点击小电视图标时，才由 wtPromptSwitchToViewedRoom() 询问是否切换。
 
         setNoRoom(false);
         updateLockUi();
@@ -1048,14 +1150,23 @@
         var key = WT.memberKey;
         WT.bindSeq++;
         WT.bindingBusy = false;
+        cancelWatchReconnect(true);
+        WT.reconnecting = false;
+        WT.reconnectFailedDuringAttempt = false;
+        WT.dragging = false;
+        cancelScrubPreview();
         stopSyncTimers();
         closeStream();
         stopMedia();
         WT.roomId = ''; WT.memberId = ''; WT.memberKey = ''; WT.hostToken = '';
-        WT.isHost = false; WT.state = null; WT.prevVersion = 0; WT.members = []; WT.chat = [];
+        WT.isHost = false; WT.state = null; WT.roomState = null; WT.prevVersion = 0; WT.initialStateApplied = false; WT.syncOffline = false; WT.offlinePending = false; WT.members = []; WT.chat = [];
         WT.loadedKey = ''; WT.media = null; WT.loadSeq++;
+        WT.endedKey = ''; WT.endedVersion = 0;
         WT.binding = null;
         WT.bindRetryAt = 0;
+        WT.dmItems = []; WT.dmLayout = []; WT.dmLayoutKey = ''; WT.dmCid = 0; WT.dmStatus = 'idle'; WT.dmError = '';
+        clearDanmakuCanvas();
+        syncDanmakuForVideo();
         if (el('wtRoomPanel')) el('wtRoomPanel').hidden = true;
         updateRoomUi();
         if (roomId && memberId) {
@@ -1067,15 +1178,37 @@
     }
 
     function enterRoom(sess, initialState) {
+        // 同房间重连（短暂 SSE/网络闪断后重新 enter）：一律保留当前媒体与本地时间线，不销毁 MSE/不清 src；
+        // 房主/自动同步/手动观看者都只在同步层恢复，本地播放不中断。首次进房或切房仍走下方完整重置。
+        var keepLocalOnReconnect = !!(WT.roomId && sess && WT.roomId === sess.roomId &&
+            WT.media && WT.state && WT.state.video);
         WT.roomId = sess.roomId;
         WT.memberId = sess.memberId;
         WT.memberKey = sess.memberKey;
         WT.hostToken = sess.hostToken || '';
         WT.isHost = !!sess.isHost;
-        WT.state = null; WT.prevVersion = 0; WT.members = []; WT.chat = [];
-        WT.loadedKey = ''; WT.media = null; WT.offsetSamples = [];
+        if (keepLocalOnReconnect) {
+            var wasOfflineReconnect = WT.offlinePending === true || WT.syncOffline === true;
+            WT.roomState = null;
+            WT.members = []; WT.chat = [];
+            // 保留本机时钟偏移与 WT.offset；新连接 onopen 会重新采样并更新。
+            WT.offsetSamples = []; WT.pingBusy = false; WT.clockEpoch++;
+            cancelWatchReconnect(true);
+            if (el('wtNoRoom')) el('wtNoRoom').hidden = true;
+            if (el('wtRoomPanel')) el('wtRoomPanel').hidden = false;
+            saveSession();
+            openStream();
+            if (initialState) wtApplyState(initialState, undefined, wasOfflineReconnect);
+            WT.offlinePending = false;
+            updateRoomUi();
+            return;
+        }
+        WT.state = null; WT.roomState = null; WT.prevVersion = 0; WT.initialStateApplied = false; WT.syncOffline = false; WT.offlinePending = false; WT.members = []; WT.chat = [];
+        WT.loadedKey = ''; WT.media = null; WT.offsetSamples = []; WT.offset = 0; WT.pingBusy = false; WT.clockEpoch++;
         WT.retryKey = ''; WT.stage = '空闲';
+        WT.endedKey = ''; WT.endedVersion = 0;
         WT.resolveCache = new Map();
+        cancelWatchReconnect(true);
         if (el('wtNoRoom')) el('wtNoRoom').hidden = true;
         if (el('wtRoomPanel')) el('wtRoomPanel').hidden = false;
         saveSession();
@@ -1092,6 +1225,89 @@
         WT.connected = false;
     }
 
+    function cancelWatchReconnect(resetAttempts) {
+        if (WT.reconnectTimer) {
+            clearTimeout(WT.reconnectTimer);
+            WT.reconnectTimer = null;
+        }
+        if (resetAttempts) WT.reconnectAttempts = 0;
+    }
+
+    function scheduleWatchReconnect() {
+        if (WT.reconnectTimer || WT.reconnecting) return;
+        if (!WT.modalOpen || !WT.roomId || WT.config.enabled === false || !WT.binding) return;
+        var attempt = Math.max(1, Number(WT.reconnectAttempts) || 1);
+        var delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, Math.max(0, attempt - 1)));
+        WT.reconnectTimer = setTimeout(function () {
+            WT.reconnectTimer = null;
+            reconnectWatchSession();
+        }, delay);
+    }
+
+    /** 断线后不依赖 EventSource 的盲目重试：重新 enter 刷新成员身份、房主令牌并重建 SSE。 */
+    async function reconnectWatchSession() {
+        if (WT.reconnecting) return;
+        if (!WT.modalOpen || !WT.roomId || WT.config.enabled === false || !WT.binding) return;
+        if (WT.bindingBusy) {
+            WT.reconnectTimer = setTimeout(function () { WT.reconnectTimer = null; reconnectWatchSession(); }, 300);
+            return;
+        }
+        WT.reconnecting = true;
+        WT.reconnectFailedDuringAttempt = false;
+        var ok = false;
+        try {
+            setStage((WT.media && WT.state && WT.state.video) ? '本机播放（同步离线）' : '重连中');
+            ok = !!(await wtRefreshWatchIdentity());
+        } catch (e) { ok = false; }
+        WT.reconnecting = false;
+        if (ok && !WT.reconnectFailedDuringAttempt) return;
+        WT.reconnectFailedDuringAttempt = false;
+        WT.reconnectAttempts = Math.min(10, (Number(WT.reconnectAttempts) || 0) + 1);
+        scheduleWatchReconnect();
+    }
+
+    /** 浏览器恢复联网或页面重新可见且连接尚未恢复时，提前一次重连尝试。 */
+    function nudgeWatchReconnect() {
+        if (!WT.modalOpen || WT.connected || WT.reconnecting) return;
+        if (!WT.roomId || WT.config.enabled === false || !WT.binding) return;
+        cancelWatchReconnect(false);
+        WT.reconnectAttempts = 1;
+        scheduleWatchReconnect();
+    }
+
+    function handleWatchStreamError(es) {
+        if (WT.es !== es) return;
+        WT.connected = false;
+        WT.syncOffline = true;
+        WT.offlinePending = true;
+        try { es.close(); } catch (e) { /* 忽略 */ }
+        WT.es = null;
+        WT.pingBusy = false;
+        WT.clockEpoch++;
+        if (WT.pingTimer) { clearInterval(WT.pingTimer); WT.pingTimer = null; }
+        WT.offsetSamples = [];
+        // 同步连接断开只影响“是否继续跟随房主”，绝不清媒体/暂停/弹窗遮挡本地画面；
+        // 房主、自动同步观看者、手动观看者一律保持当前本地播放与时间线，后台重连。
+        var hasLocalPlayback = !!(WT.media && WT.state && WT.state.video);
+        if (hasLocalPlayback) {
+            setSourceHint('同步连接已断开，本机播放继续；正在后台自动重连…');
+            setStage('本机播放（同步离线）');
+        } else {
+            setOverlay('同步连接已断开，正在自动重连…');
+            setSourceHint('同步连接已断开，正在自动重连…');
+            setStage('重连中');
+        }
+        updateRoomUi();
+        if (WT.reconnecting) {
+            WT.reconnectFailedDuringAttempt = true;
+            return;
+        }
+        if (WT.modalOpen && WT.roomId && WT.config.enabled !== false && WT.binding) {
+            WT.reconnectAttempts = Math.min(10, (Number(WT.reconnectAttempts) || 0) + 1);
+            scheduleWatchReconnect();
+        }
+    }
+
     function openStream() {
         closeStream();
         if (!WT.roomId || !WT.memberId || !WT.memberKey) return;
@@ -1105,17 +1321,24 @@
         WT.es = es;
         es.onopen = function () {
             if (WT.es !== es) return;
+            var recovered = WT.syncOffline === true;
             WT.connected = true;
+            WT.syncOffline = false;
+            cancelWatchReconnect(true);
+            WT.reconnectFailedDuringAttempt = false;
+            WT.offsetSamples = [];
+            WT.pingBusy = false;
             startSyncTimer();
             updateRoomUi();
+            if (recovered) {
+                wtNotify('同步连接已恢复，本机播放未中断', 2400);
+                if (WT.state && WT.state.video) syncPlayer(false);
+            }
             measureOffset();
             startPingTimer();
         };
         es.onerror = function () {
-            if (WT.es !== es) return;
-            WT.connected = false;
-            clearLocalVideoForEmptyRoom('同步连接已断开，已停止播放并清除视频');
-            updateRoomUi();
+            handleWatchStreamError(es);
         };
         es.addEventListener('state', function (ev) {
             if (WT.es !== es) return;
@@ -1128,11 +1351,6 @@
             if (Array.isArray(list)) {
                 WT.members = list;
                 syncHostFromMembers();
-                var onlineCount = 0;
-                for (var i = 0; i < list.length; i++) if (list[i] && list[i].online) onlineCount++;
-                if (!onlineCount && WT.roomId) {
-                    clearLocalVideoForEmptyRoom('房间已无人，已停止播放并清除视频');
-                }
                 updateBadges();
             }
         });
@@ -1174,24 +1392,27 @@
     // ---------------- 同步状态 / 控制 ----------------
 
     function syncHostFromMembers() {
-        if (WT.state && WT.members && WT.members.length) {
+        var rs = WT.roomState || WT.state;
+        if (rs && WT.members && WT.members.length) {
             var me = WT.members.find(function (m) { return m && m.id === WT.memberId; });
             if (me) {
-                WT.isHost = WT.state.host === WT.memberId;
+                WT.isHost = rs.host === WT.memberId;
                 if (!WT.isHost) WT.hostToken = '';
             }
         }
     }
 
     function canControl() {
-        if (!WT.state) return false;
-        return WT.isHost || WT.state.controlPolicy === 'everyone';
+        var rs = WT.roomState || WT.state;
+        if (!rs) return false;
+        return WT.isHost || rs.controlPolicy === 'everyone';
     }
 
     function updateBadges() {
         var role = el('wtRoleBadge');
         if (role) {
-            var everyone = WT.state && WT.state.controlPolicy === 'everyone';
+            var rsRole = WT.roomState || WT.state;
+            var everyone = rsRole && rsRole.controlPolicy === 'everyone';
             role.textContent = WT.isHost ? '房主' : (everyone ? '观众（可控制）' : '观众');
             role.classList.toggle('wt-badge-host', WT.isHost);
         }
@@ -1201,10 +1422,128 @@
             for (var i = 0; i < WT.members.length; i++) if (WT.members[i] && WT.members[i].online) n++;
             online.textContent = n + ' 人在线';
         }
+        renderMembersPanel();
+    }
+
+    /** 一起看成员列表：显示在线/离线、房主、自己；仅当前房主可对其他在线成员发起转让。 */
+    function renderMembersPanel(force) {
+        var panel = el('wtMembersPanel');
+        var list = el('wtMembersList');
+        var btn = el('wtMembersToggle');
+        var members = Array.isArray(WT.members) ? WT.members : [];
+        var hasRoom = !!WT.roomId;
+        if (btn) {
+            btn.hidden = !hasRoom;
+            btn.textContent = WT.membersOpen ? '成员 ▾' : '成员 ▸';
+            btn.setAttribute('aria-expanded', String(!!(hasRoom && WT.membersOpen)));
+            btn.title = WT.membersOpen ? '收起一起看成员列表' : '展开一起看成员列表';
+        }
+        if (panel) panel.hidden = !hasRoom || !WT.membersOpen;
+        if (!panel || !list) return;
+        var parts = [String(WT.roomId || ''), String(WT.memberId || ''), WT.isHost ? '1' : '0', String(WT.transferBusyId || '')];
+        for (var i = 0; i < members.length; i++) {
+            var x = members[i] || {};
+            parts.push([x.id, x.name, x.online ? '1' : '0', x.isHost ? '1' : '0'].join('~'));
+        }
+        var sig = parts.join('|');
+        if (!force && sig === WT.membersSig) return;
+        WT.membersSig = sig;
+        list.innerHTML = '';
+        if (!hasRoom) return;
+        if (!members.length) {
+            var empty = document.createElement('div');
+            empty.className = 'wt-members-empty';
+            empty.textContent = '暂无成员';
+            list.appendChild(empty);
+            return;
+        }
+        var stateHost = (WT.roomState || WT.state) ? (WT.roomState || WT.state).host : '';
+        var sorted = members.slice().sort(function (a, b) {
+            var aSelf = a.id === WT.memberId, bSelf = b.id === WT.memberId;
+            if (aSelf !== bSelf) return aSelf ? -1 : 1;
+            var aHost = a.id === stateHost || !!a.isHost, bHost = b.id === stateHost || !!b.isHost;
+            if (aHost !== bHost) return aHost ? -1 : 1;
+            if (!!a.online !== !!b.online) return a.online ? -1 : 1;
+            return (Number(a.joinedAt) || 0) - (Number(b.joinedAt) || 0);
+        });
+        for (var j = 0; j < sorted.length; j++) {
+            var m = sorted[j] || {};
+            var isSelf = m.id === WT.memberId;
+            var isHost = m.id === stateHost || !!m.isHost;
+            var row = document.createElement('div');
+            row.className = 'wt-member' + (m.online ? ' online' : ' offline') + (isSelf ? ' self' : '') + (isHost ? ' host' : '');
+            row.setAttribute('data-member-id', String(m.id || ''));
+            var dot = document.createElement('span');
+            dot.className = 'wt-member-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            row.appendChild(dot);
+            var name = document.createElement('span');
+            name.className = 'wt-member-name';
+            name.textContent = String(m.name || '观众');
+            name.title = name.textContent + (m.online ? '（在线）' : '（离线）');
+            row.appendChild(name);
+            if (isHost) {
+                var hostTag = document.createElement('span');
+                hostTag.className = 'wt-member-tag wt-member-tag-host';
+                hostTag.textContent = '房主';
+                row.appendChild(hostTag);
+            }
+            if (isSelf) {
+                var selfTag = document.createElement('span');
+                selfTag.className = 'wt-member-tag wt-member-tag-self';
+                selfTag.textContent = '我';
+                row.appendChild(selfTag);
+            }
+            if (!m.online) {
+                var offTag = document.createElement('span');
+                offTag.className = 'wt-member-tag wt-member-tag-off';
+                offTag.textContent = '离线';
+                row.appendChild(offTag);
+            }
+            if (WT.isHost && !isSelf && m.online && m.id) {
+                var tbtn = document.createElement('button');
+                tbtn.type = 'button';
+                tbtn.className = 'wt-member-transfer';
+                tbtn.textContent = WT.transferBusyId === m.id ? '转让中…' : '转让房主';
+                tbtn.disabled = !!WT.transferBusyId;
+                tbtn.title = '把一起看房主转给「' + name.textContent + '」';
+                tbtn.addEventListener('click', (function (target) {
+                    return function (ev) { if (ev && ev.preventDefault) ev.preventDefault(); if (ev && ev.stopPropagation) ev.stopPropagation(); wtTransferWatchHost(target); };
+                })(m));
+                row.appendChild(tbtn);
+            }
+            list.appendChild(row);
+        }
+    }
+
+    async function wtTransferWatchHost(member) {
+        if (!WT.roomId || !member || !member.id) return;
+        if (!WT.isHost) { wtNotify('只有当前一起看房主可以转让房主', 3000); return; }
+        if (WT.transferBusyId) return;
+        var targetName = String(member.name || '观众');
+        var ok = await wtConfirm(
+            '确定把一起看房主转给「' + targetName + '」吗？\n转让后你会变为普通成员，只有新房主可以换片和控制播放；新房主也可以再转让房主。',
+            { title: '转让一起看房主', okText: '确认转让', cancelText: '取消' }
+        );
+        if (!ok) return;
+        if (!WT.modalOpen || !WT.isHost || !WT.state || !WT.memberId) { updateRoomUi(); return; }
+        if (WT.transferBusyId) return;
+        WT.transferBusyId = member.id;
+        renderMembersPanel(true);
+        updateControlsEnabled();
+        try {
+            var done = await submitState({ transferHostTo: member.id });
+            if (done) wtNotify('已把一起看房主转给「' + targetName + '」', 3200);
+        } finally {
+            WT.transferBusyId = '';
+            renderMembersPanel(true);
+            updateRoomUi();
+        }
     }
 
     function updateRoomUi() {
         updateLockUi();
+        renderMembersPanel();
         var setup = el('wtSetup');
         if (setup) setup.hidden = !!WT.roomId;
         var panel = el('wtRoomPanel');
@@ -1218,7 +1557,8 @@
         var label = el('wtRoomLabel');
         if (label) {
             var ctxName = WT.binding && WT.binding.drrrRoomName ? WT.binding.drrrRoomName : '';
-            var title = ctxName || (WT.state && WT.state.title ? WT.state.title : '');
+            var rs = WT.roomState || WT.state;
+            var title = ctxName || (rs && rs.title ? rs.title : '');
             label.textContent = title || '未命名房间';
         }
         var stat = el('wtStatus');
@@ -1228,7 +1568,7 @@
         var stage = el('wtSyncStage');
         if (stage) stage.textContent = WT.stage || '空闲';
         var ver = el('wtVersion');
-        if (ver) ver.textContent = String(WT.state ? WT.state.version : 0);
+        if (ver) ver.textContent = String((WT.roomState || WT.state) ? (WT.roomState || WT.state).version : 0);
         updateBadges();
         updateControlsEnabled();
     }
@@ -1239,8 +1579,88 @@
         if (el('wtSourceInput')) el('wtSourceInput').disabled = !can;
         if (el('wtLoadSource')) el('wtLoadSource').disabled = !can || !!(el('wtLoadSource').dataset.busy);
         if (el('wtPlayBtn')) el('wtPlayBtn').disabled = !hasVideo;
-        if (el('wtSeek')) el('wtSeek').disabled = !hasVideo || !can;
+        // 所有观看者都可以拖动自己的进度条（手动本地拖动；房主/可控成员仍提交房间状态）。
+        if (el('wtSeek')) el('wtSeek').disabled = !hasVideo;
+        if (el('wtBiliPart')) el('wtBiliPart').disabled = !can || !!WT.partBusy;
+        updateSyncUi();
         updatePlayButtonLabel();
+    }
+
+    function updateSyncUi() {
+        var cb = el('wtAutoSync');
+        var label = el('wtAutoSyncLabel');
+        var btn = el('wtResync');
+        var host = !!WT.isHost;
+        if (cb) {
+            cb.checked = host ? true : WT.autoSync !== false;
+            cb.disabled = host;
+        }
+        if (label) {
+            label.classList.toggle('wt-disabled', host);
+            label.title = host
+                ? '你是房主，时间线以你为准，无需自动同步'
+                : '勾选：房主播放/暂停、拖动、换片时自动硬对齐；不勾选：本机自由播放，只有点「同步到房主」才对齐';
+        }
+        if (btn) {
+            var rs = WT.roomState || WT.state;
+            btn.disabled = host || !(rs && rs.video) || !WT.connected || WT.syncOffline || WT.offlinePending;
+            btn.title = host
+                ? '你是房主，时间线以你为准'
+                : '立即对齐房主当前播放的视频、进度与播放状态（不改变自动同步开关）';
+        }
+        updateDriftHint();
+    }
+
+    function updateDriftHint() {
+        var hint = el('wtDriftHint');
+        if (!hint) return;
+        hint.classList.remove('wt-drift-ok', 'wt-drift-off');
+        if (WT.isHost || !WT.roomState || !WT.roomState.video) {
+            hint.textContent = '';
+            hint.title = '';
+            return;
+        }
+        if (!WT.connected || WT.syncOffline) {
+            hint.textContent = '同步离线';
+            hint.title = '同步连接重连中，本机播放继续；连接恢复后可继续同步';
+            hint.classList.add('wt-drift-off');
+            return;
+        }
+        var rs = WT.roomState;
+        if (!WT.state || !WT.state.video) {
+            hint.textContent = WT.autoSync ? '等待对齐房主…' : '未同步到房主';
+            hint.title = '点击「同步到房主」加载房主正在播放的视频';
+            return;
+        }
+        if (mediaSourceKey(rs.video) !== mediaSourceKey(WT.state.video)) {
+            hint.textContent = '房主已换视频';
+            hint.classList.add('wt-drift-off');
+            hint.title = '房主当前播放：' + (rs.video.title || '另一视频') + '；点「同步到房主」切换并硬对齐';
+            return;
+        }
+        var v = el('wtVideo');
+        if (!v || v.readyState < 1) {
+            hint.textContent = '';
+            hint.title = '';
+            return;
+        }
+        var during = (isFinite(v.duration) && v.duration > 0) ? v.duration : ((WT.media && WT.media.duration) || 0);
+        var hostPos = expectedPosition(rs, during);
+        var localPos = Number(v.currentTime) || 0;
+        var diff = hostPos - localPos;
+        if (Math.abs(diff) < 0.3) {
+            hint.textContent = '已对齐';
+            hint.classList.add('wt-drift-ok');
+            hint.title = '与房主进度基本一致';
+        } else if (diff > 0) {
+            hint.textContent = '落后 ' + diff.toFixed(1) + 's';
+            hint.classList.add('wt-drift-off');
+            hint.title = '本机比房主慢 ' + diff.toFixed(1) + ' 秒；点「同步到房主」立即硬对齐';
+        } else {
+            hint.textContent = '领先 ' + (-diff).toFixed(1) + 's';
+            hint.classList.add('wt-drift-off');
+            hint.title = '本机比房主快 ' + (-diff).toFixed(1) + ' 秒；点「同步到房主」立即硬对齐';
+        }
     }
 
     function updatePlayButtonLabel() {
@@ -1250,21 +1670,47 @@
         var paused = !!WT.state.paused;
         btn.textContent = paused ? '▶' : '⏸';
         if (canControl()) btn.title = paused ? '播放' : '暂停';
-        else btn.title = paused ? '播放（观众本地同步）' : '暂停（观众本地同步）';
+        else btn.title = paused ? '本地播放（仅影响自己）' : '本地暂停（仅影响自己）';
     }
 
-    async function submitState(patch) {
+    /**
+     * 刷新本端在同步房间里的成员身份与角色。
+     * 复用现有 memberId/memberKey 重新 enter：若旧会话已被服务端移除，会作为新成员加入
+     * （空房间时仍是新房主）；若令牌已被轮换，则以服务端返回的 isHost/hostToken 为准。
+     */
+    async function wtRefreshWatchIdentity() {
+        if (WT.config.enabled === false || !WT.modalOpen || !WT.roomId || !WT.binding) return false;
+        var bind = WT.binding;
+        var ok = await enterDrrrBinding({
+            roomId: bind.drrrRoomId,
+            roomName: bind.drrrRoomName,
+            name: bind.memberName || '观众'
+        }, bind.key, false);
+        return ok === true && !!(WT.roomId && WT.binding && WT.state);
+    }
+
+    async function submitState(patch, identityRetried) {
         if (!WT.roomId) return false;
         if (!canControl()) { wtNotify('当前房间只有房主可以控制播放'); return false; }
         var body = { memberId: WT.memberId, key: WT.memberKey };
         if (WT.hostToken) body.token = WT.hostToken;
         for (var k in patch) if (Object.prototype.hasOwnProperty.call(patch, k)) body[k] = patch[k];
         var r = await wtPost('/api/watch/rooms/' + encodeURIComponent(WT.roomId) + '/state', body);
+        // 本地缓存的 isHost 仍为 true 但 hostToken 已过期/丢失时，服务端会以 403「只有房主可以控制播放」拒绝。
+        // 自动向同步服务重新认证一次身份；仍可控制则以新令牌重试原操作，否则把最新角色同步到界面。
+        if (!identityRetried && r && r.ok === false && /只有房主可以控制/.test(String(r.error || ''))) {
+            var recovered = await wtRefreshWatchIdentity();
+            if (recovered && canControl()) return submitState(patch, true);
+            if (recovered) {
+                wtNotify('一起看房主身份已更新：当前账号不是房主，控制权已同步', 3600);
+                return false;
+            }
+        }
         if (!r || !r.ok) {
             wtNotify('控制失败：' + ((r && r.error) || '未知错误'));
             return false;
         }
-        if (r.state) wtApplyState(r.state);
+        if (r.state) wtApplyState(r.state, !WT.isHost && WT.autoSync === false && canControl());
         return true;
     }
 
@@ -1276,15 +1722,87 @@
 
     function qualityPrefKey(bvid, cid) { return String(bvid) + ':' + String(cid || 0); }
 
-    async function wtApplyState(st) {
+    /** 切换自动同步；重新勾选时立即按房主当前状态做一次硬对齐（apply=false 用于拖动自动转手动）。 */
+    function setAutoSync(on, opts) {
+        opts = opts || {};
+        var next = !!on;
+        var changed = next !== (WT.autoSync !== false);
+        WT.autoSync = next;
+        saveAutoSyncPref();
+        updateSyncUi();
+        if (!changed) return;
+        if (next && !WT.isHost && opts.apply !== false) {
+            var rs = WT.roomState;
+            if (!WT.connected || WT.syncOffline || WT.offlinePending) {
+                wtNotify('已开启自动同步房主，连接恢复后跟随房主', 2600);
+                return;
+            }
+            if (rs && rs.video) {
+                wtApplyState(rs, true);
+                wtNotify('已开启自动同步房主，并硬对齐房主当前进度', 2800);
+            } else if (rs) {
+                wtNotify('已开启自动同步房主，等待房主选择视频', 2600);
+            }
+        }
+    }
+
+    /** 「同步到房主」按钮：只和房主对齐（视频/分P、当前进度、播放或暂停），一次性硬 seek；不改变自动同步开关。 */
+    function forceSyncToHost() {
+        if (WT.isHost) { wtNotify('你是房主，时间线以你为准', 2400); return; }
+        if (!WT.connected || WT.syncOffline || WT.offlinePending) {
+            wtNotify('同步连接正在恢复，请稍后再点「同步到房主」', 2600);
+            return;
+        }
+        var rs = WT.roomState;
+        if (!rs || !rs.video) { wtNotify('房主还没有选择视频', 2600); return; }
+        wtApplyState(rs, true);
+        wtNotify('已同步到房主当前进度', 2200);
+    }
+
+    async function wtApplyState(st, force, resume) {
         if (!st || !st.roomId || st.roomId !== WT.roomId) return;
-        var versionChanged = st.version !== WT.prevVersion;
-        var prevVideoKey = mediaSourceKey(WT.state && WT.state.video);
-        WT.state = st;
-        WT.prevVersion = st.version;
+        var wasOffline = resume === true;
+        if (wasOffline) WT.offlinePending = false;
+        WT.roomState = st;
         if (Array.isArray(st.members)) WT.members = st.members;
         syncHostFromMembers();
+        var firstApply = !WT.initialStateApplied;
+        // 房主永远以本机为准；自动同步/首次进入/手动点同步时跟随权威房间状态；手动观看者的后续房主操作只更新 roomState 供对齐使用。
+        var follow = force === true || WT.isHost || WT.autoSync !== false || firstApply;
+        if (!follow) {
+            updateRoomUi();
+            renderPartSelect();
+            updateDriftHint();
+            return;
+        }
+        // 房主在短暂断线期间本地播放一直继续；重连拿到的是断线前的服务端快照，不能反过来覆盖房主本地时间线。
+        // 保留本地画面/进度/基础时间锚点，只更新成员与房间参考状态；后续房主操作会自然重新锚定服务端时间线。
+        if (wasOffline && WT.isHost && WT.media && WT.state && WT.state.video) {
+            updateRoomUi();
+            renderPartSelect();
+            syncDanmakuForVideo();
+            updateControlsEnabled();
+            return;
+        }
+        var versionChanged = st.version !== WT.prevVersion;
+        WT.state = st;
+        WT.prevVersion = st.version;
+        WT.initialStateApplied = true;
+        if (force === true) {
+            WT.endedKey = '';
+            WT.endedVersion = 0;
+            WT.pendingGesture = false;
+            WT.dragging = false;
+            cancelScrubPreview();
+        }
+        // 播完锁存只在收到新的权威房间状态后解除：暂停归零的响应/广播，或同片重新开播的新版本。
+        if (WT.endedKey && (st.paused || st.version !== WT.endedVersion)) {
+            WT.endedKey = '';
+            WT.endedVersion = 0;
+        }
         updateRoomUi();
+        renderPartSelect();
+        syncDanmakuForVideo();
 
         var nextVideoKey = mediaSourceKey(st.video);
         if (!st.video) {
@@ -1310,7 +1828,7 @@
             });
         } else {
             updatePlayButtonLabel();
-            syncPlayer(versionChanged);
+            syncPlayer(force === true || firstApply || versionChanged);
         }
         updateControlsEnabled();
     }
@@ -1318,6 +1836,12 @@
     // ---------------- 播放器：加载源 / 代理 / 同步 ----------------
 
     function stopMedia() {
+        stopVideoFrameKeepAlive();
+        WT.loadingSource = false;
+        if (WT.media && WT.media.msePlayer) {
+            try { WT.media.msePlayer.destroy(); } catch (e) { /* 忽略 */ }
+            WT.media.msePlayer = null;
+        }
         var v = el('wtVideo'), a = el('wtAudio');
         if (v) {
             try { v.pause(); } catch (e) { /* 忽略 */ }
@@ -1329,27 +1853,8 @@
         }
         WT.pendingGesture = false;
         WT.syncBusy = false;
-    }
-
-    /** 房间无人或同步连接断开：立即停止缓冲/下载并清除本地视频，等重新连上后由服务端 state 恢复 */
-    function clearLocalVideoForEmptyRoom(reason) {
-        var hadVideo = !!(WT.media || WT.loadedKey || (WT.state && WT.state.video));
-        stopSyncTimer();
-        stopMedia();
-        WT.loadedKey = '';
-        WT.media = null;
-        WT.loadSeq++;
-        WT.resolveCache = new Map();
-        if (WT.state && WT.state.video) {
-            WT.state = Object.assign({}, WT.state, { video: null });
-        }
-        if (!hadVideo) return;
-        renderQualitySelect(null);
-        setOverlay(reason || '房间已无人，已停止播放并清除视频');
-        setSourceHint('房间已无人：已停止缓存并清除视频。');
-        setStage('空闲');
-        updateControlsEnabled();
-        updateTimeUi();
+        WT.endedKey = '';
+        WT.endedVersion = 0;
     }
 
     function setOverlay(text) {
@@ -1399,6 +1904,325 @@
         if (reloadBtn) reloadBtn.hidden = false;
     }
 
+    /** 记住 /api/watch/resolve 返回的 B 站分P列表（按 bvid 缓存，页面内存最多留 30 个视频）。 */
+    function rememberBiliPages(result) {
+        if (!result || !result.bvid || !Array.isArray(result.pages) || !result.pages.length) return;
+        var pages = [];
+        for (var i = 0; i < result.pages.length; i++) {
+            var p = result.pages[i] || {};
+            var cid = Math.max(0, Math.floor(Number(p.cid) || 0));
+            if (!cid) continue;
+            pages.push({ cid: cid, page: Math.max(0, Math.floor(Number(p.page) || 0)) || (i + 1), part: String(p.part || '').trim() });
+        }
+        if (!pages.length) return;
+        var bvid = String(result.bvid);
+        if (WT.partCache.has(bvid)) WT.partCache.delete(bvid);
+        WT.partCache.set(bvid, pages);
+        while (WT.partCache.size > 30) {
+            var oldest = WT.partCache.keys().next().value;
+            if (oldest === undefined) break;
+            WT.partCache.delete(oldest);
+        }
+    }
+
+    /** B 站多P选择：房主/可控成员切换后同步全房；普通观众只能看到当前分P（禁用）。 */
+    function renderPartSelect() {
+        var sel = el('wtBiliPart');
+        if (!sel) return;
+        var video = WT.state && WT.state.video;
+        sel.innerHTML = '';
+        if (!video || video.kind !== 'bilibili') {
+            sel.hidden = true;
+            sel.disabled = true;
+            sel.title = '';
+            return;
+        }
+        var pages = WT.partCache.get(String(video.bvid)) || [];
+        if (!Array.isArray(pages) || pages.length <= 1) {
+            sel.hidden = true;
+            sel.disabled = true;
+            sel.title = '';
+            return;
+        }
+        var currentCid = Math.floor(Number(video.cid) || 0);
+        var matched = false;
+        for (var i = 0; i < pages.length; i++) {
+            var p = pages[i];
+            var opt = document.createElement('option');
+            opt.value = String(p.cid);
+            opt.textContent = 'P' + p.page + (p.part ? ' ' + p.part : '');
+            opt.title = p.part || ('第 ' + p.page + ' P');
+            if (p.cid === currentCid) matched = true;
+            sel.appendChild(opt);
+        }
+        sel.value = String(matched ? currentCid : pages[0].cid);
+        var can = canControl();
+        sel.disabled = !can || !!WT.partBusy;
+        sel.hidden = false;
+        sel.title = can
+            ? '选择 B 站分P（切换会同步全房，并从 00:00 重新播放）'
+            : 'B 站分P（仅房主或可控成员可切换）';
+    }
+
+    // ---------------- B 站弹幕：本机拉取 + Canvas 时间轴渲染（只影响自己画面） ----------------
+
+    function updateDanmakuStatusUi() {
+        var st = el('wtDanmakuStatus');
+        if (!st) return;
+        var text = '';
+        if (!WT.dmEnabled) text = '弹幕已关闭';
+        else if (WT.dmStatus === 'loading') text = '弹幕加载中…';
+        else if (WT.dmStatus === 'ready') text = '弹幕 ' + WT.dmItems.length + ' 条';
+        else if (WT.dmStatus === 'empty') text = '暂无弹幕';
+        else if (WT.dmStatus === 'error') text = '弹幕加载失败';
+        st.textContent = text;
+        st.title = WT.dmStatus === 'error' && WT.dmEnabled ? (WT.dmError || '') : '弹幕只在本机显示，不同步给其他人，也不影响视频同步';
+        st.classList.toggle('wt-bad', WT.dmStatus === 'error' && WT.dmEnabled);
+    }
+
+    function normalizeDanmakuItems(raw) {
+        var out = [];
+        if (!Array.isArray(raw)) return out;
+        for (var i = 0; i < raw.length; i++) {
+            var a = raw[i];
+            if (!Array.isArray(a) || a.length < 4) continue;
+            var t = Number(a[0]), mode = Number(a[1]), color = Number(a[2]);
+            var text = String(a[3] == null ? '' : a[3]).trim();
+            if (!isFinite(t) || t < 0 || !text) continue;
+            if (mode !== 1 && mode !== 4 && mode !== 5) continue;
+            if (!isFinite(color) || color < 0) color = 0xffffff;
+            out.push({ t: t, mode: mode, color: Math.floor(color) & 0xffffff, text: text.slice(0, 200), _w: 0, _wFont: 0 });
+        }
+        out.sort(function (x, y) { return x.t - y.t; });
+        return out;
+    }
+
+    function clearDanmakuCanvas() {
+        var canvas = el('wtDanmakuCanvas');
+        WT.dmLastFrameKey = '';
+        if (!canvas || typeof canvas.getContext !== 'function') return;
+        try {
+            var ctx = canvas.getContext('2d');
+            if (ctx && canvas.width > 0 && canvas.height > 0) ctx.clearRect(0, 0, canvas.width, canvas.height);
+        } catch (e) { /* 忽略 */ }
+    }
+
+    /** 为当前 B 站视频(cid)按需加载弹幕；禁用时不请求，开启后才拉取；内存 LRU 最多4个视频。 */
+    function syncDanmakuForVideo(force) {
+        var video = WT.state && WT.state.video;
+        var cid = video && video.kind === 'bilibili' ? Math.floor(Number(video.cid) || 0) : 0;
+        var bar = el('wtDanmakuBar');
+        if (bar) bar.hidden = !cid;
+        if (!cid) {
+            WT.dmCid = 0; WT.dmItems = []; WT.dmLayout = []; WT.dmLayoutKey = ''; WT.dmStatus = 'idle'; WT.dmError = '';
+            clearDanmakuCanvas();
+            updateDanmakuStatusUi();
+            return;
+        }
+        if (WT.dmCid !== cid) {
+            WT.dmCid = cid; WT.dmItems = []; WT.dmLayout = []; WT.dmLayoutKey = ''; WT.dmError = '';
+            WT.dmStatus = WT.dmEnabled ? 'idle' : 'off';
+            clearDanmakuCanvas();
+        }
+        var enableBox = el('wtDanmakuEnabled');
+        if (enableBox) enableBox.checked = !!WT.dmEnabled;
+        var opInput = el('wtDanmakuOpacity');
+        if (opInput) opInput.value = String(WT.dmOpacity);
+        var fsInput = el('wtDanmakuSize');
+        if (fsInput) fsInput.value = String(WT.dmFontSize);
+        if (!WT.dmEnabled) {
+            if (WT.dmStatus !== 'ready' && WT.dmStatus !== 'empty') WT.dmStatus = 'off';
+            updateDanmakuStatusUi();
+            return;
+        }
+        if (WT.dmStatus === 'loading') { updateDanmakuStatusUi(); return; }
+        if (WT.dmStatus === 'error' && force !== true) { updateDanmakuStatusUi(); return; }
+        if (force !== true && (WT.dmStatus === 'ready' || WT.dmStatus === 'empty')) { updateDanmakuStatusUi(); return; }
+        var cached = WT.dmCache.get(cid);
+        if (cached) {
+            WT.dmItems = cached; WT.dmLayout = []; WT.dmLayoutKey = ''; WT.dmLastFrameKey = '';
+            WT.dmStatus = cached.length ? 'ready' : 'empty';
+            updateDanmakuStatusUi();
+            return;
+        }
+        WT.dmStatus = 'loading'; WT.dmError = '';
+        updateDanmakuStatusUi();
+        wtGet('/api/watch/danmaku?cid=' + cid + '&_=' + Date.now()).then(function (r) {
+            if (WT.dmCid !== cid) return;
+            if (!r || !r.ok) {
+                WT.dmStatus = 'error'; WT.dmError = (r && r.error) || '未知错误';
+                updateDanmakuStatusUi();
+                return;
+            }
+            var items = normalizeDanmakuItems(r.items);
+            WT.dmCache.set(cid, items);
+            while (WT.dmCache.size > 4) {
+                var oldest = WT.dmCache.keys().next().value;
+                if (oldest === undefined) break;
+                WT.dmCache.delete(oldest);
+            }
+            WT.dmItems = items; WT.dmLayout = []; WT.dmLayoutKey = ''; WT.dmLastFrameKey = '';
+            WT.dmStatus = items.length ? 'ready' : 'empty'; WT.dmError = '';
+            updateDanmakuStatusUi();
+        }).catch(function (e) {
+            if (WT.dmCid !== cid) return;
+            WT.dmStatus = 'error'; WT.dmError = (e && e.message) || String(e);
+            updateDanmakuStatusUi();
+        });
+    }
+
+    function danmakuFont(size) {
+        return '600 ' + size + 'px "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif';
+    }
+
+    function syncDanmakuCanvasSize(canvas) {
+        var wrap = el('wtVideoWrap');
+        var w = Math.floor(Number(canvas.clientWidth) || (wrap && Number(wrap.clientWidth)) || 0);
+        var h = Math.floor(Number(canvas.clientHeight) || (wrap && Number(wrap.clientHeight)) || 0);
+        if (w < 1 || h < 1) return null;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        var dpr = Math.max(1, Math.min(2, Number(window.devicePixelRatio) || 1));
+        var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+        if (canvas.width !== pw || canvas.height !== ph) {
+            canvas.width = pw; canvas.height = ph;
+            WT.dmLayoutKey = ''; WT.dmLastFrameKey = '';
+        }
+        if (ctx.setTransform) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { ctx: ctx, w: w, h: h };
+    }
+
+    /** 按当前字号/画面宽度分配轨道：滚动弹幕8秒横穿、顶部/底部停留4秒；同轨前一条让出空间后新弹幕才进入。 */
+    function ensureDanmakuLayout(ctx, w, h) {
+        var fs = WT.dmFontSize;
+        var key = w + 'x' + h + '@' + fs;
+        if (WT.dmLayoutKey === key && WT.dmLayout.length === WT.dmItems.length) return;
+        var lineH = Math.ceil(fs * 1.32);
+        var lanes = Math.max(1, Math.floor((h - 8) / lineH));
+        var freeTop = new Array(lanes), freeBottom = new Array(lanes), freeScroll = new Array(lanes);
+        for (var i = 0; i < lanes; i++) { freeTop[i] = 0; freeBottom[i] = 0; freeScroll[i] = 0; }
+        ctx.font = danmakuFont(fs);
+        var gap = Math.ceil(fs * 0.8);
+        var layout = new Array(WT.dmItems.length);
+        function pickLane(free, t) {
+            var best = 0;
+            for (var j = 0; j < lanes; j++) {
+                if (free[j] <= t) return j;
+                if (free[j] < free[best]) best = j;
+            }
+            return best;
+        }
+        for (var k = 0; k < WT.dmItems.length; k++) {
+            var it = WT.dmItems[k];
+            if (it._wFont !== fs) {
+                try { it._w = ctx.measureText(it.text).width; } catch (e) { it._w = it.text.length * fs; }
+                it._wFont = fs;
+            }
+            var lane;
+            if (it.mode === 1) {
+                lane = pickLane(freeScroll, it.t);
+                freeScroll[lane] = it.t + DM_SCROLL_MS * (it._w + gap) / (w + it._w);
+                layout[k] = { item: it, lane: lane, type: 'scroll', w: it._w };
+            } else if (it.mode === 5) {
+                lane = pickLane(freeTop, it.t);
+                freeTop[lane] = it.t + DM_FIXED_MS + 250;
+                layout[k] = { item: it, lane: lane, type: 'top', w: it._w };
+            } else {
+                lane = pickLane(freeBottom, it.t);
+                freeBottom[lane] = it.t + DM_FIXED_MS + 250;
+                layout[k] = { item: it, lane: lane, type: 'bottom', w: it._w };
+            }
+        }
+        WT.dmLayout = layout; WT.dmLayoutKey = key;
+    }
+
+    function lowerBoundDanmaku(items, target) {
+        var lo = 0, hi = items.length;
+        while (lo < hi) {
+            var mid = (lo + hi) >> 1;
+            if (items[mid].t < target) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    }
+
+    /** 依据 video.currentTime 每帧重算位置：暂停即静止、拖动跳段、倍速自动跟随，不另起 CSS 动画时钟。 */
+    function drawDanmaku(force) {
+        var canvas = el('wtDanmakuCanvas');
+        if (!canvas || typeof canvas.getContext !== 'function') return;
+        var metrics = syncDanmakuCanvasSize(canvas);
+        if (!metrics) return;
+        var ctx = metrics.ctx, w = metrics.w, h = metrics.h;
+        var video = el('wtVideo');
+        var show = !!(WT.modalOpen && WT.dmEnabled && video && WT.state && WT.state.video && WT.state.video.kind === 'bilibili' && WT.dmCid && WT.dmItems.length);
+        if (!show) {
+            if (force || WT.dmLastFrameKey !== 'cleared') {
+                ctx.clearRect(0, 0, w, h);
+                WT.dmLastFrameKey = 'cleared';
+            }
+            return;
+        }
+        var nowMs = Math.max(0, Number(video.currentTime) || 0) * 1000;
+        ensureDanmakuLayout(ctx, w, h);
+        var frameKey = [WT.dmCid, WT.dmLayoutKey, Math.round(nowMs), WT.dmOpacity, WT.dmItems.length].join('|');
+        if (!force && frameKey === WT.dmLastFrameKey) return;
+        WT.dmLastFrameKey = frameKey;
+        ctx.clearRect(0, 0, w, h);
+        var fs = WT.dmFontSize, lineH = Math.ceil(fs * 1.32);
+        ctx.font = danmakuFont(fs);
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = Math.max(1.5, fs * 0.12);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
+        ctx.globalAlpha = Math.max(DM_OPACITY_MIN, Math.min(1, WT.dmOpacity));
+        var layout = WT.dmLayout, items = WT.dmItems;
+        var start = lowerBoundDanmaku(items, nowMs - DM_SCROLL_MS);
+        for (var i = start; i < items.length; i++) {
+            var it = items[i];
+            if (it.t > nowMs) break;
+            var lay = layout[i];
+            if (!lay) continue;
+            var elapsed = nowMs - it.t, x, y;
+            if (lay.type === 'scroll') {
+                if (elapsed > DM_SCROLL_MS) continue;
+                x = w - elapsed * (w + lay.w) / DM_SCROLL_MS;
+                if (x > w || x + lay.w < 0) continue;
+                y = 4 + lineH / 2 + lay.lane * lineH;
+            } else if (lay.type === 'top') {
+                if (elapsed > DM_FIXED_MS) continue;
+                x = (w - lay.w) / 2;
+                y = 4 + lineH / 2 + lay.lane * lineH;
+            } else {
+                if (elapsed > DM_FIXED_MS) continue;
+                x = (w - lay.w) / 2;
+                y = h - 4 - lineH / 2 - lay.lane * lineH;
+            }
+            var color = '#' + ('000000' + (it.color >>> 0).toString(16)).slice(-6);
+            ctx.strokeText(it.text, x, y);
+            ctx.fillStyle = color;
+            ctx.fillText(it.text, x, y);
+        }
+        ctx.globalAlpha = 1;
+    }
+
+    function danmakuFrame() {
+        if (!WT.modalOpen) { WT.dmRaf = 0; return; }
+        WT.dmRaf = requestAnimationFrame(danmakuFrame);
+        drawDanmaku(false);
+    }
+
+    function startDanmakuLoop() {
+        if (WT.dmRaf || typeof requestAnimationFrame !== 'function') return;
+        WT.dmRaf = requestAnimationFrame(danmakuFrame);
+    }
+
+    function stopDanmakuLoop() {
+        if (WT.dmRaf && typeof cancelAnimationFrame === 'function') {
+            try { cancelAnimationFrame(WT.dmRaf); } catch (e) { /* 忽略 */ }
+        }
+        WT.dmRaf = 0;
+    }
+
     async function resolveBilibili(video, seq) {
         var key = qualityPrefKey(video.bvid, video.cid);
         var cached = WT.resolveCache.get(key);
@@ -1412,16 +2236,59 @@
         return r;
     }
 
+    function proxyBiliUrls(list) {
+        var out = [], arr = Array.isArray(list) ? list : [];
+        for (var i = 0; i < arr.length; i++) {
+            var u = String(arr[i] || '').trim();
+            if (!u) continue;
+            var p = proxyUrl(u, 'https://www.bilibili.com/');
+            if (p && out.indexOf(p) < 0) out.push(p);
+        }
+        return out;
+    }
+
+    function clearMseFailures(video) {
+        if (!video || video.kind !== 'bilibili') return;
+        var prefix = qualityPrefKey(video.bvid, video.cid) + ':';
+        var keys = Object.keys(WT.mseFailed || {});
+        for (var i = 0; i < keys.length; i++) {
+            if (keys[i].indexOf(prefix) === 0) delete WT.mseFailed[keys[i]];
+        }
+    }
+
+    /** MSE 运行中分片/追加失败：记住该分P的该清晰度不再用 MSE，并自动回退原生双轨继续播放。 */
+    function handleMseRuntimeError(player, mseKey, video, seq, err) {
+        if (seq !== WT.loadSeq) return;
+        if (!WT.media || WT.media.msePlayer !== player) return;
+        WT.mseFailed[mseKey] = true;
+        wtNotify('MSE 播放异常，已回退原生双轨：' + ((err && err.message) || err || '未知错误'), 4200);
+        loadVideoFromState(video, false).then(function () {
+            if (WT.state && mediaSourceKey(WT.state.video) === mediaSourceKey(video) && !WT.state.paused) syncPlayer(true);
+        });
+    }
+
     async function loadVideoFromState(video, force) {
         if (!video) return;
         var seq = ++WT.loadSeq;
+        WT.loadingSource = true;
+        WT.endedKey = '';
+        WT.endedVersion = 0;
         var v = el('wtVideo'), a = el('wtAudio');
-        if (!v || !a) return;
+        if (!v || !a) { WT.loadingSource = false; return; }
         setStage('加载中…');
         setOverlay('正在加载视频…');
-        v.pause(); a.pause();
+        stopVideoFrameKeepAlive();
+        try { v.pause(); } catch (e) { /* 忽略 */ }
+        try { a.pause(); } catch (e) { /* 忽略 */ }
+        if (WT.media && WT.media.msePlayer) {
+            try { WT.media.msePlayer.destroy(); } catch (e) { /* 忽略 */ }
+            WT.media.msePlayer = null;
+        }
         var srcKey = mediaSourceKey(video);
-        if (force) WT.resolveCache.delete(video.kind === 'bilibili' ? qualityPrefKey(video.bvid, video.cid) : '');
+        if (force) {
+            WT.resolveCache.delete(video.kind === 'bilibili' ? qualityPrefKey(video.bvid, video.cid) : '');
+            clearMseFailures(video);
+        }
         try {
             if (video.kind === 'url') {
                 if (seq !== WT.loadSeq) return;
@@ -1442,34 +2309,97 @@
                     referer: ''
                 };
                 renderQualitySelect(null);
+                renderPartSelect();
                 setSourceHint('正在播放直链：' + (video.title || url));
             } else if (video.kind === 'bilibili') {
                 var result = await resolveBilibili(video, seq);
                 if (!result || seq !== WT.loadSeq) return;
+                rememberBiliPages(result);
+                renderPartSelect();
                 var qualities = result.qualities || [];
                 if (!qualities.length) throw new Error('没有可用清晰度');
                 var prefKey = qualityPrefKey(result.bvid, result.cid);
                 var qid = WT.qualityPref.get(prefKey);
                 var q = qualities.find(function (x) { return x.id === qid; }) || qualities[qualities.length - 1];
                 if (seq !== WT.loadSeq) return;
-                WT.media = {
-                    sourceVideo: video,
-                    key: srcKey + ':q' + q.id,
-                    kind: 'bilibili',
-                    title: result.title || video.title || video.bvid,
-                    videoUrl: proxyUrl(q.url, 'https://www.bilibili.com/'),
-                    audioUrl: q.audioUrl ? proxyUrl(q.audioUrl, 'https://www.bilibili.com/') : '',
-                    duration: Number(result.duration || video.duration) || 0,
-                    referer: 'https://www.bilibili.com/',
-                    qualityId: q.id
-                };
-                renderQualitySelect(result);
-                setSourceHint('正在播放 B 站：' + (result.title || video.bvid) + '（' + (q.label || q.id) + '，经本机代理直连 B 站 CDN）');
+                var duration = Number(result.duration || video.duration) || 0;
+                var mseKey = prefKey + ':' + q.id;
+                var mseState = { active: false, error: null, player: null };
+                var msePlayer = null;
+                var audioInfo = q.audio || (q.audioUrl ? { url: q.audioUrl, backupUrls: q.audioBackupUrls || [], mimeType: 'audio/mp4', codecs: 'mp4a.40.2', segmentBase: null } : null);
+                var canMse = !WT.mseFailed[mseKey] && typeof window !== 'undefined' && window.WatchMse &&
+                    typeof window.WatchMse.canPlay === 'function' && window.WatchMse.canPlay(q);
+                if (canMse) {
+                    try {
+                        var startAt = WT.state ? expectedPosition(WT.state, duration) : 0;
+                        v.muted = false;
+                        msePlayer = new window.WatchMse.DashMsePlayer({
+                            video: v,
+                            info: q,
+                            duration: duration,
+                            videoUrls: proxyBiliUrls([q.url].concat(q.backupUrls || [])),
+                            audioUrls: proxyBiliUrls([audioInfo && audioInfo.url].concat((audioInfo && audioInfo.backupUrls) || [])),
+                            onError: (function (ref, keyRef, videoRef, seqRef) {
+                                return function (err) {
+                                    if (!ref.active) { ref.error = err; return; }
+                                    handleMseRuntimeError(ref.player, keyRef, videoRef, seqRef, err);
+                                };
+                            })(mseState, mseKey, video, seq)
+                        });
+                        mseState.player = msePlayer;
+                        await msePlayer.start(startAt);
+                        if (seq !== WT.loadSeq) {
+                            try { msePlayer.destroy(); } catch (e) { /* 忽略 */ }
+                            return;
+                        }
+                        if (mseState.error || msePlayer._failed) throw mseState.error || new Error('MSE 分片初始化失败');
+                    } catch (mseErr) {
+                        if (msePlayer) { try { msePlayer.destroy(); } catch (e) { /* 忽略 */ } msePlayer = null; }
+                        if (seq !== WT.loadSeq) return;
+                        WT.mseFailed[mseKey] = true;
+                        mseState.active = false;
+                        wtNotify('MSE 初始化失败，已自动切换原生双轨播放', 3600);
+                    }
+                }
+                if (msePlayer) {
+                    WT.media = {
+                        sourceVideo: video,
+                        key: srcKey + ':q' + q.id + ':mse',
+                        kind: 'bilibili',
+                        mse: true,
+                        msePlayer: msePlayer,
+                        mseKey: mseKey,
+                        title: result.title || video.title || video.bvid,
+                        videoUrl: '',
+                        audioUrl: '',
+                        duration: duration,
+                        referer: 'https://www.bilibili.com/',
+                        qualityId: q.id
+                    };
+                    mseState.active = true;
+                    renderQualitySelect(result);
+                    setSourceHint('正在播放 B 站：' + (result.title || video.bvid) + '（' + (q.label || q.id) + '，MSE 音画合并）');
+                } else {
+                    WT.media = {
+                        sourceVideo: video,
+                        key: srcKey + ':q' + q.id,
+                        kind: 'bilibili',
+                        title: result.title || video.title || video.bvid,
+                        videoUrl: proxyUrl(q.url, 'https://www.bilibili.com/'),
+                        audioUrl: q.audioUrl ? proxyUrl(q.audioUrl, 'https://www.bilibili.com/') : '',
+                        duration: duration,
+                        referer: 'https://www.bilibili.com/',
+                        qualityId: q.id
+                    };
+                    renderQualitySelect(result);
+                    setSourceHint('正在播放 B 站：' + (result.title || video.bvid) + '（' + (q.label || q.id) + '，经本机代理直连 B 站 CDN）');
+                }
             } else {
                 throw new Error('不支持的视频类型');
             }
         } catch (e) {
             if (seq !== WT.loadSeq) return;
+            WT.loadingSource = false;
             var msg = e && e.message ? e.message : String(e);
             setOverlay('解析/加载失败：' + msg);
             setSourceHint('视频加载失败：' + msg + '（可点「重新解析」重试）');
@@ -1480,7 +2410,19 @@
         if (seq !== WT.loadSeq) return;
         WT.loadedKey = WT.media.key;
         WT.pendingGesture = false;
-        v.pause(); a.pause();
+        if (WT.media.mse && WT.media.msePlayer) {
+            try { v.pause(); } catch (e) { /* 忽略 */ }
+            try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) { /* 忽略 */ }
+            v.muted = false;
+            WT.loadingSource = false;
+            applyVolume();
+            setOverlay('');
+            setStage(WT.state && WT.state.paused ? '已暂停' : '缓冲中');
+            updateControlsEnabled();
+            updateTimeUi();
+            return;
+        }
+        try { v.pause(); a.pause(); } catch (e) { /* 忽略 */ }
         v.muted = !!WT.media.audioUrl;
         try { v.removeAttribute('src'); v.load(); } catch (e) { /* 忽略 */ }
         try { a.removeAttribute('src'); a.load(); } catch (e) { /* 忽略 */ }
@@ -1488,6 +2430,7 @@
         if (WT.media.audioUrl) a.src = WT.media.audioUrl;
         try { v.load(); } catch (e) { /* 忽略 */ }
         if (WT.media.audioUrl) { try { a.load(); } catch (e) { /* 忽略 */ } }
+        WT.loadingSource = false;
         applyVolume();
         setOverlay('');
         setStage(WT.state && WT.state.paused ? '已暂停' : '缓冲中');
@@ -1534,20 +2477,78 @@
         } catch (e) { return Promise.resolve(false); }
     }
 
+    /** 停在暂停/结束/卸源时立即释放保活定时器。 */
+    function stopVideoFrameKeepAlive() {
+        if (WT.frameKeepTimer) {
+            clearInterval(WT.frameKeepTimer);
+            WT.frameKeepTimer = null;
+        }
+    }
+
+    /**
+     * 拉取当前视频帧到极小的离屏 canvas：Chromium 的 WebMediaPlayer 会把这次取帧记作“视频正在被捕获”
+     * （5 秒内有效），从而在后台标签页不暂停纯视频轨的 B 站 <video>。仅对音画分离（media.audioUrl）生效。
+     * 即使页面可见时也低频运行，保证切走那一刻就已处于被捕获状态；暂停/结束不拉帧。
+     */
+    function drawVideoFrameKeepAlive() {
+        var media = WT.media, st = WT.state, v = el('wtVideo');
+        if (!media || !media.audioUrl || !st || st.paused || WT.endedKey || !v) {
+            stopVideoFrameKeepAlive();
+            return;
+        }
+        if (v.readyState < 2 || v.paused || v.ended) return;
+        try {
+            if (!WT.frameKeepCanvas) {
+                var c = document.createElement('canvas');
+                c.width = 2;
+                c.height = 2;
+                WT.frameKeepCanvas = c;
+                WT.frameKeepCtx = c.getContext('2d', { alpha: false }) || c.getContext('2d');
+            }
+            if (WT.frameKeepCtx) WT.frameKeepCtx.drawImage(v, 0, 0, 2, 2);
+        } catch (e) { /* 保持推帧尽力而为，不能影响播放/同步 */ }
+    }
+
+    function syncVideoFrameKeepAlive() {
+        var media = WT.media, st = WT.state, v = el('wtVideo');
+        var need = !!(media && media.audioUrl && st && !st.paused && !WT.endedKey && v);
+        if (!need) { stopVideoFrameKeepAlive(); return; }
+        if (!WT.frameKeepTimer) {
+            WT.frameKeepTimer = setInterval(drawVideoFrameKeepAlive, FRAME_KEEPALIVE_MS);
+            drawVideoFrameKeepAlive();
+        }
+    }
+
     function syncPlayer(hard) {
         var st = WT.state;
         var media = WT.media;
         var v = el('wtVideo'), a = el('wtAudio');
-        if (!st || !st.video || !media || !v) return;
+        if (!st || !st.video || !media || !v || WT.loadingSource) return;
+        syncVideoFrameKeepAlive();
+        // 房主拖动进度条期间由 rAF 预览独占本地 seek，定时/媒体事件不得抢回。
+        if (WT.dragging) return;
         var hasAudio = !!media.audioUrl;
+        var baseRate = Math.max(0.25, Math.min(2, Number(st.rate) || 1));
         var during = (isFinite(v.duration) && v.duration > 0) ? v.duration : (media.duration || 0);
         var expected = expectedPosition(st, during);
+
+        // 播完锁存：本地已触发 ended 并把进度归零，但在服务端确认 paused/新版本前，
+        // 不能用仍为“播放中”的旧时间线重新 seek/play，否则会反复冲回片尾重播最后几帧/几秒（鬼畜）。
+        if (WT.endedKey && WT.endedKey === media.key) {
+            try { v.pause(); } catch (e) { /* 忽略 */ }
+            if (a) { try { a.pause(); } catch (e) { /* 忽略 */ } }
+            v.playbackRate = baseRate;
+            if (a) a.playbackRate = baseRate;
+            setOverlay('');
+            setStage('已结束');
+            return;
+        }
 
         if (st.paused) {
             try { v.pause(); } catch (e) { /* 忽略 */ }
             if (a) { try { a.pause(); } catch (e) { /* 忽略 */ } }
-            if (v) v.playbackRate = 1;
-            if (a) a.playbackRate = 1;
+            if (v) v.playbackRate = baseRate;
+            if (a) a.playbackRate = baseRate;
             if (hard && v.readyState >= 1) seekBoth(v, a, expected);
             setOverlay('');
             setStage('已暂停');
@@ -1561,34 +2562,21 @@
             if (hasAudio) tryPlay(a);
             return;
         }
-        var cur = v.currentTime || 0;
-        var diff = expected - cur;
-        var abs = Math.abs(diff);
-        if (hard || abs > 2) {
-            if (abs > 0.08) seekBoth(v, a, expected);
-            v.playbackRate = 1;
-            if (a) a.playbackRate = 1;
-            setStage(hard ? '硬对齐' : '重新对齐');
-        } else if (abs > 0.5) {
+        // 彻底取消按房间时间线的自动倍速微调/周期 seek：正常播放永远保持房间基础倍速；
+        // 只有显式 hard（首次加载、房主/自动同步事件、手动同步到房主、本地换源/恢复）才硬 seek 一次。
+        v.playbackRate = baseRate;
+        if (a) a.playbackRate = baseRate;
+        if (hard) {
             seekBoth(v, a, expected);
-            v.playbackRate = 1;
-            if (a) a.playbackRate = 1;
-            setStage('对齐');
+            setStage('硬对齐');
         } else {
-            var rate = 1;
-            if (abs > 0.08) rate = Math.max(0.95, Math.min(1.05, 1 + diff * 0.05));
-            v.playbackRate = rate;
-            if (a) a.playbackRate = rate;
-            setStage(rate === 1 ? '同步中' : '微调追平');
+            setStage(WT.syncOffline ? '本机播放（同步离线）' : '播放中');
         }
-
-        // 独立音轨（B 站 DASH）跟随视频进度
-        if (hasAudio && a && a.src) {
-            if (a.readyState >= 1) {
-                var adiff = (v.currentTime || 0) - a.currentTime;
-                if (Math.abs(adiff) > 0.3) { try { a.currentTime = v.currentTime || 0; } catch (e) { /* 忽略 */ } }
-                a.playbackRate = v.playbackRate;
-            }
+        // 原生双轨回退（B 站 DASH 兜底）：仅做本机音画对齐，音频跟随视频时钟，不改变房间倍速。
+        if (hasAudio && a && a.src && a.readyState >= 1) {
+            var adiff = (v.currentTime || 0) - (Number(a.currentTime) || 0);
+            if (Math.abs(adiff) > 0.3) { try { a.currentTime = v.currentTime || 0; } catch (e) { /* 忽略 */ } }
+            a.playbackRate = v.playbackRate;
         }
         var vWasPaused = v.paused;
         if (vWasPaused) {
@@ -1602,6 +2590,10 @@
                     setOverlay('');
                 }
             });
+        } else if (!WT.pendingGesture) {
+            // 缓冲分支里已发起过 play()，视频可能先于下一次校正开始播放；此时必须主动收起遮罩，
+            // 不能只在“本次调用时仍暂停→play() 成功”的回调里清，否则“正在缓冲…”会一直盖在已播放的画面上。
+            setOverlay('');
         }
         if (hasAudio && a && a.paused) {
             tryPlay(a).then(function (ok) {
@@ -1624,6 +2616,20 @@
         syncPlayer(true);
     }
 
+    /** 音轨实际开始播放后自动收起缓冲/等待点击遮罩，不要求用户再点一次。 */
+    function onMediaPlaying() {
+        if (WT.dragging) return;
+        if (!WT.state || WT.state.paused || !WT.media || WT.endedKey) return;
+        var v = el('wtVideo'), a = el('wtAudio');
+        if (!v || v.paused) return;
+        if (WT.media.audioUrl && (!a || a.paused)) return;
+        if (WT.pendingGesture || WT.stage === '等待点击' || WT.stage === '缓冲中') {
+            WT.pendingGesture = false;
+            setOverlay('');
+            setStage(WT.syncOffline ? '本机播放（同步离线）' : '播放中');
+        }
+    }
+
     function updateTimeUi() {
         var v = el('wtVideo');
         var timeEl = el('wtTime');
@@ -1634,9 +2640,10 @@
         timeEl.textContent = fmtTime(cur) + ' / ' + fmtTime(dur);
         if (seek && !WT.dragging) {
             var max = dur > 0 ? 1000 : 0;
-            seek.disabled = !canControl() || !WT.state || !WT.state.video;
+            seek.disabled = !WT.state || !WT.state.video;
             if (max > 0) seek.value = String(Math.max(0, Math.min(1000, Math.round(cur / dur * 1000))));
         }
+        updateDriftHint();
     }
 
     function startSyncTimer() {
@@ -1665,20 +2672,50 @@
     }
 
     async function measureOffset() {
-        if (!WT.roomId) return;
-        var t0 = Date.now();
-        var r = await wtGet('/api/watch/time?_=' + t0);
-        var t2 = Date.now();
-        if (!r || !r.ok || typeof r.time !== 'number') return;
-        var t1 = r.time;
-        var rtt = t2 - t0;
-        var offset = t1 - (t0 + t2) / 2;
-        WT.offsetSamples.push({ rtt: rtt, offset: offset, at: t2 });
-        if (WT.offsetSamples.length > 8) WT.offsetSamples.shift();
-        var best = WT.offsetSamples.slice().sort(function (a, b) { return a.rtt - b.rtt; })[0];
-        if (best) WT.offset = best.offset;
-        var skew = el('wtSkew');
-        if (skew) skew.textContent = Math.round(WT.offset) + ' ms';
+        if (!WT.roomId || WT.pingBusy) return;
+        // 后台标签页的计时器/回调会被节流，RTT 与中点偏移会失真；后台不采样，沿用前台已有偏移。
+        if (typeof document !== 'undefined' && document.hidden) return;
+        var roomId = WT.roomId;
+        var epoch = WT.clockEpoch;
+        WT.pingBusy = true;
+        try {
+            var startedAt = Date.now();
+            // 即使本次 /time 请求失败/超时，也先淘汰过期样本并重算偏移，不能无限沿用旧网络的样本。
+            var existing = WT.offsetSamples.filter(function (s) {
+                return s && isFinite(s.at) && startedAt - s.at <= CLOCK_SAMPLE_MAX_AGE_MS;
+            });
+            if (existing.length !== WT.offsetSamples.length) WT.offsetSamples = existing;
+            if (existing.length) {
+                var bestExisting = existing.slice().sort(function (a, b) { return a.rtt - b.rtt; })[0];
+                if (bestExisting) WT.offset = bestExisting.offset;
+            } else {
+                WT.offset = 0;
+            }
+            var t0 = startedAt;
+            var r = await wtGet('/api/watch/time?_=' + t0);
+            var t2 = Date.now();
+            if (WT.roomId !== roomId || WT.clockEpoch !== epoch || WT.config.enabled === false) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
+            if (!r || !r.ok || typeof r.time !== 'number') return;
+            var t1 = r.time;
+            var rtt = t2 - t0;
+            var offset = t1 - (t0 + t2) / 2;
+            // 时钟样本会过期：只保留最近 2 分钟内的最多 8 个样本，选 RTT 最小的估计值；
+            // 切房/重连时 enterRoom/onerror 会清空样本，避免拿旧网络环境的偏移继续校准。
+            var samples = WT.offsetSamples.filter(function (s) {
+                return s && isFinite(s.at) && t2 - s.at <= CLOCK_SAMPLE_MAX_AGE_MS;
+            });
+            samples.push({ rtt: rtt, offset: offset, at: t2 });
+            if (samples.length > CLOCK_SAMPLE_MAX) samples = samples.slice(samples.length - CLOCK_SAMPLE_MAX);
+            WT.offsetSamples = samples;
+            var best = samples.slice().sort(function (a, b) { return a.rtt - b.rtt; })[0];
+            if (best) WT.offset = best.offset;
+            var skew = el('wtSkew');
+            if (skew) skew.textContent = Math.round(WT.offset) + ' ms';
+            updateRoomUi();
+        } finally {
+            if (WT.clockEpoch === epoch) WT.pingBusy = false;
+        }
     }
 
     // ---------------- 房主换片 ----------------
@@ -1702,6 +2739,7 @@
                 if (r.kind === 'bilibili') {
                     video = { kind: 'bilibili', bvid: r.bvid, cid: r.cid || 0, title: r.title || r.bvid, duration: r.duration || 0 };
                     WT.resolveCache.set(qualityPrefKey(r.bvid, r.cid), { at: Date.now(), result: r });
+                    rememberBiliPages(r);
                     renderQualitySelect(r);
                 } else if (r.kind === 'url') {
                     video = { kind: 'url', url: r.url, title: r.title || '直链视频' };
@@ -1735,6 +2773,68 @@
         wtNotify('已重新解析 B 站播放地址');
     }
 
+    // ---------------- 房主拖动进度条：本地 rAF 预览 + 松手乐观生效/单次广播 ----------------
+
+    function applyScrubPreview() {
+        WT.scrubRaf = 0;
+        if (!WT.dragging) return;
+        var v = el('wtVideo'), a = el('wtAudio');
+        if (!v) return;
+        // 同时 seek 视频与 B 站独立音轨；弹幕/画面都由 video.currentTime 驱动，随预览时间即时变化。
+        seekBoth(v, a, WT.scrubTarget);
+    }
+
+    function scheduleScrubPreview(pos) {
+        WT.scrubTarget = pos;
+        if (typeof requestAnimationFrame === 'function') {
+            if (!WT.scrubRaf) WT.scrubRaf = requestAnimationFrame(applyScrubPreview);
+        } else {
+            applyScrubPreview();
+        }
+    }
+
+    function cancelScrubPreview() {
+        if (WT.scrubRaf && typeof cancelAnimationFrame === 'function') {
+            try { cancelAnimationFrame(WT.scrubRaf); } catch (e) { /* 忽略 */ }
+        }
+        WT.scrubRaf = 0;
+    }
+
+    /** 观看者做本地播放操作（拖进度条/暂停播放）时，自动同步切换为手动，避免被房主下一次事件拉回。 */
+    function leaveAutoSyncForLocalAction() {
+        if (WT.isHost || WT.autoSync === false) return;
+        setAutoSync(false, { apply: false });
+        wtNotify('已切换为手动同步，本机操作只影响自己', 2800);
+    }
+
+    /** 非可控观看者的本机播放/暂停：只改本地 WT.state 时间线，不提交房间状态。 */
+    function toggleLocalPlayback() {
+        var v = el('wtVideo'), a = el('wtAudio');
+        if (!WT.state || !WT.state.video || !WT.media || !v) return;
+        var ended = !!(v.ended || (WT.endedKey && WT.endedKey === WT.media.key));
+        var shouldPlay = ended || v.paused || !!WT.state.paused;
+        WT.endedKey = ''; WT.endedVersion = 0; WT.pendingGesture = false;
+        if (shouldPlay) {
+            var pos = ended ? 0 : (Number(v.currentTime) || 0);
+            if (ended) {
+                try { v.currentTime = 0; } catch (e) { /* 忽略 */ }
+                try { if (a && a.src) a.currentTime = 0; } catch (e) { /* 忽略 */ }
+            }
+            WT.state = Object.assign({}, WT.state, { paused: false, position: pos, serverTime: serverNow() });
+            syncPlayer(false);
+        } else {
+            var t = Number(v.currentTime) || 0;
+            WT.state = Object.assign({}, WT.state, { paused: true, position: t, serverTime: serverNow() });
+            try { v.pause(); } catch (e) { /* 忽略 */ }
+            try { if (a) a.pause(); } catch (e) { /* 忽略 */ }
+            setOverlay('');
+            setStage('已暂停');
+        }
+        updatePlayButtonLabel();
+        updateControlsEnabled();
+        updateTimeUi();
+    }
+
     // ---------------- 界面事件绑定 ----------------
 
     function bindUi() {
@@ -1743,6 +2843,11 @@
             closeX.addEventListener('click', closeModal);
             closeX.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); closeModal(); } });
         }
+        var membersToggle = el('wtMembersToggle');
+        if (membersToggle) membersToggle.onclick = function () {
+            WT.membersOpen = !WT.membersOpen;
+            renderMembersPanel(true);
+        };
         var urlInput = el('wtSyncUrl');
         if (urlInput) urlInput.addEventListener('input', function () { urlInput.dataset.dirty = '1'; });
         var tokenInput = el('wtAccessToken');
@@ -1776,6 +2881,7 @@
                 }
                 if (r.config) WT.config = r.config;
                 updateToggleUi();
+                syncWatchMusicHold();
                 if (!next) {
                     WT.bindSeq++;
                     WT.bindingBusy = false;
@@ -1783,7 +2889,6 @@
                     WT.binding = null;
                     WT.bindRetryAt = 0;
                     watchLockSet(null);
-                    WT.switchDeclined = '';
                     setNoRoom(false);
                     setBindingHint('一起看已关闭；点击右上角「开启一起看」可重新进入当前 DRRR 房间', false);
                     updateRoomUi();
@@ -1832,17 +2937,24 @@
             var box = el('wtPickBox');
             setPickOpen(!(box && !box.hidden));
         };
-        if (el('wtResync')) el('wtResync').onclick = function () {
-            if (!WT.state || !WT.state.video) return;
-            syncPlayer(true);
-            if (WT.state && !WT.state.paused && canControl()) submitState({ position: currentLocalTime() });
-        };
+        if (el('wtResync')) el('wtResync').onclick = function () { forceSyncToHost(); };
+        var autoSyncCb = el('wtAutoSync');
+        if (autoSyncCb) autoSyncCb.addEventListener('change', function () {
+            if (WT.isHost) { autoSyncCb.checked = true; return; }
+            setAutoSync(!!autoSyncCb.checked, { apply: true });
+        });
         if (el('wtOverlay')) el('wtOverlay').onclick = userGesture;
         if (el('wtPlayBtn')) el('wtPlayBtn').onclick = async function () {
             if (!WT.state || !WT.state.video) return;
             if (!canControl()) {
-                // 观众：只做本地同步/尝试播放，不改房间状态
-                userGesture();
+                var vv = el('wtVideo');
+                // 自动同步且正在跟随播放时若仅被浏览器自动播放策略拦住：只尝试解锁播放，不退出自动同步。
+                if (WT.autoSync && !WT.isHost && WT.state && !WT.state.paused && vv && vv.paused && !vv.ended && !(WT.endedKey && WT.endedKey === WT.media.key)) {
+                    userGesture();
+                    return;
+                }
+                leaveAutoSyncForLocalAction();
+                toggleLocalPlayback();
                 return;
             }
             var paused = !WT.state.paused;
@@ -1851,26 +2963,62 @@
         var seek = el('wtSeek');
         if (seek) {
             seek.addEventListener('input', function () {
+                if (!canControl()) leaveAutoSyncForLocalAction();
                 WT.dragging = true;
+                WT.pendingGesture = false;
                 var v = el('wtVideo');
                 var dur = (v && isFinite(v.duration) && v.duration > 0) ? v.duration : (WT.media && WT.media.duration || 0);
                 if (dur > 0) {
                     var pos = (Number(seek.value) / 1000) * dur;
+                    pos = Math.max(0, Math.min(pos, Math.max(0, dur - 0.05)));
                     var te = el('wtTime');
                     if (te) te.textContent = fmtTime(pos) + ' / ' + fmtTime(dur);
+                    scheduleScrubPreview(pos);
+                    setStage('拖动中…');
                 }
             });
             seek.addEventListener('change', async function () {
                 WT.dragging = false;
+                cancelScrubPreview();
                 var v = el('wtVideo');
+                var a = el('wtAudio');
                 var dur = (v && isFinite(v.duration) && v.duration > 0) ? v.duration : (WT.media && WT.media.duration || 0);
-                if (!(dur > 0)) return;
+                if (!(dur > 0)) { updateTimeUi(); return; }
                 var pos = (Number(seek.value) / 1000) * dur;
-                if (canControl()) {
-                    await submitState({ position: pos });
-                } else {
-                    // 观众不能改房间进度，回弹到服务端时间线
+                pos = Math.max(0, Math.min(pos, Math.max(0, dur - 0.05)));
+                if (!canControl()) {
+                    // 观看者：本地自由拖动，只改自己的 WT.state 时间线，不提交房间状态。
+                    if (!WT.state || !WT.state.video) { updateTimeUi(); return; }
+                    WT.endedKey = ''; WT.endedVersion = 0; WT.pendingGesture = false;
+                    WT.state = Object.assign({}, WT.state, { position: pos, serverTime: serverNow() });
+                    seekBoth(v, a, pos);
+                    syncPlayer(false);
+                    updatePlayButtonLabel();
+                    updateControlsEnabled();
+                    updateTimeUi();
+                    return;
+                }
+                if (!WT.state || !WT.state.video) { syncPlayer(true); updateTimeUi(); return; }
+                // 乐观更新：松手立即本地跳转并沿用当前房间暂停/播放状态，不等服务器 RTT。
+                var savedState = WT.state, savedPrevVersion = WT.prevVersion;
+                WT.endedKey = ''; WT.endedVersion = 0; WT.pendingGesture = false;
+                var optimistic = Object.assign({}, WT.state, { position: pos, serverTime: serverNow() });
+                WT.state = optimistic;
+                seekBoth(v, a, pos);
+                updatePlayButtonLabel();
+                updateControlsEnabled();
+                updateTimeUi();
+                syncPlayer(true);
+                var ok = await submitState({ position: pos });
+                if (!ok && WT.state === optimistic) {
+                    // 只有仍是本次乐观状态才回滚；期间若已重连/收到新状态则以权威状态为准。
+                    WT.state = savedState;
+                    WT.prevVersion = savedPrevVersion;
+                    WT.endedKey = ''; WT.endedVersion = 0; WT.pendingGesture = false;
                     syncPlayer(true);
+                    updateTimeUi();
+                    updateControlsEnabled();
+                    wtNotify('进度同步失败，已回到房间时间线', 3000);
                 }
             });
         }
@@ -1882,6 +3030,38 @@
             applyVolume();
             try { localStorage.setItem(WT_KEY_VOLUME, String(WT.volume)); } catch (e) { /* 忽略 */ }
         });
+        var dmEnable = el('wtDanmakuEnabled');
+        if (dmEnable) dmEnable.addEventListener('change', function () {
+            WT.dmEnabled = !!dmEnable.checked;
+            saveDanmakuPrefs();
+            WT.dmLastFrameKey = '';
+            if (WT.dmEnabled) {
+                var retry = WT.dmStatus === 'off' || WT.dmStatus === 'error';
+                if (retry) WT.dmStatus = 'idle';
+                syncDanmakuForVideo(retry);
+            } else {
+                updateDanmakuStatusUi();
+            }
+            drawDanmaku(true);
+        });
+        var dmOpacity = el('wtDanmakuOpacity');
+        if (dmOpacity) dmOpacity.addEventListener('input', function () {
+            var v = Number(dmOpacity.value);
+            if (!isFinite(v)) return;
+            WT.dmOpacity = Math.max(DM_OPACITY_MIN, Math.min(1, v));
+            saveDanmakuPrefs();
+            WT.dmLastFrameKey = '';
+            drawDanmaku(true);
+        });
+        var dmSize = el('wtDanmakuSize');
+        if (dmSize) dmSize.addEventListener('input', function () {
+            var v = Number(dmSize.value);
+            if (!isFinite(v)) return;
+            WT.dmFontSize = Math.max(DM_FONT_MIN, Math.min(DM_FONT_MAX, Math.round(v)));
+            saveDanmakuPrefs();
+            WT.dmLayoutKey = ''; WT.dmLastFrameKey = '';
+            drawDanmaku(true);
+        });
         if (el('wtFullBtn')) el('wtFullBtn').onclick = function () {
             var wrap = el('wtVideoWrap');
             if (!wrap) return;
@@ -1892,10 +3072,51 @@
         if (el('wtSourceInput')) el('wtSourceInput').addEventListener('input', function () { el('wtSourceInput').dataset.dirty = '1'; });
         if (el('wtSourceInput')) el('wtSourceInput').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); loadSourceFromInput(); } });
         if (el('wtReloadBili')) el('wtReloadBili').onclick = reloadBilibili;
+        if (el('wtBiliPart')) el('wtBiliPart').addEventListener('change', async function () {
+            if (!WT.state || !WT.state.video || WT.state.video.kind !== 'bilibili') { renderPartSelect(); return; }
+            var current = WT.state.video;
+            var targetCid = Math.floor(Number(el('wtBiliPart').value) || 0);
+            if (!targetCid || targetCid === Math.floor(Number(current.cid) || 0)) { renderPartSelect(); return; }
+            if (!canControl()) { wtNotify('当前房间只有房主可以切换 B 站分P'); renderPartSelect(); return; }
+            if (WT.partBusy) { renderPartSelect(); return; }
+            var pages = WT.partCache.get(String(current.bvid)) || [];
+            var target = pages.find(function (p) { return p.cid === targetCid; });
+            if (!target) { wtNotify('B 站分P信息已失效，请重新解析视频'); renderPartSelect(); return; }
+            var video = current;
+            WT.partBusy = true;
+            renderPartSelect();
+            updateControlsEnabled();
+            try {
+                var r = await wtPost('/api/watch/resolve', { bvid: video.bvid, cid: targetCid });
+                if (!WT.state || !WT.state.video || WT.state.video.kind !== 'bilibili' || WT.state.video.bvid !== video.bvid || WT.state.video.cid !== video.cid) return;
+                if (!r || !r.ok || r.kind !== 'bilibili') {
+                    wtNotify('B 站分P解析失败：' + ((r && r.error) || '未知错误'), 4200);
+                    return;
+                }
+                rememberBiliPages(r);
+                var nextCid = Math.floor(Number(r.cid) || targetCid);
+                var nextVideo = {
+                    kind: 'bilibili',
+                    bvid: r.bvid || video.bvid,
+                    cid: nextCid,
+                    title: r.title || video.title || r.bvid || video.bvid,
+                    duration: Number(r.duration) || 0
+                };
+                WT.resolveCache.set(qualityPrefKey(nextVideo.bvid, nextVideo.cid), { at: Date.now(), result: r });
+                if (!canControl()) { wtNotify('当前账号已不能控制房间播放，分P未切换', 3600); return; }
+                var ok = await submitState({ video: nextVideo, position: 0, paused: false, rate: 1 });
+                if (ok) wtNotify('已切换到 P' + (target.page || '') + (target.part ? '：' + target.part : ''), 3000);
+            } finally {
+                WT.partBusy = false;
+                renderPartSelect();
+                updateControlsEnabled();
+            }
+        });
         if (el('wtQuality')) el('wtQuality').addEventListener('change', function () {
             if (!WT.state || !WT.state.video || WT.state.video.kind !== 'bilibili') return;
             var key = qualityPrefKey(WT.state.video.bvid, WT.state.video.cid);
             WT.qualityPref.set(key, Number(el('wtQuality').value));
+            saveQualityPrefs();
             loadVideoFromState(WT.state.video, false).then(function () {
                 if (WT.state && !WT.state.paused) syncPlayer(true);
             });
@@ -1909,18 +3130,42 @@
                 if (WT.state && !WT.state.paused) syncPlayer(true);
             });
             v.addEventListener('canplay', function () { if (WT.state && !WT.state.paused) syncPlayer(false); });
+            v.addEventListener('playing', onMediaPlaying);
             v.addEventListener('error', function () { onMediaError(); });
             v.addEventListener('ended', function () {
+                if (WT.dragging) return;
+                if (!WT.state || WT.state.paused || !WT.media) return;
+                var endedKey = WT.media.key;
+                if (WT.endedKey === endedKey) return;
+                // 先锁存“本机已播完”，冻结本地播放器等房间状态确认；否则 500ms 校正在网络往返期间
+                // 会用旧的 playing 时间线把 0 秒重新 seek 回片尾并 play，反复触发 ended → 鬼畜/重复提交暂停。
+                WT.endedKey = endedKey;
+                WT.endedVersion = Number(WT.state.version) || 0;
+                WT.pendingGesture = false;
+                try { v.pause(); } catch (e) { /* 忽略 */ }
+                try { if (a) a.pause(); } catch (e) { /* 忽略 */ }
                 try { v.currentTime = 0; } catch (e) { /* 忽略 */ }
                 try { if (a && a.src) a.currentTime = 0; } catch (e) { /* 忽略 */ }
+                v.playbackRate = 1;
+                if (a) a.playbackRate = 1;
+                stopVideoFrameKeepAlive();
                 updateTimeUi();
-                if (WT.isHost && WT.state && !WT.state.paused) {
-                    submitState({ paused: true, position: 0 });
+                setOverlay('');
+                setStage('已结束');
+                if (canControl()) {
+                    submitState({ paused: true, position: 0 }).then(function (ok) {
+                        if (!ok && WT.endedKey === endedKey) {
+                            // 上报失败时保持本地 00:00 冻结，宁可停在结尾也不要循环鬼畜；换片/重连会清锁存。
+                            setOverlay('');
+                            setStage('已结束');
+                        }
+                    }).catch(function () { /* submitState 内部已提示 */ });
                 }
             });
         }
         if (a) {
             a.addEventListener('error', function () { onMediaError(); });
+            a.addEventListener('playing', onMediaPlaying);
             a.addEventListener('loadedmetadata', function () {
                 if (WT.state && WT.state.video && WT.state.video.kind === 'bilibili') {
                     // 首次可播时硬对齐，避免音画错位
@@ -1931,12 +3176,22 @@
     }
 
     function onMediaError() {
+        if (WT.loadingSource) return;
         if (!WT.media || !WT.state || !WT.state.video) return;
         var key = WT.media.key;
         var msg = '播放失败：可能是链接失效、源站防盗链或浏览器不支持该格式。';
         setSourceHint(msg);
         setOverlay('播放失败');
         setStage('播放失败');
+        if (WT.media.mse && WT.media.mseKey) {
+            // MSE 解码/媒体元素错误：该清晰度记失败并立即回退原生双轨，不在 MSE 上原地重试。
+            WT.mseFailed[WT.media.mseKey] = true;
+            wtNotify('MSE 播放出错，已回退原生双轨', 3600);
+            loadVideoFromState(WT.state.video, false).then(function () {
+                if (WT.state && WT.state.video && WT.state.video.kind === 'bilibili' && !WT.state.paused) syncPlayer(true);
+            });
+            return;
+        }
         if (WT.state.video.kind === 'bilibili' && WT.retryKey !== key) {
             WT.retryKey = key;
             WT.resolveCache.delete(qualityPrefKey(WT.state.video.bvid, WT.state.video.cid));
@@ -1956,12 +3211,18 @@
 
     // ---------------- 打开 / 关闭 ----------------
 
-    async function openModal() {
+    async function openModal(userInitiated) {
         ensureModal();
-        if (WT.modalOpen) { await wtSyncDrrrBinding(false); return; }
+        if (WT.modalOpen) {
+            // 已经打开时，只有用户再次点击小电视图标（userInitiated）且当前查看另一个聊天房间才询问切换。
+            var switched = false;
+            if (userInitiated === true) switched = await wtPromptSwitchToViewedRoom();
+            if (!switched) await wtSyncDrrrBinding(false);
+            return;
+        }
         WT.modalOpen = true;
-        WT.switchDeclined = '';
-        WT.peekCache.clear();
+        WT.membersOpen = true;
+        WT.membersSig = '';
         setHashOpen();
         var mask = el('watchMask');
         if (mask) {
@@ -1969,8 +3230,10 @@
             restoreFloatPos();
             restoreFloatSize();
         }
+        startDanmakuLoop();
         startContextPoll();
         await wtLoadState(true);
+        syncWatchMusicHold();
         updateToggleUi();
         updateConfigUi();
         if (WT.config.enabled === false) {
@@ -1993,13 +3256,14 @@
         clearHashOpen();
         var mask = el('watchMask');
         if (mask) mask.classList.remove('open');
+        stopDanmakuLoop();
+        clearDanmakuCanvas();
         setPickOpen(false);
         wtLeaveRoom(true);
         watchLockSet(null);
-        WT.switchDeclined = '';
         WT.promptBusy = false;
-        WT.peekCache.clear();
         updateRoomUi();
+        syncWatchMusicHold();
     }
 
     function init() {
@@ -2007,21 +3271,33 @@
         WT.inited = true;
         ensureModal();
         var btn = el('btnWatch');
-        if (btn) btn.onclick = function () { openModal(); };
+        if (btn) btn.onclick = function () { openModal(true); };
         var btn2 = el('btnWatchTop');
-        if (btn2) btn2.onclick = function () { openModal(); };
+        if (btn2) btn2.onclick = function () { openModal(true); };
         if (hashWantsOpen()) {
             openModal();
         }
         window.addEventListener('hashchange', function () {
             if (hashWantsOpen()) openModal();
         });
+        window.addEventListener('online', nudgeWatchReconnect);
+        document.addEventListener('visibilitychange', function () {
+            // 切前后台都作废在途时钟采样：隐藏期间/跨隐藏边界的 RTT 会被后台节流拉长，不能污染 offset。
+            WT.clockEpoch++;
+            WT.pingBusy = false;
+            if (!document.hidden) {
+                nudgeWatchReconnect();
+                measureOffset();
+                if (WT.roomId && WT.state && WT.state.video && !WT.state.paused) syncPlayer(false);
+            }
+        });
     }
 
     window.WatchTogether = {
         init: init,
-        open: openModal,
+        open: function () { return openModal(true); },
         close: closeModal,
+        isMusicSuppressed: function () { return WT.musicHold === true; },
         _state: WT
     };
 

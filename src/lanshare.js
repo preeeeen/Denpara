@@ -69,6 +69,7 @@ const DEFAULT_ALLOW = {
         /^\/api\/watch\/health$/,
         /^\/api\/watch\/time$/,
         /^\/api\/watch\/proxy$/,
+        /^\/api\/watch\/danmaku$/,
         /^\/api\/watch\/drrr\/peek$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/stream$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+$/
