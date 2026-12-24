@@ -83,6 +83,7 @@ const S = {
     dragAcctId: null,
     acctDragMoved: false,
     acctDragAt: 0,
+    acctLongPressAt: 0,
     acctPendingRender: false,
     unreadNew: 0,           // 非最新位置时收到的新消息条数（聊天区右下角气泡）
     stickBottom: true,      // 是否停在最新消息处（窗口尺寸变化时保持贴底）
@@ -885,12 +886,61 @@ function renderAccounts() {
         }
         btn.onclick = () => {
             if (Date.now() - (S.acctDragAt || 0) < 300) return;
+            if (Date.now() - (S.acctLongPressAt || 0) < 700) return;
             if (acc.id === S.accountId) { if (isNarrowChatBar()) markMobileAccountEntered(); replayAcctPop(btn); return; }
             S._acctPopId = acc.id;
             markMobileAccountEntered();
             switchAccount(acc.id);
         };
-        btn.oncontextmenu = (ev) => { ev.preventDefault(); openAccountMenu(ev, acc); };
+        // 手机端长按头像打开状态菜单（桌面端沿用右键）
+        let acctPress = null;
+        let acctLongFiredAt = 0;
+        const cancelAcctPress = () => {
+            if (acctPress && acctPress.timer) clearTimeout(acctPress.timer);
+            acctPress = null;
+        };
+        const markLongPress = () => {
+            const now = Date.now();
+            acctLongFiredAt = now;
+            S.acctLongPressAt = now;
+        };
+        const openAcctMenuAt = (x, y) => {
+            markLongPress();
+            openAccountMenu({ clientX: x, clientY: y }, acc);
+        };
+        btn.addEventListener('touchstart', (ev) => {
+            cancelAcctPress();
+            acctLongFiredAt = 0;
+            if (!isNarrowChatBar() || !ev.touches || ev.touches.length !== 1) return;
+            const t = ev.touches[0];
+            if (!t) return;
+            acctPress = {
+                x: t.clientX, y: t.clientY,
+                timer: setTimeout(() => {
+                    const p = acctPress;
+                    acctPress = null;
+                    if (p) openAcctMenuAt(p.x, p.y);
+                }, 520)
+            };
+        }, { passive: true });
+        btn.addEventListener('touchmove', (ev) => {
+            if (!acctPress || !ev.touches || !ev.touches[0]) return;
+            const t = ev.touches[0];
+            if (Math.hypot(t.clientX - acctPress.x, t.clientY - acctPress.y) > 12) cancelAcctPress();
+        }, { passive: true });
+        const endAcctPress = () => {
+            cancelAcctPress();
+            // 长按菜单已打开：抬起/取消时刷新抑制时间，避免随后合成的 click 切账号
+            if (acctLongFiredAt && Date.now() - acctLongFiredAt < 2000) markLongPress();
+        };
+        btn.addEventListener('touchend', endAcctPress, { passive: true });
+        btn.addEventListener('touchcancel', endAcctPress, { passive: true });
+        btn.oncontextmenu = (ev) => {
+            ev.preventDefault();
+            cancelAcctPress();
+            if (Date.now() - (S.acctLongPressAt || 0) < 900) return;
+            openAccountMenu(ev, acc);
+        };
         bindAccountDrag(btn, box);
         box.appendChild(btn);
         if (isActive && popId && acc.id === popId) {
@@ -918,8 +968,16 @@ function openCtxMenu(x, y, items) {
         m.appendChild(b);
     }
     m.style.display = 'flex';
-    m.style.left = Math.min(x, window.innerWidth - 180) + 'px';
-    m.style.top = Math.min(y, window.innerHeight - Math.min(300, 44 * items.length + 20)) + 'px';
+    m.style.left = '0px';
+    m.style.top = '0px';
+    const mw = Number(m.offsetWidth) || 180;
+    const mh = Number(m.offsetHeight) || Math.min(300, 44 * items.length + 20);
+    const vw = Number(window.innerWidth) || 1024;
+    const vh = Number(window.innerHeight) || 768;
+    const left = Math.max(4, Math.min(Number(x) || 0, vw - mw - 8));
+    const top = Math.max(4, Math.min(Number(y) || 0, vh - mh - 8));
+    m.style.left = Math.round(left) + 'px';
+    m.style.top = Math.round(top) + 'px';
 }
 function openAccountMenu(ev, acc) {
     const items = [];
@@ -941,7 +999,9 @@ function openAccountMenu(ev, acc) {
     items.push({ label: '⚙ 打开配置', onClick: () => { if (S.accountId !== acc.id) switchAccount(acc.id).then(() => openConfig()); else openConfig(); } });
     items.push({ sep: true });
     items.push({ label: '🗑 删除账号', cls: 'danger', onClick: () => removeAccount(acc) });
-    openCtxMenu(ev.clientX, ev.clientY, items);
+    const x = ev && Number.isFinite(Number(ev.clientX)) ? Number(ev.clientX) : 12;
+    const y = ev && Number.isFinite(Number(ev.clientY)) ? Number(ev.clientY) : 60;
+    openCtxMenu(x, y, items);
 }
 /** 单个账号的消息提示音开关（写入该账号配置；全局总开关在配置抽屉「音效（全局）」） */
 async function toggleAccountSound(acc) {
@@ -2219,11 +2279,15 @@ function renderRoomInfo(st) {
             (isHost ? ' data-host-edit="description" title="双击修改房间简介"' : '') + '>' +
             esc(descText || '（无简介，双击添加）') + '</div>';
     }
+    const roomId = String(r.realId || r.id || '').trim();
+    const copyIdHtml = roomId
+        ? '<button type="button" class="copy-room-id" data-copy-room-id="' + esc(roomId) + '" title="复制当前房间 ID">复制id</button>'
+        : '';
     box.innerHTML =
         '<div class="side-title">房间</div>' +
-        '<div class="rname">' + (isHost
+        '<div class="rname-row"><div class="rname">' + (isHost
             ? '<span class="host-edit" data-host-edit="name" title="双击修改房间名">' + esc(r.name || r.id || '') + '</span>'
-            : esc(r.name || r.id || '')) + '</div>' +
+            : esc(r.name || r.id || '')) + '</div>' + copyIdHtml + '</div>' +
         descHtml +
         '<div class="hostline">房主：<b style="color:' + esc(hostColor) + '">' + esc(host.name || '未知') + '</b>' + (isHost ? ' <span style="color:var(--ok)">（你）</span>' : '') + '</div>' +
         '<div class="rline' + (isHost ? ' host-edit' : '') + '"' + (isHost ? ' data-host-edit="limit" title="双击修改人数上限（2–50）"' : '') + '>人数：' + esc(r.total) + ' / ' + esc(r.limit) + '</div>' +
@@ -2386,7 +2450,12 @@ function renderMembers(st) {
         nm.className = 'uname';
         nm.textContent = u.name || u.id;
         nm.style.color = u.color || '';
-        nm.title = (u.name || '') + (u.id ? '\nID: ' + u.id : '');
+        nm.title = (u.name || '') + (u.id ? '\nID: ' + u.id : '') + '\n双击：@ 提及';
+        nm.addEventListener('dblclick', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            insertMention(u.name || u.id || '');
+        });
         if (canManage) {
             nm.classList.add('tap-select');
             nm.onclick = (ev) => {
@@ -3501,6 +3570,74 @@ function onTalkEvent(t) {
 }
 function isNarrowChatBar() {
     try { return window.matchMedia('(max-width: 760px), (max-width: 960px) and (pointer: coarse)').matches; } catch { return false; }
+}
+/**
+ * 手机软键盘适配：把 #app / 抽屉等的高度跟随 visualViewport，并用 offsetTop 抵消 iOS 的视口平移，
+ * 避免键盘弹出后挡住底部输入框。由 CSS 通过 --vvh / --vv-top 使用；非手机布局时清掉变量。
+ */
+function bindMobileKeyboardViewport() {
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    if (!root) return;
+    let raf = 0;
+    const clearVars = () => {
+        root.style.removeProperty('--vvh');
+        root.style.removeProperty('--vv-top');
+        root.classList.remove('kb-open');
+    };
+    const apply = () => {
+        raf = 0;
+        if (!isNarrowChatBar()) { clearVars(); return; }
+        const layoutH = Math.round(Number(window.innerHeight) || Number(root.clientHeight) || 0);
+        const vvh = Math.round((vv && Number(vv.height)) || layoutH);
+        const top = Math.max(0, Math.round((vv && Number(vv.offsetTop)) || 0));
+        if (vvh > 0) root.style.setProperty('--vvh', vvh + 'px');
+        root.style.setProperty('--vv-top', top + 'px');
+        const kb = layoutH > 0 && (layoutH - vvh) > 120;
+        const was = root.classList.contains('kb-open');
+        root.classList.toggle('kb-open', kb);
+        if (kb !== was || kb) {
+            const box = $('talks');
+            if (box && S.stickBottom) {
+                box.scrollTop = box.scrollHeight;
+                if (typeof requestAnimationFrame === 'function') {
+                    requestAnimationFrame(() => { if (S.stickBottom) box.scrollTop = box.scrollHeight; });
+                }
+            }
+        }
+    };
+    const schedule = () => {
+        if (typeof requestAnimationFrame !== 'function') { apply(); return; }
+        if (raf) return;
+        raf = requestAnimationFrame(apply);
+    };
+    if (vv) {
+        vv.addEventListener('resize', schedule);
+        vv.addEventListener('scroll', schedule);
+    }
+    window.addEventListener('resize', schedule);
+    window.addEventListener('orientationchange', () => {
+        schedule();
+        setTimeout(schedule, 260);
+        setTimeout(schedule, 650);
+    });
+    const isField = (t) => !!(t && t.matches && t.matches('textarea, input, select, [contenteditable="true"]'));
+    document.addEventListener('focusin', (ev) => {
+        const t = ev.target;
+        const app = $('app');
+        if (!isField(t) || !app || !app.contains(t)) return;
+        schedule();
+        setTimeout(schedule, 80);
+        setTimeout(schedule, 280);
+        setTimeout(schedule, 560);
+    });
+    document.addEventListener('focusout', (ev) => {
+        if (!isField(ev.target)) return;
+        setTimeout(schedule, 60);
+        setTimeout(schedule, 280);
+    });
+
+    apply();
 }
 // ---------------- 手机端左侧账号栏（固定 / 点击名称固定拉开 / 右滑覆盖拉开） ----------------
 /** 把开合状态同步到 #app 的类名：#rail-mobile / #rail-fixed / #rail-pinned / #rail-overlay-open */
@@ -8307,6 +8444,7 @@ async function init() {
     bindAppearance();
     bindNpBar();
     bindMediaBar();
+    bindMobileKeyboardViewport();
     // 顶栏状态栏按屏幕宽度切换精简文案（手机端：左侧细长条按钮 + 右侧「显示 N 条 · 状态」）
     updateComposerPlaceholder();
     updateLoadOlderBtn();
@@ -8524,7 +8662,18 @@ async function init() {
         if (!(await uiConfirm('确定对新成员隐藏早期消息？\n\n从现在起加入的成员将看不到此前发布的消息，此操作不可撤销。', { title: '隐藏早期消息', okText: '确定隐藏', danger: true }))) return;
         saveHostSettings('history-marker', true);
     };
-    if ($('roomInfo')) $('roomInfo').addEventListener('dblclick', hostEditDblclick);
+    if ($('roomInfo')) {
+        $('roomInfo').addEventListener('dblclick', hostEditDblclick);
+        $('roomInfo').addEventListener('click', (ev) => {
+            const btn = ev.target && ev.target.closest ? ev.target.closest('[data-copy-room-id]') : null;
+            if (!btn) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const id = btn.getAttribute('data-copy-room-id') || '';
+            if (!id) { toast('当前没有可复制的房间 ID'); return; }
+            copyText(id);
+        });
+    }
     if ($('roomName')) $('roomName').addEventListener('dblclick', hostEditDblclick);
 
     // 音乐抽屉

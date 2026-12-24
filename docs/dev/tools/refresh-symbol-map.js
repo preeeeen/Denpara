@@ -58,11 +58,14 @@ const descriptions = {
     'src/colors.js': '名字颜色映射与持久化',
     'src/hanconv.js': '简繁转换',
     'src/server.js': 'PanelServer：HTTP 静态资源/API/SSE/配置保存/更新路由',
+    'src/watch-sync-server.js': '一起看视频独立同步服务：房间元数据/成员/SSE/聊天/时间接口与 DRRR 房间自动绑定（零依赖 CLI）',
+    'src/watch.js': '一起看视频本地桥接：data/watch.json 配置/同步服务转发/本机媒体代理/B 站解析',
     'src/updater.js': '在线更新：GitHub 分支版本检查 / ZIP 解压 / 敏感信息复制 / 程序替换',
     'src/personal.js': '个人化后端默认值（不要写死私人值）',
     'src/public/personal.js': '个人化前端文案（不要写死私人值）',
     'src/public/app.js': '面板前端纯 JS：状态/SSE/渲染/配置/音乐/更新',
     'src/public/temp-log-viewer.js': '临时聊天记录查看器（独立模块）',
+    'src/public/watch-together.js': '一起看视频前端独立模块（可拖动悬浮媒体框/正方形点播小框/跟随当前 DRRR 房间自动绑定/媒体同步）',
     'src/public/avatar-palettes.js': '头像配色预设',
     'src/public/bot-commands.js': 'Bot 指令触发词共享定义/解析/校验（UMD）',
     'src/public/bot-events.js': 'Bot 自定义事件共享定义/校验/匹配/模板（UMD）',
@@ -75,7 +78,7 @@ const files = [];
 for (const rel of ['index.js', 'watchdog.js', ...fs.readdirSync(path.join(root, 'src'), { withFileTypes: true }).filter(e => e.isFile() && e.name.endsWith('.js')).map(e => 'src/' + e.name).sort()]) {
     if (fs.existsSync(path.join(root, rel))) files.push(rel);
 }
-for (const rel of ['src/public/app.js', 'src/public/temp-log-viewer.js', 'src/public/avatar-palettes.js', 'src/public/bot-commands.js', 'src/public/bot-events.js']) if (fs.existsSync(path.join(root, rel))) files.push(rel);
+for (const rel of ['src/public/app.js', 'src/public/temp-log-viewer.js', 'src/public/watch-together.js', 'src/public/avatar-palettes.js', 'src/public/bot-commands.js', 'src/public/bot-events.js']) if (fs.existsSync(path.join(root, rel))) files.push(rel);
 
 function classSpans(lines) {
     const classes = [];

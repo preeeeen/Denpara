@@ -937,13 +937,20 @@ class AccountRuntime {
         return Object.keys(patch).length ? patch : null;
     }
 
-    /** 当前真正所在房间的颜色键；不在房间返回 ''（避免把颜色写进 this.id 这种伪房间桶） */
-    colorRoomId(room) {
+    /** 房间的真实 DRRR 标识（排除房间名兜底；用于一起看等必须按真实房间隔离的绑定） */
+    exactRoomId(room) {
         const r = room !== undefined ? room : this.client.room;
         if (!r) return '';
         const users = r.users || [];
         const anyUserRoom = users.map(u => u && (u.room_id || u.roomId)).find(Boolean);
-        return String(r.roomId || r.id || (r.host && r.host.room_id) || anyUserRoom || r.name || '');
+        return String(r.roomId || r.id || (r.host && (r.host.room_id || r.host.roomId)) || anyUserRoom || '').trim();
+    }
+
+    /** 当前真正所在房间的颜色键；不在房间返回 ''（避免把颜色写进 this.id 这种伪房间桶） */
+    colorRoomId(room) {
+        const r = room !== undefined ? room : this.client.room;
+        if (!r) return '';
+        return this.exactRoomId(r) || String(r.name || '');
     }
 
     roomKey(room) {
@@ -2678,6 +2685,7 @@ class AccountRuntime {
         const room = this.client.room;
         const aiCfg = this.cfg.ai || {};
         const roomId = room ? this.roomKey(room) : '';
+        const realRoomId = room ? this.exactRoomId(room) : '';
         const colors = roomId ? this.colorBook.roomColors(roomId) : { byId: {}, byName: {} };
         const profile = this.client.profile ? {
             ...this.client.profile,
@@ -2770,6 +2778,7 @@ class AccountRuntime {
             inRoom: !!room,
             room: room ? {
                 id: roomId,
+                realId: realRoomId,
                 name: room.name,
                 description: room.description || '',
                 host,
@@ -3003,6 +3012,7 @@ class AccountManager {
                 loggedIn: !!(rt && rt.client.profile && rt.client.sessionValid),
                 inRoom: !!(rt && rt.client.room),
                 roomId: rt && room ? rt.roomKey(room) : '',
+                roomRealId: rt && room ? rt.exactRoomId(room) : '',
                 roomName: room ? (room.name || '') : '',
                 unread: rt ? (rt.unread || 0) : 0,
                 background: bg,

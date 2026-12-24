@@ -616,7 +616,7 @@
     padding: 8px 14px;
     gap: 8px;
 }
-:root[data-theme="island"] #npBar .nplabel { color: #0f7d74; font-weight: 700; }
+:root[data-theme="island"] #npBar #npRoomLock { color: #0f7d74; font-weight: 700; }
 :root[data-theme="island"] #npTitle { color: var(--island-title); font-weight: 600; }
 :root[data-theme="island"] #npTime { color: var(--dim); }
 :root[data-theme="island"] #npBar button { padding: 3px 12px; font-size: 11.5px; box-shadow: 0 2px 0 rgba(189, 174, 160, .45); }
