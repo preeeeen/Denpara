@@ -937,7 +937,7 @@
     font-family: var(--y2k-lcd);
     box-shadow: inset 0 1px 0 rgba(141, 234, 255, .18), 0 -6px 18px rgba(0, 0, 0, .3);
 }
-:root[data-theme="y2k"] #npBar .nplabel {
+:root[data-theme="y2k"] #npBar #npRoomLock {
     color: #07130a;
     background: var(--y2k-gel-lime);
     border: 1px solid #2c4a00;
@@ -1686,7 +1686,7 @@
 :root[data-theme="y2k"] .toast,
 :root[data-theme="y2k"] #chatBar,
 :root[data-theme="y2k"] #profileName,
-:root[data-theme="y2k"] #npBar .nplabel { font-family: var(--y2k-display); }
+:root[data-theme="y2k"] #npBar #npRoomLock { font-family: var(--y2k-display); }
 
 /* ---------- 小细节 ---------- */
 :root[data-theme="y2k"] .theme-grid { gap: 8px; }

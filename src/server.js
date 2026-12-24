@@ -16,6 +16,7 @@ const { validateCustomEvents, sanitizeCustomEvents } = require('./public/bot-eve
 const { loadJSONFile, saveJSONFile } = require('./store');
 const { Updater } = require('./updater');
 const { LanShareServer, hashPassword } = require('./lanshare');
+const { WatchBridge } = require('./watch');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -48,6 +49,12 @@ class PanelServer {
         this._lanShareAllowLoopback = opts.lanShareAllowLoopback === true;
         this._lanShareHost = opts.lanShareHost || '';
         this._lanShareLogger = opts.lanShareLogger;
+        // 一起看视频（独立模块 src/watch.js）：本地配置/媒体代理/B 站解析 + 转发独立同步服务
+        this.watch = new WatchBridge({
+            dataDir: this.manager.dataDir || path.join(rootDir, 'data'),
+            allowLoopbackProxy: opts.watchAllowLoopbackProxy === true,
+            logger: opts.watchLogger
+        });
     }
 
     start() {
@@ -367,6 +374,9 @@ class PanelServer {
                 return this._static(res, p === '/' ? 'index.html' : p);
             }
             if (req.method === 'GET' && p === '/favicon.ico') { res.writeHead(204); return res.end(); }
+
+            // ---- 一起看视频（独立模块 src/watch.js：本地路由 + 转发同步服务；不改动现有账号/音乐等接口）----
+            if (p.startsWith('/api/watch') && await this.watch.handle(req, res, url)) return;
 
             // ---- SSE ----
             if (req.method === 'GET' && p === '/api/sound-stream') {

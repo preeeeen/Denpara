@@ -27,8 +27,9 @@
 | `src/music-library.js` | 收藏/历史条目规范化/迁移/去重（纯函数，无 I/O） | `normalizeLibraryEntry`、`normalizeMusicLibrary`、`librarySongKey`、`mergeLibraryEntry` |
 | `src/banlist.js`、`src/presence.js`、`src/colors.js`、`src/hanconv.js` | 黑名单/安保、成员在场状态机、名字颜色、简繁转换 | 见各自导出 |
 | `src/server.js` | 本地 HTTP/SSE 服务、全部 `/api/*` 路由、配置保存、静态资源 | `PanelServer`、`_route`、`_applySave` |
+| `src/watch-sync-server.js`、`src/watch.js` | 一起看视频：独立同步服务（房间元数据/SSE）+ 本地桥接（配置/转发/媒体代理/B 站解析） | `WatchSyncServer`、`WatchBridge`、`parseBilibiliPlayUrl`、`assertPublicUrl` |
 | `src/updater.js` | 在线更新：GitHub 分支版本检查、ZIP 解压、敏感信息复制、程序替换 | `Updater`、`copySensitiveInfo`、`extractZipBuffer`、`compareVersions` |
-| `src/public/index.html`、`app.js`、`style.css`、`skin-island.css`、`temp-log-viewer.js`、`avatar-palettes.js`、`bot-commands.js`、`bot-events.js`、`sounds/`、`fonts/` | 无构建的纯静态面板与资源 | `S`、`init`、`connectStream`、`onState`、`openConfig`、`BotCommands`、`BotEvents` |
+| `src/public/index.html`、`app.js`、`style.css`、`skin-island.css`、`temp-log-viewer.js`、`watch-together.js`、`watch-together.css`、`avatar-palettes.js`、`bot-commands.js`、`bot-events.js`、`sounds/`、`fonts/` | 无构建的纯静态面板与资源 | `S`、`init`、`connectStream`、`onState`、`openConfig`、`BotCommands`、`BotEvents`、`WatchTogether` |
 | `src/public/personal.js`、`src/personal.js` | 个人化文案/默认值 | 不写死私人值 |
 | `data/`（运行时） | 每账号数据 + 全局预设/字体/日志 | 文档只写目录结构，不写真实值 |
 
@@ -49,6 +50,7 @@
 | 新增/修改配置字段、持久化、默认值、保存回填、迁移 | [`features/config-storage.md`](features/config-storage.md) | `config.js` → `server.js _applySave` → `accounts.js snapshot` → `app.js buildConfigHtml/saveConfigModule` → `README.md` |
 | 新增/修改 HTTP API、SSE、静态资源、面板请求 | [`features/server-api.md`](features/server-api.md) | `src/server.js _route`、`app.js apiGet/post/connectStream/connectSoundStream` |
 | 在线检查更新、下载安装、敏感文件保留、自动重启 | [`features/updater.md`](features/updater.md) | `src/updater.js`、`server.js /api/update/*`、`app.js UPDATE_UI/*` |
+| 一起看视频（同步看片/房间同步服务/B 站解析/本机媒体代理/📺 入口/代码层锁定配置/房间锁） | [`features/watch-together.md`](features/watch-together.md) | `src/watch-sync-server.js`（`WatchSyncServer`、`parseCli`、`runCli`、`deriveDrrrRoomId`、`_handleDrrrPeek`）、`src/watch.js`（`WatchBridge`、`LOCKED_WATCH_SYNC_URL`/`LOCKED_WATCH_ACCESS_TOKEN`、`_initLockedConfig`、`_proxySync`、`assertPublicUrl`、`parseBilibiliView`、`parseBilibiliPlayUrl`）、`src/accounts.js`（`exactRoomId`、`snapshot().room.realId`、`listAccounts().roomRealId`）、`server.js /api/watch/*`、`src/public/watch-together.js`（`window.WatchTogether`、`openModal`、`readDrrrContext`、`readDrrrObservations`、`watchLockRead`/`watchLockSet`、`wtSyncDrrrBinding`、`enterDrrrBinding`、`wtSwitchLockToRoom`、`wtApplyState`、`syncPlayer`、`loadVideoFromState`） |
 | 面板布局、按钮交互、主题/字体、聊天渲染、音乐抽屉、响应式 | [`features/frontend-panel.md`](features/frontend-panel.md) | `src/public/app.js`（`S`、`init`、`onState`、`renderTalkNode` 等）、`index.html`、`style.css`、`skin-island.css` |
 | DRRR 协议/登录/PoW/进房/发消息/原生命令/实时连接细节 | [`features/drrr-protocol.md`](features/drrr-protocol.md) | `src/drrr.js`、`src/conn.js`、`src/pow.js`、`src/talk.js` |
 

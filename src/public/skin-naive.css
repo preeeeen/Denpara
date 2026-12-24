@@ -578,7 +578,7 @@
     border-top: 2px solid var(--nv-ink);
     color: var(--nv-ink-2);
 }
-:root[data-theme="naive"] #npBar .nplabel {
+:root[data-theme="naive"] #npBar #npRoomLock {
     color: var(--nv-ink);
     font-family: var(--nv-font);
     font-weight: 800;
@@ -1088,7 +1088,7 @@
 :root[data-theme="naive"] .talk.system .sysline,
 :root[data-theme="naive"] .talk.room-sep .room-sep-line,
 :root[data-theme="naive"] #profileName,
-:root[data-theme="naive"] #npBar .nplabel {
+:root[data-theme="naive"] #npBar #npRoomLock {
     font-family: var(--nv-font);
 }
 

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Denpara</title>
 <script>
 /* 首屏防主题闪烁：样式表渲染前就按浏览器记住的选择打上 data-theme，
@@ -23,6 +23,7 @@
 <link rel="stylesheet" href="/public/skin-dither.css">
 <link rel="stylesheet" href="/public/skin-naive.css">
 <link rel="stylesheet" href="/public/skin-y2k.css">
+<link rel="stylesheet" href="/public/watch-together.css">
 </head>
 <body>
 <div id="app">
@@ -31,6 +32,7 @@
         <div id="acctList"></div>
         <div class="rail-bottom">
             <button id="btnAddAcct" title="添加账号">+</button>
+            <button id="btnWatch" title="一起看视频" aria-label="一起看视频">📺</button>
             <button id="btnAppearance" title="外观 · 主题 / 字体" aria-label="外观与字体">🎨</button>
         </div>
     </nav>
@@ -65,7 +67,6 @@
                 </div>
 
                 <div id="npBar" aria-label="音乐同步听">
-                    <span class="nplabel"><span class="np-note">♪</span><span class="np-label-text"> 同步听</span></span>
                     <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐">🔓 锁定当前房间</button>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
@@ -333,5 +334,7 @@
 <script src="/public/app.js"></script>
 <!-- 临时聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
 <script src="/public/temp-log-viewer.js"></script>
+<!-- 一起看视频（模块化；移除本行、watch-together.js/css 与 index.html 的 #btnWatch 即可整块去掉） -->
+<script src="/public/watch-together.js"></script>
 </body>
 </html>

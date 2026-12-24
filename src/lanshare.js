@@ -63,15 +63,49 @@ const DEFAULT_ALLOW = {
         /^\/api\/banlist$/,
         /^\/api\/music\/search$/,
         /^\/api\/fonts$/,
-        /^\/api\/fonts\/file$/
+        /^\/api\/fonts\/file$/,
+        /^\/api\/watch\/state$/,
+        /^\/api\/watch\/config$/,
+        /^\/api\/watch\/health$/,
+        /^\/api\/watch\/time$/,
+        /^\/api\/watch\/proxy$/,
+        /^\/api\/watch\/drrr\/peek$/,
+        /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/stream$/,
+        /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+$/
     ],
     POST: [
         /^\/api\/send$/,
         /^\/api\/music\/play$/,
         /^\/api\/music\/fav$/,
-        /^\/api\/music\/fm$/
+        /^\/api\/music\/fm$/,
+        /^\/api\/music\/config$/,
+        /^\/api\/room$/,
+        /^\/api\/accounts$/,
+        /^\/api\/watch\/connect$/,
+        /^\/api\/watch\/config$/,
+        /^\/api\/watch\/resolve$/,
+        /^\/api\/watch\/drrr\/enter$/,
+        /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/(?:join|leave|heartbeat|state|chat)$/
     ]
 };
+
+/**
+ * 默认白名单中这些 POST 路由再按 body.action 收敛：
+ * 只放行访客在手机上常用且无敏感/破坏性的动作；
+ * /api/room 不允许 update（房主改房名/简介等），/api/accounts 不允许 add/remove。
+ */
+const DEFAULT_POST_ACTIONS = new Map([
+    ['/api/room', new Set(['create', 'leave', 'join'])],
+    ['/api/accounts', new Set(['mode', 'read', 'reorder', 'background', 'avatar', 'sound', 'label'])]
+]);
+
+/**
+ * 这些 POST 路由只允许携带指定字段（一起看分享端只能切换 enabled，不能改同步服务地址/令牌）。
+ */
+const DEFAULT_POST_FIELDS = new Map([
+    ['/api/watch/connect', new Set(['enabled'])],
+    ['/api/watch/config', new Set(['enabled'])]
+]);
 
 const SENSITIVE_KEY_EXACT = new Set([
     'tc', 'tripcode', 'trip_code', 'mastertc', 'master_tc', 'ownertc', 'owner_tc',
@@ -90,6 +124,8 @@ const SENSITIVE_KEY_EXACT = new Set([
 function isSensitiveKey(key) {
     if (typeof key !== 'string' || !key) return false;
     const k = key.toLowerCase();
+    // 一起看房间的房主控制令牌（仅用于控制同一同步房间的播放，不是账号凭据）；需原样返回给房主端
+    if (k === 'hosttoken') return false;
     if (SENSITIVE_KEY_EXACT.has(k)) return true;
     // 组合字段：userToken / aiApiKey / masterTC / sessionId / cookieJar 等
     if (/(tripcode|password|passwd|token|cookie|session|secret|api[_-]?key|private[_-]?key|credential|authorization)/i.test(key)) return true;
@@ -124,6 +160,32 @@ function redactJson(value, depth = 0) {
         return out;
     }
     return value;
+}
+
+/**
+ * `/api/watch/state` 的 config 只含同步服务公开开关与 hasAccessToken，不是账号配置；
+ * 这里按白名单保留，避免被通用 `config -> [REDACTED]` 规则抹掉导致手机端一起看界面与电脑端不一致。
+ */
+function redactWatchStatePayload(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return redactJson(obj);
+    const raw = obj.config && typeof obj.config === 'object' && !Array.isArray(obj.config) ? obj.config : null;
+    if (!raw) return redactJson(obj);
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+        if (k === 'config') {
+            out.config = {
+                syncUrl: typeof raw.syncUrl === 'string' ? raw.syncUrl : '',
+                nickname: typeof raw.nickname === 'string' ? raw.nickname : '',
+                lastRoomId: typeof raw.lastRoomId === 'string' ? raw.lastRoomId : '',
+                enabled: raw.enabled !== false,
+                hasAccessToken: !!raw.hasAccessToken,
+                locked: raw.locked === true
+            };
+        } else {
+            out[k] = redactJson(v);
+        }
+    }
+    return out;
 }
 
 /** 生成易读随机密码（去掉易混淆字符） */
@@ -616,6 +678,33 @@ class LanShareServer {
         return list.some((re) => re.test(pathname));
     }
 
+    /**
+     * POST 动作/字段级白名单：
+     * - /api/room、/api/accounts 解析 JSON body 校验 action；
+     * - /api/watch/connect|config 只允许携带 enabled 字段（分享端不能改同步服务地址/令牌）。
+     */
+    _postActionAllowed(pathname, bodyBuf) {
+        const actions = DEFAULT_POST_ACTIONS.get(pathname);
+        const fields = DEFAULT_POST_FIELDS.get(pathname);
+        if (!actions && !fields) return true;
+        let body;
+        try {
+            body = bodyBuf && bodyBuf.length ? JSON.parse(bodyBuf.toString('utf8')) : {};
+        } catch {
+            return false;
+        }
+        const isObj = !!body && typeof body === 'object' && !Array.isArray(body);
+        if (actions) {
+            const action = isObj ? String(body.action || '') : '';
+            if (!actions.has(action)) return false;
+        }
+        if (fields) {
+            if (!isObj) return false;
+            if (!Object.keys(body).every((k) => fields.has(k))) return false;
+        }
+        return true;
+    }
+
     // ---------- 请求处理 ----------
 
     async _handle(req, res) {
@@ -755,7 +844,13 @@ class LanShareServer {
         };
 
         if (isPost) {
-            readBody(req, MAX_BODY_BYTES).then(done).catch((e) => {
+            readBody(req, MAX_BODY_BYTES).then((bodyBuf) => {
+                if (!this._postActionAllowed(url.pathname, bodyBuf)) {
+                    if (!res.headersSent) this._json(res, 403, { ok: false, error: '分享模式不允许该操作' });
+                    return;
+                }
+                done(bodyBuf);
+            }).catch((e) => {
                 if (!res.headersSent) this._json(res, e.statusCode || 400, { ok: false, error: e.message || '请求失败' });
             });
         } else {
@@ -842,7 +937,10 @@ class LanShareServer {
                     this._json(res, 502, { ok: false, error: '响应脱敏失败' });
                     return;
                 }
-                const body = safeJsonStringify(redactJson(obj));
+                const redacted = (url && url.pathname === '/api/watch/state')
+                    ? redactWatchStatePayload(obj)
+                    : redactJson(obj);
+                const body = safeJsonStringify(redacted);
                 res.writeHead(status, {
                     ...baseHeaders,
                     'Content-Type': 'application/json; charset=utf-8',

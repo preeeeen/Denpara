@@ -216,6 +216,7 @@ code { font-family: Consolas, monospace; background: var(--chip-bg); padding: 1p
     display: flex; align-items: center; justify-content: center;
     cursor: grab; border: none; background: transparent; padding: 0;
     outline: none; -webkit-user-drag: element;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .acct:active { cursor: grabbing; }
 .acct.dragging { opacity: .45; }
@@ -236,7 +237,7 @@ code { font-family: Consolas, monospace; background: var(--chip-bg); padding: 1p
     border: 2px solid var(--panel-solid);
     -webkit-text-stroke: 0 currentColor;
     transition: border-radius .15s, box-shadow .3s ease;
-    user-select: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 /* 头像内的文字单独包一层：选中时只让文字放大加粗，头像色块与外框尺寸保持不变 */
 .acct .avatar-text {
@@ -621,7 +622,6 @@ main {
     padding: 7px 14px; border-top: 1px solid var(--line);
     background: var(--np-bg); font-size: 12px; color: var(--soft); flex-wrap: wrap;
 }
-#npBar .nplabel { color: var(--acc2); font-weight: 600; white-space: nowrap; }
 #npBar #npRoomLock {
     flex: 0 1 auto; max-width: 180px; overflow: hidden; text-overflow: ellipsis;
     border: 1px solid var(--line-strong); background: var(--chip-bg); color: var(--soft); font-weight: 600;
@@ -785,7 +785,13 @@ main.side-open #sideEdge .se-arrow { transform: rotate(180deg); }
 .side-head .side-title { margin-bottom: 0; }
 #roomInfo { font-size: 12px; color: var(--dim); line-height: 1.65; }
 #roomInfo b { color: var(--txt); }
-#roomInfo .rname { font-size: 14px; color: var(--txt); font-weight: 700; margin-bottom: 2px; }
+#roomInfo .rname-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+#roomInfo .rname { flex: 1 1 auto; min-width: 0; font-size: 14px; color: var(--txt); font-weight: 700; margin-bottom: 2px; }
+#roomInfo .copy-room-id {
+    flex: 0 0 auto; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--line-strong);
+    background: var(--chip-bg); color: var(--soft); font-size: 11px; line-height: 1.5; cursor: pointer;
+}
+#roomInfo .copy-room-id:hover { border-color: var(--acc2); color: var(--txt); }
 #roomInfo .rdesc { color: var(--soft); word-break: break-word; }
 #roomInfo .hostline b { color: var(--warn); }
 #roomInfo .hint { margin-top: 4px; }
@@ -1278,8 +1284,7 @@ input[type=file]::file-selector-button {
     #chatBar .spacer, #chatBar #acctModeHint { display: none; }
     /* 手机端同步听：压缩成略高于「思考与日志」的细条 */
     #npBar { flex-wrap: nowrap; gap: 6px; padding: 3px 10px; min-height: 32px; font-size: 11px; }
-    #npBar .nplabel { font-size: 13px; }
-    #npBar .np-label-text { display: none; }
+    #npBar #npRoomLock { font-size: 13px; }
     #npTitle { min-width: 0; font-size: 11px; }
     #npTime { font-size: 10px; }
     #npBar button { padding: 2px 6px; font-size: 11px; min-width: 24px; height: 22px; line-height: 1; }
@@ -1588,15 +1593,18 @@ input[type=file]::file-selector-button {
     :root { --ui-font-boost: 2.5px; }
     html, body { height: 100%; overscroll-behavior: none; }
     #app {
+        position: fixed; left: 0; top: var(--vv-top, 0px);
         flex-direction: row;
         width: 100%; max-width: 100vw;
         height: 100vh; height: 100dvh;
+        height: var(--vvh, 100dvh);
     }
 
     /* ---- 账号栏：左侧窄栏（默认收起 / 首次未选账号固定 / 点击名称固定拉开 / 右滑覆盖拉开） ---- */
     #app.rail-mobile #acctRail {
         width: calc(52px + env(safe-area-inset-left));
         flex-shrink: 0; height: 100vh; height: 100dvh;
+        height: var(--vvh, 100dvh);
         flex-direction: column; align-items: center; gap: 4px;
         padding: calc(6px + env(safe-area-inset-top)) 0 calc(6px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
         border-right: 1px solid var(--line);
@@ -1632,7 +1640,7 @@ input[type=file]::file-selector-button {
     }
     /* 手势右滑：覆盖式拉开页（不挤占聊天区，层级在配置抽屉之下） */
     #app.rail-mobile.rail-overlay-open #acctRail {
-        position: fixed; left: 0; top: 0; z-index: 90;
+        position: fixed; left: 0; top: var(--vv-top, 0px); z-index: 90;
         width: calc(58px + env(safe-area-inset-left));
         box-shadow: 8px 0 24px rgba(0, 0, 0, .38);
         transform: none;
@@ -1702,7 +1710,6 @@ input[type=file]::file-selector-button {
 
     /* ---- 同步听栏 ---- */
     #npBar { min-height: 42px; padding: 5px 10px; gap: 6px; font-size: 13px; }
-    #npBar .nplabel { font-size: 15px; }
     #npTitle { font-size: 13px; }
     #npTime { font-size: 12px; }
     #npBar button { min-height: 34px; padding: 4px 9px; font-size: 13px; }
@@ -1771,6 +1778,7 @@ input[type=file]::file-selector-button {
     #roomInfo .rname { font-size: 16px; }
     #roomInfo .hint, #memberCount { font-size: 12.5px; }
     aside#side button { min-height: 40px; font-size: 13px; }
+    aside#side #roomInfo .copy-room-id { min-height: 28px; height: 28px; padding: 2px 9px; font-size: 12px; }
     #users { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
     .userrow { min-height: 44px; font-size: 14px; padding: 6px 8px; }
     .userrow .udev, .userrow .tag { font-size: 12px; }
@@ -1782,8 +1790,9 @@ input[type=file]::file-selector-button {
 
     /* ---- 配置 / 音乐抽屉：手机端移除阴影，收起时完全隐藏，避免阴影从右缘渗出 ---- */
     .drawer {
-        top: 0; right: -100vw; width: 100vw; max-width: 100vw;
+        top: var(--vv-top, 0px); right: -100vw; width: 100vw; max-width: 100vw;
         height: 100vh; height: 100dvh;
+        height: var(--vvh, 100dvh);
         padding-top: env(safe-area-inset-top);
         padding-bottom: env(safe-area-inset-bottom);
         box-shadow: none; visibility: hidden;

@@ -32,12 +32,13 @@
 | [`features/updater.md`](features/updater.md) | 检查更新/下载安装/敏感信息复制/自动重启 |
 | [`features/frontend-panel.md`](features/frontend-panel.md) | `app.js`/`index.html`/`style.css` 面板交互与状态 |
 | [`features/lanshare.md`](features/lanshare.md) | 局域网分享模块（独立内网端口/可选密码/白名单脱敏/`/api/lanshare`/皮肤弹层入口） |
+| [`features/watch-together.md`](features/watch-together.md) | 一起看视频模块（独立同步服务/本地桥接代理与 B 站解析/📺 面板入口/SSE 同步与漂移校正） |
 | [`features/launcher-watchdog.md`](features/launcher-watchdog.md) | 启动器（Windows 批处理/VBS、macOS）/watchdog 守护/停止脚本与健康探测 |
 | [`features/drrr-protocol.md`](features/drrr-protocol.md) | DRRR HTTP/Socket.IO/PoW/原生命令细节 |
 | [`how-to/with-ai-session.md`](how-to/with-ai-session.md) | 怎么给其他 AI 会话下任务最省 token |
 | [`how-to/testing.md`](how-to/testing.md) | 无真实数据的安全测试方法 |
 | [`how-to/release.md`](how-to/release.md) | 版本号、更新分支、Release、脱敏打包通用清单 |
-| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.1.7 / 1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
+| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.2.0 / 1.1.7 / 1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
 | `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑） |
 
 ## 维护规则

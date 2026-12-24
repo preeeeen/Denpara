@@ -1,7 +1,92 @@
 # Denpara 更新记录
 
 > 记录面向开发者/维护者。更细的历史交接与逐次测试见维护者工作区的内部交接文档（不随仓库分发）。
-> 版本以 `package.json` 为准；当前 `package.json` 版本 **1.1.7**。
+> 版本以 `package.json` 为准；当前 `package.json` 版本 **1.2.0**。
+
+## 1.2.0（2026-12-24）
+
+### 2026-12-24 发布 Denpara 1.2.0
+
+- **版本**：`package.json`、`package-lock.json`（顶层及 `packages[""]`）升至 **1.2.0**；发布内容包含一起看视频（同房间自动观看）、局域网手机端权限扩展与脱敏兼容、手机端布局/键盘/长按头像/双击成员 @ 与复制房间 ID 等改进。详细实现与临时测试见下方 2026-12-24 各条记录。
+- **发布**：更新分支 `update/denpara-1.2.0`、tag `v1.2.0`、Release `Denpara 1.2.0` 与附件 `Denpara.1.2.0.zip`；公开内容不含本地 `config.json`、`data/` 账号数据、个人化 `personal.js`、同步服务锁定地址/令牌与本机 README；更新分支 README/UPDATE_NOTES 使用本版简洁更新说明，`main` 与主页 README 保持原样。
+
+### 2026-12-24 局域网分享开放「一起看视频」并修复手机端窗口不一致
+
+- **需求**：手机通过分享链接打开一起看窗口与电脑端不一致；允许分享模式使用一起看。
+- **`src/lanshare.js`**：`DEFAULT_ALLOW` 增加一起看 GET（`/api/watch/state`、`/api/watch/config`、`/api/watch/health`、`/api/watch/time`、`/api/watch/proxy`、`/api/watch/drrr/peek`、`/api/watch/rooms/:id`、`/api/watch/rooms/:id/stream`）与 POST（`/api/watch/connect`、`/api/watch/config`、`/api/watch/resolve`、`/api/watch/drrr/enter`、`/api/watch/rooms/:id/{join,leave,heartbeat,state,chat}`）；新增 `DEFAULT_POST_FIELDS`，`/api/watch/connect|config` 仅允许 `{enabled}` 字段（分享端禁止修改同步服务地址/令牌）；`_postActionAllowed` 同时支持 action 与字段白名单。
+- **脱敏兼容**：新增 `redactWatchStatePayload` 对 `/api/watch/state` 保留白名单 `config` 字段（`syncUrl/nickname/lastRoomId/enabled/hasAccessToken/locked`），避免通用 `config -> [REDACTED]` 导致手机端把锁定配置当成未锁定、设置区显示不一致；`isSensitiveKey` 对 `hostToken` 放行（同步房间房主控制令牌，非账号凭据，否则房主控制失效/SSE `role` 事件异常）；`accessToken` 等真实令牌仍脱敏。
+- **文档与验证**：更新 `docs/dev/features/lanshare.md`、`docs/dev/features/watch-together.md`、本 CHANGELOG、`SYMBOL_MAP.md`；`node --check src/lanshare.js` 通过；仓库外临时测试（假上游 + 随机端口、无密码）验证 `/api/watch/state` 返回 `config:{...locked:true,hasAccessToken:true}` 且不泄露 token、`/api/watch/connect {enabled}` 放行而带 `syncUrl/accessToken` 403、`/api/watch/drrr/enter` 返回 `hostToken` 原样保留而 `token` 脱敏、`rooms/:id` 各动作与 SSE `stream` 放行、`POST /api/watch/proxy` 403。未重启运行中的客户端，需用户自行重启客户端并 `Ctrl+F5` 后实机验证手机分享页的一起看窗口。
+
+### 2026-12-24 移动端交互增强、同步听栏合并与分享权限放开
+
+- **需求**：成员双击 @；歌名前「同步听」文字改为承载锁定当前房间功能的功能按钮；房间名旁加「复制id」；手机键盘不遮挡输入框；手机长按头像打开状态菜单且不选中文字；提高手机分享端权限（不再几乎只能打字/发送）。
+- **同步听栏**：`index.html` 移除 `span.nplabel`（含 `np-note`/`np-label-text`）并只保留 `#npRoomLock`（在 `#npTitle` 前），`np-note`/`np-label-text` 样式同步删除；`style.css` 1280/手机断点、`skin-island.css`、`skin-dither.css`、`skin-naive.css`、`skin-y2k.css` 的 `.nplabel` 选择器改为 `#npBar #npRoomLock`；锁定弹层定位/悬停/点击逻辑复用同一 id 不变。
+- **成员双击 @ / 复制房间 ID**：`renderMembers` 给成员名 `.uname` 绑定 `dblclick`（`preventDefault/stopPropagation`）调用 `insertMention(u.name || u.id)`，`title` 提示双击 @；`renderRoomInfo` 的 `.rname-row` 右侧新增 `button.copy-room-id[data-copy-room-id]`（`room.realId || room.id`），`init` 对 `#roomInfo` 做 click 委托调 `copyText(id)`，不触发 `hostEditDblclick`；补充 `.rname-row`/`.copy-room-id` 样式及手机端高度。
+- **手机键盘适配**：`index.html` viewport 增加 `interactive-widget=resizes-content`；新增 `bindMobileKeyboardViewport()`（`init` 调用）监听 `visualViewport` resize/scroll 和输入 focusin/focusout，写 `:root` 的 `--vvh`/`--vv-top` 与 `html.kb-open`，保留聊天贴底；手机断点令 `#app` 固定定位用 `--vv-top` 与 `--vvh`，`#app.rail-mobile #acctRail`、覆盖账号栏和 `.drawer` 同步跟随可见视口高度。
+- **手机长按头像**：`renderAccounts` 为每个 `.acct` 加触摸长按（520ms，移动 >12px 取消），以触点坐标调 `openAccountMenu`，通过 `S.acctLongPressAt` 在抬起及随后的 click/contextmenu 抑制误切换；`.acct`/`.avatar` 增加 `user-select:none`、`-webkit-touch-callout:none`。
+- **局域网分享权限**：`src/lanshare.js` `DEFAULT_ALLOW.POST` 增加 `/api/room`、`/api/accounts`、`/api/music/config`，并新增 `DEFAULT_POST_ACTIONS` + `_postActionAllowed`（在 `_proxy` 读取 POST body 后、代理前校验 action）：`/api/room` 仅 `create/leave/join`，`/api/accounts` 仅 `mode/read/reorder/background/avatar/sound/label`；`update`/`add`/`remove`、非法 JSON 及 `/api/lanshare`、`/api/client/config`、`/api/ai`、`/api/mod`、`/api/banlist` POST、`/api/export`、`/api/update/*` 保持 403。
+- **文档与验证**：更新 `docs/dev/features/frontend-panel.md`、`docs/dev/features/lanshare.md`、本 CHANGELOG、`docs/dev/SYMBOL_MAP.md`；`node --check src/public/app.js src/lanshare.js src/server.js` 通过；仓库外临时测试（临时假上游 + 随机端口、`passwordEnabled:false`）验证 `/api/room` join/leave/create 与 `/api/accounts` mode/sound、`/api/music/config` 放行且 `update/add/remove` 等 403，GET 白名单与未放行路径符合预期。未重启运行中的客户端，需用户自行重启并 `Ctrl+F5` 后实机验证手机键盘、长按菜单、双击 @、复制 ID 与分享面板各操作。
+
+### 2026-12-24 一起看视频：确认提示行调整（终版）
+
+- 删除 `#wtLockedConfigHint`「同步服务由本客户端版本内置配置提供，无需填写或修改地址与令牌。」行，`updateConfigUi()` 只隐藏 `#wtUrlRow`/`#wtTokenRow`。
+- 恢复 `#wtConnState` 默认提示「同步服务只同步播放进度，不中转视频。」；健康检查成功仍写入「同步服务可用，当前N个房间。」，测试中/失败状态照旧。
+- 更新 `docs/dev/features/watch-together.md`、`docs/dev/features/frontend-panel.md`；`node --check src/public/watch-together.js` 通过。需用户自行重启客户端并 `Ctrl+F5` 刷新。
+
+### 2026-12-24 一起看视频：更正删除的提示行
+- 恢复锁定模式配置说明行 `#wtLockedConfigHint`「同步服务由本客户端版本内置配置提供，无需填写或修改地址与令牌。」及 `updateConfigUi()` 的显示控制。
+- 删除 `#wtConnState` 默认长提示「同步服务只同步播放进度，不中转视频；成员昵称自动使用当前 DRRR 房间内角色名。」，该元素默认留空，由健康检查写入状态。
+- 健康检查成功文案统一为 `同步服务可用，当前N个房间。`（不含服务名与括号）。
+- 更新 `docs/dev/features/watch-together.md`、`docs/dev/features/frontend-panel.md`；`node --check src/public/watch-together.js` 通过。需用户自行重启客户端并 `Ctrl+F5` 刷新。
+
+### 2026-12-24 一起看视频：精简同步服务可用提示
+
+- 移除健康检查成功提示中的服务名（`denpara-watch-sync`）与括号，改为 `同步服务可用，当前N个房间`。
+- `node --check src/public/watch-together.js` 通过。需用户自行重启客户端并 `Ctrl+F5` 刷新。
+
+### 2026-12-24 一起看视频：删除锁定模式配置说明行
+
+- 移除配置区 `#wtLockedConfigHint`「同步服务由本客户端版本内置配置提供，无需填写或修改地址与令牌。」提示行，`updateConfigUi()` 只负责隐藏 `#wtUrlRow`/`#wtTokenRow`。
+- 同步更新 `docs/dev/features/watch-together.md`、`docs/dev/features/frontend-panel.md` 与 `SYMBOL_MAP.md`；`node --check src/public/watch-together.js` 通过。需用户自行重启客户端并 `Ctrl+F5` 刷新。
+
+### 2026-12-24 一起看视频：点播栏精简、房间栏状态合并缩略与播放结束进度归零
+
+- **需求**：取消点播展开后右上角「收起」，改为再次点击点播收起；「播放此链接」与链接栏同行；删除「点播·房主换片」标题；房间名去掉「DRRR 房间：」和「· 一起看」前缀后缀；连接状态行与房间同行放在在线人数后，窗口变窄时逐步缩略、太小隐藏；视频播放结束后进度条自动归零。
+- **前端 DOM/交互**：移除 `#wtPickCollapse` 与 `.wt-pick-head`，`#wtPickToggle` 点击改为展开/收起切换；`#wtSourceInput` 与 `#wtLoadSource` 包入 `.wt-source-main` 同行；`updateRoomUi()` 房间标签只显示房间名（缺失用「未命名房间」）；`.wt-status-inline`（连接/时间差/同步/版本）移入 `.wt-bar` 在线人数后并删除 `.wt-status-row`；`ended` 事件把 `video`/`audio` 的 `currentTime` 置 0 并立即 `updateTimeUi()`，房主提交 `{paused:true, position:0}`。
+- **样式**：`.wt-float` 设为容器（`container-name: wtfloat`），`@container wtfloat` 在 440px/360px/280px 分段隐藏字段前缀、时间差与版本、整组状态；新增 `.wt-status-inline`/`.wt-st`/`.wt-source-main` 样式；删除 `.wt-pick-head`/`.wt-status-row`。
+- **文档与验证**：更新 `docs/dev/features/watch-together.md`、`docs/dev/features/frontend-panel.md`、本 CHANGELOG 与 `SYMBOL_MAP.md`；`node --check src/public/watch-together.js` 通过。未重启运行中的客户端，需用户自行重启并 `Ctrl+F5` 后实机验证点播收放、房间栏缩略换行与视频结束归零。
+
+### 2026-12-24 一起看视频：房间无人时停止缓存并清除视频
+
+- **需求**：视频房间没有人时，自动停止缓存和清除视频，不再有视频播放。
+- **服务端（`src/watch-sync-server.js`）**：新增 `_clearRoomVideo(room)`：清空 `video`/`playlist`，重置 `paused=true`、`position=0`、`rate=1`，递增 `version`/`serverTime`/`updatedAt`。`_removeMember()` 中最后一个成员离开/移除时调用并 `_markDirty()`；`_sweep()` 中空房（离线超时移除后 `members.size === 0`）同样调用；`_handleLeave()` 空房分支标记持久化。房间记录仍按 `emptyRoomTtlMs` 回收，`peek` 的 `hasVideo` 立即变为 false；仍有其他成员时保留视频。
+- **前端（`src/public/watch-together.js`）**：新增 `clearLocalVideoForEmptyRoom(reason)`：停止同步计时器、调用 `stopMedia()`（暂停并移除 `video/audio` 的 `src` 后 `load()`，中止缓冲/下载缓存）、清空 `WT.media`/`loadedKey`/解析缓存并把本地 `WT.state.video` 置空，更新遮罩/提示/控件禁用；SSE `es.onerror`（断连）或 `members` 事件在线人数为 0 时触发；重新连上（`es.onopen` 恢复同步计时器、收到 `state`）后按服务端状态重新加载。
+- **文档与验证**：更新 `docs/dev/features/watch-together.md`、本 CHANGELOG 与 `SYMBOL_MAP.md`；`node --check src/watch-sync-server.js src/public/watch-together.js` 通过；仓库外临时脚本（临时实例、随机端口、假房间/假视频）验证：最后成员 `leave` 后 `video=null`/`paused=true`/`position=0`/`peek.hasVideo=false`；SSE 关闭后离线超时 sweep 清空且内存房间 `video=null`；仍有成员时保留视频、最后剩余成员离开后清空。未重启运行中的客户端，需用户自行重启客户端与同步服务并 `Ctrl+F5` 后实机验证。
+
+### 2026-12-24 一起看视频：悬浮框等比例缩放、紧凑布局与点播栏下移
+
+- **需求**：视频窗口可等比例改变大小；取消标题栏「📺 一起看视频」文字并收窄边框；「关闭一起看」放到房间栏最后；行距略缩；播放按钮只留三角；「重新同步」改「同步」并移到播放键前；音量和音量滑块同一行；点播键放到播放行最前、点击向下展开链接栏；所有按钮整体缩小。
+- **前端 DOM**：`modalTemplate()` 去掉 `.wt-title`，标题栏只保留拖动标记与 `#wtCloseX`；`#wtToggle` 移出标题栏，房间栏末尾新增 `#wtToggleSlot`、设置区新增 `#wtSetupToggleSlot`，`updateRoomUi()` 按是否有房间搬运开关；移除 `.wt-pick-dock`，`#wtPickToggle` 移到 `.wt-controls` 第一位，`#wtPickBox` 移到控制行下方；控制行顺序为 `#wtPickToggle`、`#wtResync`（文案「同步」）、`#wtPlayBtn`、`#wtSeek`、`#wtTime`、`.wt-vol-group`（`#wtMuteBtn`+`#wtVolume`）、`#wtFullBtn`；悬浮框右下角新增 `#wtResizeHandle`。
+- **交互与样式**：新增 `floatMaxWidth()`/`setFloatWidth()`/`restoreFloatSize()`/`bindFloatResize()`，拖动右下角拖柄按比例缩放（最小 240、最大 1200 且不超出视口），宽度存 `localStorage['denpara.watch.float.size']`，窗口缩放时自动夹紧；`updatePlayButtonLabel()` 只显示 `▶`/`⏸` 三角（title 说明播放/暂停/观众本地同步）；`setPickOpen()` 切换 `#wtPickBox` 展开与按钮文案；`watch-together.css` 收窄标题栏与行距、`.wt-resize`、`.wt-vol-group` 不换行、`.wt-pick-box` 普通流布局，并缩小全部按钮 padding/字号。
+- **文档与验证**：更新 `docs/dev/features/watch-together.md`、`docs/dev/features/frontend-panel.md`、本 CHANGELOG 与 `SYMBOL_MAP.md`；`node --check src/public/watch-together.js` 通过。未重启运行中的客户端，需用户自行重启并 `Ctrl+F5` 后实机验证拖动缩放、点播栏展开与按钮换行表现。
+
+### 2026-12-24 一起看视频：悬浮媒体框、可收缩点播小框与移除邀请/弹幕侧栏
+
+- **需求**：一起看视频改为不影响打字与切换账号的悬浮媒体框；取消入口链接、邀请文本与旁边的成员/聊天栏；下方「点播」改为跟随媒体框、可收缩的正方形小框；「重新同步」移到播放按钮旁。
+- **前端 DOM**：`modalTemplate()` 由全屏遮罩弹层改为固定定位悬浮框 `.wt-float#watchMask`（保留 `open` 类与 `role="dialog"`），新增标题栏 `#wtDragHandle`（含 `#wtToggle` 开关、`#wtCloseX` 与拖动标记）；移除 `#wtCopyLink`/`#wtCopyInvite`/`.wt-side`（`#wtMembers`/`#wtChatLog`/`#wtChatInput`/`#wtChatSend`）；`#wtResync` 移入 `.wt-controls` 紧邻 `#wtPlayBtn`；换片区 `.wt-source#wtSourceRow` 移入媒体画面右下角 `.wt-pick-dock#wtPickDock`（`#wtPickToggle` 展开 / `#wtPickBox` 正方形小框 / `#wtPickCollapse` 收起 / `#wtQuality`/`#wtReloadBili`/`#wtSourceHint` 保留）。
+- **交互与样式**：`ensureModal()` 调用 `bindFloatDrag()`，新增 `setFloatPos()`/`restoreFloatPos()`/`bindFloatDrag()` 支持标题栏拖动、窗口缩放回弹与位置持久化 `localStorage['denpara.watch.float.pos']`；`openModal()` 恢复位置、`closeModal()` 收起点播小框；新增 `setPickOpen()` 切换小框展开/收起。清理已无 UI 的 `wtCopy`/`safeOrigin`/`renderMembers`/`renderChat`/`clearChatUi`/`appendChatMessage`/`sendChat` 及 SSE 中的渲染调用（`members/chat-log/chat` 数据仍保留在状态中兼容协议）。重写 `watch-together.css`：`.wt-float` 固定右下（`z-index:95`，无遮罩、不拦截页面输入）、`.wt-pick-dock/.wt-pick-box` 正方形可收缩小框、窄屏适配，移除成员/聊天样式。
+- **文档与验证**：更新 `docs/dev/features/watch-together.md`、`docs/dev/features/frontend-panel.md`、`docs/dev/tools/refresh-symbol-map.js` 与符号索引。`node --check` 通过；临时静态检查 `watch-frontend-check.js` 补充悬浮框/点播框/`#wtResync` 邻接/旧 UI 移除与 CSS 断言并通过；`watch-drrr-test.js`、`watch-v2-test.js`、`watch-hardening-test.js`、`watch-lock-live-check.js`、`watch-test.js` 全部通过。未重启运行中的客户端；需用户自行重启并 `Ctrl+F5` 后实机验证浏览器视频播放、拖动、点播小框与切房/切账号询问。
+
+### 2026-12-24 一起看：代码层锁定同步服务、房间锁、内置限流与 peek
+
+- **需求**：同步服务为公用共享服务，客户端代码层锁定地址/令牌、界面不可改；一起看房间号使用不可逆哈希派生（`dr_`）；切换房间/账号参考点歌房间锁（有视频时询问，不打断播放）；防滥用依靠网络/网关/限流/令牌轮换，服务端补内置限流与配额。
+- **代码层锁定配置**：`src/watch.js` 顶部新增常量 `LOCKED_WATCH_SYNC_URL`、`LOCKED_WATCH_ACCESS_TOKEN`（分享版可留空；本分发版已填入默认同步服务地址与令牌，真实值只维护在 `src/watch.js` 一处，不再占用 `src/personal.js`，之前加到 personal.js 的两个字段已移除）。`_initLockedConfig()` 支持构造参数 `opts.lockedSync: {url, token}` 仅测试覆盖；`cleanToken()` 导出；`LOCKED_WATCH_SYNC_URL` 非空即锁定，覆盖 `data/watch.json` 里的旧地址/令牌，`_statePayload()` 返回 `config.locked:true`、`syncUrl:''`、`hasAccessToken`（不回显地址/令牌），`_saveConfig()` 不把锁定地址/令牌落盘；`POST /api/watch/connect` 在锁定模式携带 `syncUrl`/`accessToken`/`clearAccessToken` 返回 403，仍允许 `enabled` 等；`_proxySync` 转发时自动附加 `X-Watch-Access` 并拼接前缀路径。
+- **前端锁定 UI 与房间锁**：`src/public/watch-together.js` 锁定模式隐藏 `#wtUrlRow`/`#wtTokenRow` 并显示 `#wtLockedConfigHint`，`wtSaveConfig`/清除令牌直接拒绝，失败提示改为通用网络提示；邀请文本不再包含同步服务地址；`wtConfirm(msg, opts)` 透传 `uiConfirm` 选项。新增 `drrr-watch-room-lock` 房间锁（`watchLockRead/watchLockSet`）、`readDrrrObservations()` 汇总所有本地在线账号真实房间、`wtPeekRoom`（调 `/api/watch/drrr/peek`，4s 缓存）、`wtSwitchLockToRoom`、`updateLockUi`、`#wtLockHint`/`#wtSwitchRoom`；`readDrrrContext()` 只读 `S.state.room.realId`（缺真实 ID 提示等待/重新进房，不再用房间名或 `room.id` 兜底）；切账号/切房间保持锁定与播放，仅当锁定房间或新房间有视频时询问「解除并切换/保持当前」，取消后记住 `accountId|roomId` 不再重复询问，两边都无视频自动跟随；关闭弹层/关闭总开关清锁。`watch-together.css` 增加 `.wt-lock-hint`。
+- **真实房间 ID 通道**：`src/accounts.js` 新增 `exactRoomId(room)`（纯真实房间 ID，不回退房间名）；`snapshot().room.realId` 与 `listAccounts()[].roomRealId` 提供真实 ID，原 `room.id`/`roomId` 兼容键保留。
+- **同步服务 `src/watch-sync-server.js`**：新增只读 `GET|POST /api/watch/drrr/peek?drrrRoomId=`（不建房，返回 `{ok,roomId,exists,hasVideo,title,online}`）；内置限流/配额（每 IP 60s 总请求 600 / POST 120 / enter 与建房 60，单聊天成员冷却 250ms，房间 500、单房成员 50、总成员 5000、SSE 总数 1000、单房 120、单成员 3；超限 429，单房满员保留 400「房间人数已满」；`--trust-proxy` 才采信 `X-Forwarded-For`）；清理过期限流桶；CLI 增加 `--max-rooms`/`--max-streams`/`--rate-limit`/`--trust-proxy` 并更新帮助文本；更新服务说明页文案。
+- **公开前服务端加固**：`src/watch-sync-server.js` 新增单 IP 活跃 SSE 上限 `maxStreamsPerIp`（默认 32，`--max-streams-per-ip`，`_streamIpCounts` 在 `_handleStream` 计数、断开/清理递减）、全服务每限流窗口新建房间熔断 `maxNewRoomsPerWindow`（默认 60，`--max-new-rooms`，仅新建 `w_`/`dr_` 房计数，加入已有房间不受影响）、`--disable-manual-rooms`（禁用 `POST /api/watch/rooms` 返回 403）、Node HTTP 层 `requestTimeout=30s`/`headersTimeout=15s`/`keepAliveTimeout=10s`/`maxHeadersCount=100` 与 `maxConnections`（默认 2000，`--max-connections`）；帮助文本同步。
+- **文档**：重写 `docs/dev/features/watch-together.md`（锁定模式、房间锁规则、限流/配额/peek、部署建议与验证要点），同步更新 `server-api.md`、`frontend-panel.md`、`AGENTS.md`、本 CHANGELOG 与 `SYMBOL_MAP.md`。
+- **验证**：`node --check src/watch.js src/watch-sync-server.js src/public/watch-together.js src/accounts.js src/personal.js` 通过；仓库外临时测试（临时目录、假数据、随机端口）通过：`watch-drrr-test.js`（原有 DRRR 绑定/前缀/令牌/兼容）、`watch-v2-test.js`（锁定模式 state/connect/转发、锁定配置不落盘、peek 不建房且反映 hasVideo、每 IP 总请求/POST/enter 429、房间数/成员数/聊天冷却/SSE 连接配额与释放后重连）、`watch-frontend-check.js`（前端静态检查：锁/peek/锁定 UI/真实房间 ID/无旧房号回退/`#btnWatch` 顺序/CSS）、`watch-hardening-test.js`（CLI 新参数帮助、`--disable-manual-rooms` 403、`maxNewRoomsPerWindow` 熔断 429 且加入已有房间仍可、`maxStreamsPerIp` 跨成员 429 且断开恢复、`server.maxConnections` 生效）；`node src/watch-sync-server.js --help` 正常。**未重启运行中的客户端、未接触真实 `config.json`/`data/`/密钥**；真实浏览器视频播放、B 站解析、自动播放拦截与切房/切账号询问需用户重启客户端并 `Ctrl+F5` 后实机验证。
 
 ## 1.1.7（2026-12-24）
 
@@ -9,6 +94,39 @@
 
 - **版本**：`package.json`、`package-lock.json`（顶层及 `packages[""]`）升至 **1.1.7**；发布内容包含 PC 端局域网分享（手机浏览器访问受限面板，入口在左下角 🎨「皮肤·字体」弹层）、默认关闭的 FM 漫游总开关，以及启动器/守护健康探测与后台启停修复。详细实现与临时测试见下方 2026-12-24 各条记录。
 - **发布**：更新分支 `update/denpara-1.1.7`、tag `v1.1.7`、Release `Denpara1.1.7` 与附件 `Denpara.1.1.7.zip`；公开内容不含本地 `config.json`、`data/` 账号数据、个人化 `personal.js` 与本地 README，更新分支 README/UPDATE_NOTES 使用简洁更新说明。
+
+### 2026-12-24 新增「一起看视频」模块（📺 入口 + 独立同步服务 + 本机代理/B 站解析）
+
+- **需求**：按 `DocThink/一起看视频-构想.md` 与同步房间思路新增「一起看视频」功能，左侧账号栏皮肤按钮（`🎨`）上方加 `📺` 入口；采用模块化/解耦方式，先支持直链（mp4/原生 HLS）与 B 站链接/BV 号，零 npm 依赖、无前端构建、不改现有 `/api/*`/`config.json`/`data/` 兼容契约。
+- **独立同步服务 `src/watch-sync-server.js`**：`WatchSyncServer`（`start/stop/url/status`，零依赖仅元数据，不中转视频/不存 Cookie），房间 `w_<8hex>`、成员 `m_<8hex>`、成员密钥与房主令牌分离（公开状态不含密钥）；JSON API（创建/查询/加入/离开/心跳/状态控制/聊天）+ SSE `/api/watch/rooms/:id/stream`（`state/role/members/chat-log/chat/tick` 与 15s 心跳注释）+ `/api/watch/health`、`/api/watch/time`（毫秒时间戳，同时兼容 `/health` 与根路径说明）；支持 `controlPolicy:'host'|'everyone'`、房主转让（轮换 `hostToken`，仅经认证 SSE 单播给新房主）、离线/空房 TTL 清理、可选 `--persist` 快照原子落盘、CORS/OPTIONS；CLI `node src/watch-sync-server.js [--bind ip] [--port 8790] [--persist file] [--offline-timeout ms] [--empty-ttl ms] [--help]`（`--host` 为 `--bind` 别名）。导出 `WatchSyncServer`、`createWatchSyncServer` 及纯函数。
+- **本地面板桥接 `src/watch.js`（`WatchBridge`）**：`PanelServer` 构造 `this.watch`（数据目录默认 `data/`），`_route` 静态/favicon 后优先处理 `/api/watch*`。本地保留 `GET /api/watch/state|config`、`POST /api/watch/config|connect`（存取 `data/watch.json`：`syncUrl/nickname/lastRoomId`，不写 `config.json`）、`GET/HEAD /api/watch/proxy`（带 UA/Referer/Range 拉流，SSRF 防护：仅 http/https、禁止内嵌账密、DNS 校验拒绝回环/内网/保留/CGNAT/link-local/组播、重定向 ≤4 次逐跳校验；测试开关 `watchAllowLoopbackProxy`）、`POST /api/watch/resolve`（BV/链接/`b23.tv`/`bili2233.cn` 短链展开 → B 站 view + playurl DASH 音视频清晰度/durl 兜底；直链回显）；其余 `/api/watch/*` 反向转发到 `syncUrl` 并管道 SSE，连接失败 502 中文提示。
+- **前端独立模块 `src/public/watch-together.js` + `watch-together.css`**：自行注入 `#watchMask` 弹层并绑定 `#btnWatch`（`index.html` 中位于 `#btnAppearance` 上方，`watch-together.css` 在皮肤后加载，脚本在 `temp-log-viewer.js` 后；不改 `app.js` 主体）；支持创建/加入/离开房间、同步服务地址保存与测试、成员列表/房主转让/房间聊天、复制 `#watch=<房间号>` 链接与邀请文本、`#watch=` 自动打开；房主控制播放/暂停/拖动/换片，观众自动跟随；`/api/watch/time` RTT 估算偏移 + 500ms 本地漂移校正（>2s 或版本变化硬 seek，0.5–2s 直接 seek，0.08–0.5s `playbackRate` 微调 0.95–1.05）、自动播放拦截点击遮罩解锁、音量偏好持久化；B 站每客户端解析并选清晰度，`<video>`+独立 `<audio>` 双轨经本机代理播放，解析失败自动重试；样式 `.wt-*` 使用主题变量，窄屏单列。
+- **文档**：新增 `docs/dev/features/watch-together.md`；更新 `docs/dev/README.md`、`docs/dev/AGENTS.md`、`docs/dev/features/frontend-panel.md`、`docs/dev/features/server-api.md`、`docs/dev/tools/refresh-symbol-map.js`、本 CHANGELOG、`docs/dev/SYMBOL_MAP.md`。
+- **验证**：`node --check src/watch-sync-server.js src/watch.js src/server.js src/public/watch-together.js` 通过；仓库外临时测试（临时目录、假数据、随机端口）覆盖同步服务创建/加入/错误密钥/SSE 首帧与 `role`/权限拒绝/`everyone` 策略/房主转让旧 token 失效与新 token 单播/聊天鉴权/空房 TTL 回收/快照恢复、`WatchBridge` SSRF 与 B 站纯函数/配置落盘/转发 SSE/假 `fetchImpl` 解析/本机代理 Range 与 Referer 透传、`PanelServer` 集成静态资源与 `#btnWatch` 按钮顺序，全部通过。**未重启正在运行的客户端、未接触真实 `config.json`/`data/`**；需用户自行重启客户端并 `Ctrl+F5` 刷新面板，另开终端运行 `node src/watch-sync-server.js` 后实机验收（需用户本机浏览器验证实际视频播放/自动播放拦截与 B 站接口可用性）。
+
+### 2026-12-24 「一起看视频」改为自动跟随当前 DRRR 房间（无需手动建房/加入）
+
+- **需求**：同一 DRRR 房间内的人打开「📺」即可一起看，不再由用户创建/输入房间号；不再用 `#watch=<房间号>` 链接加入房间。同步服务地址的部署方式需明确告知服务器管理方。
+- **同步服务（`src/watch-sync-server.js`）**：新增 `deriveDrrrRoomId(drrrRoomId)`（`'denpara-watch:drrr-room:v1:' + drrrRoomId` 的 SHA-256 前 24 位，房间号 `dr_<24hex>`）；抽离 `_createRoomRecord` 供 `_handleCreate` 与新增 `POST /api/watch/drrr/enter` 共用；`enter` 校验 `drrrRoomId`，同 DRRR 房间首次进入创建绑定房间（标题取 `drrrRoomName`），房间改名时同步标题并广播，再用 `_joinRoom` 复用/新建成员；快照恢复接受 `w_`/`dr_` 两种房间号。原 `POST /api/watch/rooms` 与 `join/leave/state/chat/heartbeat/stream` 协议保持兼容。
+- **前端（`src/public/watch-together.js`、`watch-together.css`）**：移除手动建房/加入/输入房间号表单，改为显示同步服务地址/昵称/当前 DRRR 房间绑定提示与「尚未进入 DRRR 房间」提示；新增 `readDrrrContext()`（读取全局 `S.state` 当前账号 `room.id/room.name/profile.name`，昵称留空回退角色名）、`bindingKeyOf()`、`enterDrrrBinding()`、`wtSyncDrrrBinding()` 与 1s 轮询（弹层打开期间），进入/切换/退出 DRRR 房间或切换账号时自动离开旧同步房间并 `POST /api/watch/drrr/enter` 重新绑定，失败 5s 后自动重试；首个进入者成为房主，可转交/控制；身份会话改为 `sessionStorage['denpara.watch.session.v2']`（按绑定键保存，刷新可复用）；URL 改为 `#watch=1`（旧 `#watch=<房间号>` 也会打开弹层但自动按当前 DRRR 房间绑定）；复制入口链接/邀请文本改为提示对方进入同一 DRRR 房间后点 📺；同步服务地址/昵称保存或测试后按键变化自动重新绑定。
+- **文档**：更新 `docs/dev/features/watch-together.md`（含给服务器管理智能体的同步服务部署/URL 配置说明：仅 Denpara 面板进程需可达同步服务；反向代理需关闭 SSE 缓冲、健康检查/时钟/CORS 路径）、`server-api.md`、`frontend-panel.md`、`AGENTS.md`、`tools/refresh-symbol-map.js`、本 CHANGELOG、`SYMBOL_MAP.md`。
+- **验证**：`node --check src/watch-sync-server.js src/watch.js src/public/watch-together.js` 通过；仓库外临时测试（临时目录、随机端口、假房间标识）验证 `dr_` 派生、同 DRRR 房间两次 `enter` 同房间且首入者房主、不同房间不同 ID、带 `memberId+key` 恢复身份与 `hostToken`、空标识 400、房间改名更新标题、原手动 `POST /rooms` 仍可用、`WatchBridge` 转发 `drrr/enter`、临时 `watch.json` 落盘。**未重启正在运行的客户端、未接触真实 `config.json`/`data/`**；需用户自行重启客户端并 `Ctrl+F5` 刷新面板，同步服务部署/URL 配置后实机验证。
+
+### 2026-12-24 一起看：去掉昵称输入框，新增「开启/关闭一起看」开关
+
+- **需求**：昵称不再由用户填写，统一使用当前 DRRR 房间内成员角色名；新增一个开启/关闭按钮控制一起看是否启用。
+- **桥接配置（`src/watch.js`）**：`data/watch.json` 新增 `enabled` 字段（缺省/旧配置默认 `true`）；`GET /api/watch/state|config` 返回 `config.enabled`；`POST /api/watch/connect|config` 支持只传 `{enabled:false|true}` 更新开关，未传字段保持不变（只改 `syncUrl` 不会重置开关）；`nickname`/`lastRoomId` 读写保留兼容但前端不再使用。
+- **前端（`src/public/watch-together.js`、`watch-together.css`）**：删除昵称输入框及 `wtNick` 引用；`readDrrrContext()` 始终取 `S.state.profile.name`（缺失时按 `profile.id` 从 `room.users` 取，仍无则「观众」），角色名变化时自动重新 `enter` 更新同步房间成员昵称；标题栏右侧新增 `#wtToggle` 按钮（开启时显示「关闭一起看」、关闭时显示「开启一起看」），点击调用 `POST /api/watch/connect {enabled}` 持久化：关闭后立即离开当前同步房间、隐藏房间界面并显示关闭提示且不再自动绑定；开启后测试同步服务并自动重新进入当前 DRRR 房间；关闭状态下打开弹层不会自动加入房间。
+- **验证**：`node --check src/watch.js src/public/watch-together.js src/watch-sync-server.js` 通过；临时测试新增断言 `enabled` 默认 `true`、关闭/恢复持久化到临时 `watch.json`、只改 `syncUrl` 不重置 `enabled`；前端静态检查确认无 `wtNick`、含 `wtToggle`/开启关闭文案与开关样式；未重启正在运行的客户端、未接触真实 `config.json`/`data/`。需用户自行重启并 `Ctrl+F5` 刷新面板。
+
+### 2026-12-24 一起看同步服务防暴露：`--base-path` 秘密前缀 + `--token` 访问令牌
+
+- **背景**：公网部署 `IP:端口` 的同步服务无鉴权，扫描器可发现 `/api/watch/health`，知道地址的人可建房/加入/围观；HTTP 明文下聊天、视频链接与房主 token 可被链路截获。客户端 `WatchBridge` 本就支持带路径的 `syncUrl`，服务端此前未支持秘密前缀与令牌。
+- **同步服务（`src/watch-sync-server.js`）**：新增 `normalizeBasePath`；构造/CLI 支持 `--base-path <path>`（只允许字母数字与 `._~-` 路径段，2~128 字符，自动规范化；启用后所有接口仅在该前缀下响应，根路径/旧 `/api/watch/*`/错误前缀一律 404，`url()` 与启动日志带前缀）与 `--token <secret>`（≤256 字符；启用后所有非 `OPTIONS` 请求须带 `X-Watch-Access` 头，常量时间比较，缺失/错误返回 403 `访问令牌无效`，`/api/watch/health` 与 SSE 同样校验）。默认无前缀/无令牌时行为与原版一致。
+- **本地面板桥接（`src/watch.js`）**：`data/watch.json` 新增 `accessToken`（只存本机，不写 `config.json`）；`GET /api/watch/state|config` 返回 `hasAccessToken` 不回显明文；`POST /api/watch/connect|config` 支持 `accessToken` 设置/更换与 `clearAccessToken:true` 清除，只改地址/开关不会丢令牌；`_proxySync` 转发时自动附加 `X-Watch-Access` 头（浏览器不接触令牌）；带路径前缀的 `syncUrl` 仍按 `base.pathname + /api/watch/...` 正常转发。
+- **前端（`src/public/watch-together.js`、`watch-together.css`）**：同步服务行下方新增密码型「访问令牌」输入框 `#wtAccessToken`（已设置时 placeholder 显示「已设置（留空保持不变…）」且不回填明文）与 `#wtClearToken` 清除按钮（仅已设置时显示）；保存/测试时若输入了新令牌则一并保存并清空输入框，清除令牌后自动按当前配置重新绑定；新增 `updateTokenUi()` 与密码输入框样式。
+- **文档**：更新 `docs/dev/features/watch-together.md`（推荐公网部署命令、反代/HTTPS/Tailscale 建议、暴露面与共享秘密说明、验证要点）、`server-api.md`、本 CHANGELOG、`SYMBOL_MAP.md`。
+- **验证**：`node --check src/watch-sync-server.js src/watch.js src/public/watch-together.js` 通过；临时测试（随机端口、临时目录）新增断言：带 `--base-path`/`--token` 启动后根路径与旧 `/api/watch/health` 404、前缀下无/错令牌 403、正确令牌 200、`url()` 含前缀、经面板桥接未配置令牌时转发 403、配置 `accessToken` 后 200 且 `state` 不回显明文、`drrr/enter` 可用、`clearAccessToken` 清除并落盘后再次 403；前端静态检查确认 token 输入/清除按钮/`hasAccessToken` 与开关样式存在。**未重启正在运行的客户端、未接触真实 `config.json`/`data/`**；需用户自行重启客户端并 `Ctrl+F5`，同步服务更换参数后用新 URL+令牌重新保存测试。
 
 ## 1.1.6（2026-12-23）
 
