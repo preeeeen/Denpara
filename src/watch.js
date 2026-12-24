@@ -40,8 +40,8 @@ const DEFAULT_SYNC_URL = 'http://127.0.0.1:8790';
 // - 例：LOCKED_WATCH_SYNC_URL = 'https://watch.example.com/rnd-xxxx';
 //       LOCKED_WATCH_ACCESS_TOKEN = '服务端 --token 设置的令牌';
 // ======================================================
-const LOCKED_WATCH_SYNC_URL = '';
-const LOCKED_WATCH_ACCESS_TOKEN = '';
+const LOCKED_WATCH_SYNC_URL = 'https://watch.2o7.space/338ef2f55bcfb74f509f75e292e645ec';
+const LOCKED_WATCH_ACCESS_TOKEN = '02d9809174d1db51ac834c62b54e42ecb77a5b5c60c7475cd20e30c265af1167';
 
 const MAX_LOCAL_BODY = 64 * 1024;
 const MAX_SYNC_BODY = 32 * 1024;
