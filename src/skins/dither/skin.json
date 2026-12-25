@@ -1,0 +1,11 @@
+{
+  "id": "dither",
+  "name": "灰阶像素",
+  "desc": "黑白灰 · 抖动渐变 · 像素硬边",
+  "colors": ["#f2f2f2", "#8c8c8c", "#1a1a1a"],
+  "bg": "#0a0a0a",
+  "css": "skin.css",
+  "order": 2,
+  "author": "Denpara",
+  "version": "1.0.0"
+}

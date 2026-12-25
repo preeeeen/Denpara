@@ -1,8 +1,9 @@
 /* ============================================================
    Denpara 客户端面板 —— 「动物岛」皮肤（theme id: island）
    设计语言参考 animal-island-ui（MIT License，Copyright (c) 2026 guokaigdg）
-   许可证全文见 /public/fonts/animal-island-ui-LICENSE.txt
-   本地打包字体 Nunito（SIL Open Font License 1.1，见 /public/fonts/Nunito-LICENSE.txt）
+   许可证全文见 fonts/animal-island-ui-LICENSE.txt
+   本地打包字体 Nunito（SIL Open Font License 1.1，见 fonts/Nunito-LICENSE.txt）
+   皮肤包位置：src/skins/island/（skin.json + skin.css + fonts/）；用户皮肤包可放 data/skins/
    ============================================================ */
 
 /* ---------- 本地 Nunito 字体（拉丁字符；中文回退到用户字体设置） ---------- */
@@ -11,42 +12,42 @@
     font-style: normal;
     font-weight: 400;
     font-display: swap;
-    src: url("/public/fonts/nunito-latin-400-normal.woff2") format("woff2");
+    src: url("fonts/nunito-latin-400-normal.woff2") format("woff2");
 }
 @font-face {
     font-family: "Island Nunito";
     font-style: normal;
     font-weight: 500;
     font-display: swap;
-    src: url("/public/fonts/nunito-latin-500-normal.woff2") format("woff2");
+    src: url("fonts/nunito-latin-500-normal.woff2") format("woff2");
 }
 @font-face {
     font-family: "Island Nunito";
     font-style: normal;
     font-weight: 600;
     font-display: swap;
-    src: url("/public/fonts/nunito-latin-600-normal.woff2") format("woff2");
+    src: url("fonts/nunito-latin-600-normal.woff2") format("woff2");
 }
 @font-face {
     font-family: "Island Nunito";
     font-style: normal;
     font-weight: 700;
     font-display: swap;
-    src: url("/public/fonts/nunito-latin-700-normal.woff2") format("woff2");
+    src: url("fonts/nunito-latin-700-normal.woff2") format("woff2");
 }
 @font-face {
     font-family: "Island Nunito";
     font-style: normal;
     font-weight: 800;
     font-display: swap;
-    src: url("/public/fonts/nunito-latin-800-normal.woff2") format("woff2");
+    src: url("fonts/nunito-latin-800-normal.woff2") format("woff2");
 }
 @font-face {
     font-family: "Island Nunito";
     font-style: normal;
     font-weight: 900;
     font-display: swap;
-    src: url("/public/fonts/nunito-latin-900-normal.woff2") format("woff2");
+    src: url("fonts/nunito-latin-900-normal.woff2") format("woff2");
 }
 
 /* ---------- 设计变量（对照 animal-island-ui 设计规范） ---------- */

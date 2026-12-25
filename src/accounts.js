@@ -15,6 +15,7 @@ const { PresenceDeduper } = require('./presence');
 const { BanList } = require('./banlist');
 const { normalizeTalk, formatLogMessage, rawLogMessage, buildDisplayMessage } = require('./talk');
 const { NameColors, iconBaseColor } = require('./colors');
+const { imageHostPublicView } = require('./imagehost');
 const personal = require('./personal');
 const { loadJSON, saveJSON, loadJSONFile, saveJSONFile, ensureDir, accountDir, ROOT_DIR, DATA_DIR } = require('./store');
 const {
@@ -2610,7 +2611,7 @@ class AccountRuntime {
 
     /**
      * 查看器格式导出：JSON，含头像颜色 / 名字 / Tripcode / 设备 / 时间 / 消息类型 / 私聊 / 轻言轻语 / 系统事件
-     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由临时聊天记录查看器（temp-log-viewer.js）直接导入
+     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由聊天记录查看器（temp-log-viewer.js）直接导入
      */
     exportRich(roomKey = '') {
         const bucket = this._resolveHistoryBucket(roomKey);
@@ -2844,7 +2845,30 @@ class AccountRuntime {
                 syncListen: rootClient.syncListen !== false,
                 soundEffects: rootClient.soundEffects !== false,
                 muteKnockSound: rootClient.muteKnockSound === true,
-                chatQuote: rootClient.chatQuote !== false
+                chatQuote: rootClient.chatQuote !== false,
+                // 图床配置（全局）：给配置页回填表单用；只有本机面板可见。
+                // 请求头值不下发，只给键名（HttpOnly 类凭据原则）；地址本身是公开的专用接口。
+                imageHost: (() => {
+                    const raw = (rootClient.imageHost && typeof rootClient.imageHost === 'object') ? rootClient.imageHost : null;
+                    if (!raw) return undefined;
+                    const pub = imageHostPublicView(raw);
+                    return {
+                        enabled: pub.enabled,
+                        type: pub.type,
+                        uploadOnPaste: pub.uploadOnPaste,
+                        maxBytes: pub.maxBytes,
+                        custom: {
+                            url: pub.url,
+                            method: pub.method,
+                            fileField: pub.fileField,
+                            extraFields: pub.extraFields,
+                            headers: Object.fromEntries(pub.headerKeys.map(k => [k, ''])),
+                            respUrlPath: pub.respUrlPath,
+                            allowPrivate: pub.allowPrivate
+                        },
+                        urlTemplate: { value: pub.urlTemplate || '', format: '', field: 'format' }
+                    };
+                })()
             },
             historyCount: (this.ai.chatLogs || []).length,
             background: normalizeBackground(this.cfg.background),

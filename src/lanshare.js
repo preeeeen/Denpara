@@ -64,12 +64,16 @@ const DEFAULT_ALLOW = {
         /^\/api\/music\/search$/,
         /^\/api\/fonts$/,
         /^\/api\/fonts\/file$/,
+        /^\/api\/skins$/,
+        /^\/skins\//,
         /^\/api\/watch\/state$/,
         /^\/api\/watch\/config$/,
         /^\/api\/watch\/health$/,
         /^\/api\/watch\/time$/,
         /^\/api\/watch\/proxy$/,
         /^\/api\/watch\/danmaku$/,
+        /^\/api\/watch\/search$/,
+        /^\/api\/watch\/search\/sources$/,
         /^\/api\/watch\/drrr\/peek$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/stream$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+$/
@@ -85,6 +89,7 @@ const DEFAULT_ALLOW = {
         /^\/api\/watch\/connect$/,
         /^\/api\/watch\/config$/,
         /^\/api\/watch\/resolve$/,
+        /^\/api\/watch\/search\/parse$/,
         /^\/api\/watch\/drrr\/enter$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/(?:join|leave|heartbeat|state|chat)$/
     ]
@@ -105,7 +110,8 @@ const DEFAULT_POST_ACTIONS = new Map([
  */
 const DEFAULT_POST_FIELDS = new Map([
     ['/api/watch/connect', new Set(['enabled'])],
-    ['/api/watch/config', new Set(['enabled'])]
+    ['/api/watch/config', new Set(['enabled'])],
+    ['/api/watch/search/parse', new Set(['source', 'url', 'title'])]
 ]);
 
 const SENSITIVE_KEY_EXACT = new Set([
@@ -682,7 +688,8 @@ class LanShareServer {
     /**
      * POST 动作/字段级白名单：
      * - /api/room、/api/accounts 解析 JSON body 校验 action；
-     * - /api/watch/connect|config 只允许携带 enabled 字段（分享端不能改同步服务地址/令牌）。
+     * - /api/watch/connect|config 只允许携带 enabled 字段（分享端不能改同步服务地址/令牌）；
+     * - /api/watch/search/parse 只允许 source/url/title 三个字段。
      */
     _postActionAllowed(pathname, bodyBuf) {
         const actions = DEFAULT_POST_ACTIONS.get(pathname);

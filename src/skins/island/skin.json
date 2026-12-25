@@ -1,0 +1,11 @@
+{
+  "id": "island",
+  "name": "动物岛",
+  "desc": "暖奶油 · 薄荷绿 · 圆润立体",
+  "colors": ["#19c8b9", "#f7cd67", "#f8a6b2"],
+  "bg": "#f8f8f0",
+  "css": "skin.css",
+  "order": 1,
+  "author": "Denpara",
+  "version": "1.0.0"
+}

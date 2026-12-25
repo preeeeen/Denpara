@@ -68,6 +68,10 @@ const S = {
     talkStatuses: {},         // talkId -> { status:'sent'|'failed', ... }（手动发言送达状态）
     fontFaces: new Map(),   // family -> FontFace
     fonts: [],              // [{name, family, imported}]
+    skins: [],              // 动态发现的皮肤包 [{id,name,desc,colors,bg,cssUrl,...}]
+    skinErrors: [],         // 扫描皮肤包时跳过的无效包说明
+    skinsLoaded: false,
+    skinsLoading: null,
     nicknames: [],          // 配置抽屉临时昵称列表
     banlistDirty: false,
     hostEditing: null,      // 房主行内编辑状态 { kind, accountId }
@@ -96,6 +100,7 @@ const CURRENT_ACCOUNT_KEY = 'drrr-ai-current-account';
 const THEME_KEY = 'drrr-panel-theme';
 const FONT_KEY = 'drrr-panel-font';
 const TRAYS_KEY = 'drrr-trays-open';
+let trayThoughtText = '等待思考...'; // 思考内容只进入标题摘要，不再在日志/异常页签上方占一行
 const SIDE_KEY = 'drrr-side-open';
 const LOUNGE_DETAIL_KEY = 'drrr-lounge-detail';
 const LOUNGE_SORT_KEY = 'drrr-lounge-sort';
@@ -148,18 +153,15 @@ function renderComposeModeButton(st) {
 
 // ============================================================
 // 外观：主题 / 字体（保存在当前浏览器本地）
+//   基础配色主题在 CORE_THEMES；皮肤包由 /api/skins 动态发现（src/skins 内置 + data/skins 用户包）
 // ============================================================
-const THEMES = [
+const CORE_THEMES = [
     { id: 'aurora', name: '星夜粉紫', desc: '粉紫流光 · 默认', colors: ['#a855f7', '#ec4899', '#38bdf8'], bg: '#0d0b12' },
     { id: 'ocean', name: '深海极光', desc: '清冷青蓝', colors: ['#22d3ee', '#3b82f6', '#a78bfa'], bg: '#050e17' },
     { id: 'forest', name: '森野薄荷', desc: '清新翠绿', colors: ['#4ade80', '#14b8a6', '#a3e635'], bg: '#06110c' },
     { id: 'sunset', name: '落日琥珀', desc: '暖橙晚霞', colors: ['#fb923c', '#f43f5e', '#fbbf24'], bg: '#120b08' },
     { id: 'amber', name: '暖茶古籍', desc: '琥珀 · 酒红 · 鼠尾草', colors: ['#d6a24a', '#a8563a', '#8fa98f'], bg: '#0f0c09' },
-    { id: 'dawn', name: '晨雾暖茶', desc: '浅色 · 纸感阅读', colors: ['#a2472b', '#b07a2c', '#2f7b86'], bg: '#f4efe6' },
-    { id: 'island', name: '动物岛', desc: '暖奶油 · 薄荷绿 · 圆润立体', colors: ['#19c8b9', '#f7cd67', '#f8a6b2'], bg: '#f8f8f0' },
-    { id: 'dither', name: '灰阶像素', desc: '黑白灰 · 抖动渐变 · 像素硬边', colors: ['#f2f2f2', '#8c8c8c', '#1a1a1a'], bg: '#0a0a0a' },
-    { id: 'naive', name: '稚拙涂鸦', desc: '奶油纸 · 蜡笔色 · 手绘线条', colors: ['#e8543f', '#ffcf3f', '#3f7fd8'], bg: '#fff7e9' },
-    { id: 'y2k', name: 'Y2K 千禧未来', desc: '金属铬 · 电光蓝 · 像素星与果冻键', colors: ['#00BFFF', '#FF4FCB', '#A6FF00'], bg: '#111827' }
+    { id: 'dawn', name: '晨雾暖茶', desc: '浅色 · 纸感阅读', colors: ['#a2472b', '#b07a2c', '#2f7b86'], bg: '#f4efe6' }
 ];
 const SYSTEM_FONTS = [
     { name: '默认（系统无衬线）', stack: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif' },
@@ -172,22 +174,33 @@ const SYSTEM_FONTS = [
 ];
 const DEFAULT_FONT = { family: SYSTEM_FONTS[0].stack, size: 13 };
 
+function allThemes() {
+    return CORE_THEMES.concat(Array.isArray(S.skins) ? S.skins : []);
+}
+function themeById(id) {
+    const key = String(id == null ? '' : id);
+    for (const t of allThemes()) if (t && t.id === key) return t;
+    return null;
+}
 function savedThemeId() {
     try {
         const saved = localStorage.getItem(THEME_KEY);
-        if (THEMES.some(t => t.id === saved)) return saved;
+        if (saved && themeById(saved)) return saved;
     } catch { /* 忽略 */ }
-    return THEMES[0].id;
+    return CORE_THEMES[0].id;
 }
 function applyTheme(id, persist) {
-    let theme = THEMES[0];
-    for (const t of THEMES) if (t.id === id) { theme = t; break; }
+    const theme = themeById(id) || CORE_THEMES[0];
     document.documentElement.setAttribute('data-theme', theme.id);
     applyChatBackground._sig = '';
     applyChatBgForCurrentAccount();
     if (persist) { try { localStorage.setItem(THEME_KEY, theme.id); } catch { /* 忽略 */ } }
+    syncThemePicker();
+}
+function syncThemePicker() {
+    const cur = document.documentElement.getAttribute('data-theme') || CORE_THEMES[0].id;
     document.querySelectorAll('#themeGrid .theme-card').forEach(btn => {
-        const on = btn.getAttribute('data-theme-id') === theme.id;
+        const on = btn.getAttribute('data-theme-id') === cur;
         btn.classList.toggle('active', on);
         btn.setAttribute('aria-checked', on ? 'true' : 'false');
     });
@@ -196,23 +209,98 @@ function renderThemePicker() {
     const grid = $('themeGrid');
     if (!grid) return;
     grid.innerHTML = '';
-    for (const t of THEMES) {
+    for (const t of allThemes()) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'theme-card';
         btn.setAttribute('role', 'radio');
         btn.setAttribute('data-theme-id', t.id);
         btn.setAttribute('aria-checked', 'false');
-        btn.setAttribute('aria-label', t.name + ' — ' + t.desc);
-        btn.title = t.name + ' — ' + t.desc;
+        const label = t.name + (t.desc ? ' — ' + t.desc : '');
+        btn.setAttribute('aria-label', label);
+        btn.title = label;
+        btn.dataset.themeSource = t.source === 'user' ? 'user' : (t.source === 'builtin' ? 'builtin' : 'core');
+        const cols = Array.isArray(t.colors) && t.colors.length ? t.colors : CORE_THEMES[0].colors;
         const sw = document.createElement('span');
         sw.className = 'theme-swatch';
-        sw.style.background = 'linear-gradient(135deg, ' + t.colors[0] + ', ' + t.colors[1] + ' 55%, ' + t.colors[2] + ')';
+        sw.style.background = 'linear-gradient(135deg, ' + cols[0] + ', ' + (cols[1] || cols[0]) + ' 55%, ' + (cols[2] || cols[1] || cols[0]) + ')';
         btn.append(sw);
         btn.onclick = () => applyTheme(t.id, true);
         grid.appendChild(btn);
     }
-    applyTheme(savedThemeId(), false);
+    syncThemePicker();
+}
+
+function renderSkinPackHint() {
+    const el = $('skinPackHint');
+    if (!el) return;
+    let text = '皮肤包：把皮肤文件夹或 .zip 放到客户端 data/skins/，打开本页会自动识别。';
+    if (S.skinErrors.length) {
+        text = '皮肤包：已识别 ' + S.skins.length + ' 个，跳过 ' + S.skinErrors.length + ' 个无效包（' + S.skinErrors[0] + '）。';
+    }
+    el.textContent = text;
+    el.title = S.skinErrors.length ? S.skinErrors.join('\n') : '';
+    el.classList.toggle('skin-hint-warn', S.skinErrors.length > 0);
+}
+function ensureSkinStylesheets(skins) {
+    const head = document.head || document.documentElement;
+    if (!head) return;
+    const wanted = new Map();
+    for (const s of skins || []) if (s && s.id && s.cssUrl) wanted.set(s.id, s.cssUrl);
+    const existing = new Map();
+    document.querySelectorAll('link[data-skin-style]').forEach(link => existing.set(link.getAttribute('data-skin-style'), link));
+    for (const [id, link] of existing) {
+        if (!wanted.has(id)) { link.remove(); continue; }
+        const href = wanted.get(id);
+        if (link.getAttribute('href') !== href) link.setAttribute('href', href);
+    }
+    const watchCss = head.querySelector('link[href="/public/watch-together.css"]');
+    for (const [id, href] of wanted) {
+        if (existing.has(id)) continue;
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.setAttribute('data-skin-style', id);
+        link.href = href;
+        head.insertBefore(link, watchCss || null);
+    }
+}
+async function refreshSkins() {
+    if (S.skinsLoading) return S.skinsLoading;
+    const run = (async () => {
+        const r = await apiGet('/api/skins');
+        if (!r || !r.ok || !Array.isArray(r.skins)) return false;
+        const seen = new Set();
+        const skins = [];
+        for (const s of r.skins) {
+            if (!s || typeof s.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(s.id) || seen.has(s.id)) continue;
+            if (CORE_THEMES.some(t => t.id === s.id)) continue;
+            if (typeof s.cssUrl !== 'string' || !s.cssUrl.startsWith('/skins/')) continue;
+            seen.add(s.id);
+            const colors = Array.isArray(s.colors) && s.colors.length === 3 ? s.colors.map(String) : CORE_THEMES[0].colors;
+            skins.push({
+                id: s.id,
+                name: String(s.name || s.id),
+                desc: String(s.desc || ''),
+                colors,
+                bg: typeof s.bg === 'string' ? s.bg : '#0d0b12',
+                cssUrl: s.cssUrl,
+                source: s.source === 'builtin' ? 'builtin' : 'user',
+                version: String(s.version || ''),
+                author: String(s.author || '')
+            });
+        }
+        S.skins = skins;
+        S.skinErrors = Array.isArray(r.errors) ? r.errors.map(String) : [];
+        S.skinsLoaded = true;
+        ensureSkinStylesheets(S.skins);
+        const cur = document.documentElement.getAttribute('data-theme') || '';
+        if (!themeById(cur)) applyTheme(savedThemeId(), true);
+        renderThemePicker();
+        renderSkinPackHint();
+        return true;
+    })();
+    S.skinsLoading = run;
+    try { return await run; } finally { S.skinsLoading = null; }
 }
 
 // ---------------- 字体（导入字体保存在客户端 data/fonts；主题/字号/已选字体存浏览器） ----------------
@@ -456,6 +544,8 @@ function renderFontList() {
 }
 function bindAppearance() {
     renderThemePicker();
+    renderSkinPackHint();
+    refreshSkins();
     renderFontList();
     const cur = currentFontSettings();
     applyFontSettings(cur.family, cur.size, false);
@@ -587,7 +677,7 @@ function bindAppearance() {
     };
     if ($('btnResetAppearance')) $('btnResetAppearance').onclick = () => {
         try { localStorage.removeItem(FONT_KEY); localStorage.removeItem(THEME_KEY); } catch { /* 忽略 */ }
-        applyTheme(THEMES[0].id, false);
+        applyTheme(CORE_THEMES[0].id, false);
         applyFontSettings(DEFAULT_FONT.family, DEFAULT_FONT.size, false);
         const sizeInput = $('fontSize');
         if (sizeInput) sizeInput.value = String(DEFAULT_FONT.size);
@@ -599,10 +689,11 @@ function bindAppearance() {
     };
     if ($('btnAppearance')) $('btnAppearance').onclick = () => {
         const m = $('appearanceMask');
-        renderThemePicker(); renderFontList();
+        renderThemePicker(); renderSkinPackHint(); renderFontList();
         const c = currentFontSettings();
         applyFontSettings(c.family, c.size, false);
         lanShareRefresh(true);
+        refreshSkins();
         m.classList.add('open');
     };
     // 局域网分享（左下角 🎨 皮肤·字体弹层内）：勾选才展开，默认关闭
@@ -753,6 +844,14 @@ function applyAccounts(arr) {
     else renderAccounts();
     applyChatBgForCurrentAccount();
     if (S.state && S.accountId) { try { updateNpBar(); } catch { /* 忽略 */ } }
+    notifyWatchIconContext();
+}
+/** 当前查看账号/所在房间变化后，让一起看小电视图标按对应房间重算亮灯（多账号互不串灯）。 */
+function notifyWatchIconContext() {
+    try {
+        const wt = window.WatchTogether;
+        if (wt && typeof wt.refreshIcon === 'function') wt.refreshIcon();
+    } catch { /* 忽略 */ }
 }
 async function loadAccounts() {
     const r = await apiGet('/api/accounts');
@@ -1391,6 +1490,7 @@ async function switchAccount(id) {
     renderAccounts();
     applyChatBgForCurrentAccount();
     markAccountRead(id);
+    notifyWatchIconContext();
     connectStream(id);
 }
 function updateDmChip() {
@@ -1894,15 +1994,16 @@ function resetTalkViewOnly() {
 }
 function resetViewState() {
     S.state = null;
+    if (roomPresetUi) closeModal();
     resetTalkViewOnly();
     S.hostEditing = null;
     S.hostSaving = false;
+    npIdleExpanded = false;
     clearDmTarget();
-    const ailog = $('ailog'); if (ailog) ailog.innerHTML = '';
-    const thought = $('thought'); if (thought) thought.textContent = '💭 等待思考...';
+    trayThoughtText = '等待思考...';
     const roomInfo = $('roomInfo');
     if (roomInfo) roomInfo.innerHTML = '<div class="side-title">房间</div><div class="hint">未连接</div>';
-    updateTraysSummary();
+    resetLogState();
 }
 let streamSeq = 0;
 // 全局提示音流：订阅所有账号的实时 talk 事件，按“账号提示音开关 + 全局总开关”决定是否播放。
@@ -1954,8 +2055,8 @@ function connectStream(id) {
         if (!mine()) return;
         try {
             const arr = JSON.parse(ev.data) || [];
-            const ailog = $('ailog');
-            if (ailog) { ailog.innerHTML = ''; for (const l of arr) appendLogLine(l && l.line, l && l.t); }
+            resetLogState({ keepTab: true });
+            for (const l of arr) appendLogLine(l && l.line, l && l.t);
             updateTraysSummary();
         } catch { /* 忽略 */ }
     });
@@ -1967,8 +2068,7 @@ function connectStream(id) {
         if (!mine()) return;
         try {
             const d = JSON.parse(ev.data);
-            const el = $('thought');
-            if (el) el.textContent = '💭 ' + String((d && d.text) || '');
+            trayThoughtText = String((d && d.text) || '');
             updateTraysSummary();
         } catch { /* 忽略 */ }
     });
@@ -2136,7 +2236,9 @@ function refreshState() {
 function onState(st) {
     if (!st || (S.accountId && st.id && st.id !== S.accountId)) return;
     S.state = st;
+    notifyWatchIconContext();
     const mode = normMode(st.mode);
+    if (roomPresetUi) syncRoomPresetUi(st);
     // 同步账号列表里的房间 / 状态 / 背景信息（供同步听同房判断、未读角标、背景切换使用）
     const acctCached = accountById(st.id);
     if (acctCached) {
@@ -2291,6 +2393,7 @@ function renderRoomInfo(st) {
         descHtml +
         '<div class="hostline">房主：<b style="color:' + esc(hostColor) + '">' + esc(host.name || '未知') + '</b>' + (isHost ? ' <span style="color:var(--ok)">（你）</span>' : '') + '</div>' +
         '<div class="rline' + (isHost ? ' host-edit' : '') + '"' + (isHost ? ' data-host-edit="limit" title="双击修改人数上限（2–50）"' : '') + '>人数：' + esc(r.total) + ' / ' + esc(r.limit) + '</div>' +
+        (isHost ? '<button type="button" class="room-preset-open" id="btnRoomPresets" aria-haspopup="dialog" title="管理房间名与简介预设">📋 房间预设</button>' : '') +
         (isHost ? '<div class="hint host-tip">👑 你是房主：双击房间名、人数或简介即可修改</div>' : '');
 }
 function beginHostEdit(kind, targetEl) {
@@ -2700,14 +2803,20 @@ function appendChatTextInline(container, text) {
                 imageCount++;
                 const wrap = document.createElement('a');
                 wrap.className = 'chat-img-link';
-                wrap.href = href; wrap.target = '_blank'; wrap.rel = 'noopener noreferrer';
-                wrap.title = '点击打开原图';
+                wrap.href = href; wrap.rel = 'noopener noreferrer';
+                wrap.title = '点击放大查看';
                 const img = document.createElement('img');
                 img.className = 'chat-img';
                 img.src = href; img.alt = '图片'; img.loading = 'lazy'; img.decoding = 'async';
                 img.referrerPolicy = 'no-referrer';
                 img.addEventListener('error', () => {
                     if (wrap.parentNode) wrap.replaceWith(chip('🖼 ' + host));
+                });
+                // 点击 → 客户端内放大；只有按住 Ctrl/Cmd/Shift 或中键才交给浏览器新开标签
+                wrap.addEventListener('click', (ev) => {
+                    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey || ev.button === 1) return;
+                    ev.preventDefault();
+                    openImageViewer(href);
                 });
                 wrap.append(img);
                 container.append(wrap);
@@ -2724,8 +2833,149 @@ function appendChatTextInline(container, text) {
     if (last < text.length) container.append(document.createTextNode(text.slice(last)));
 }
 
-/** 消息气泡文本：兼容 DRRR 的 Markdown 引用（行首 >）并沿用普通文本的换行与链接/图片胶囊。 */
-function appendChatText(container, text) {
+// ============================================================
+// 聊天图片放大（客户端内查看：不开新标签页，不依赖图床）
+// ============================================================
+// 任何图片链接（自己的图床、别人的图床、任意网站）都走同一个查看器；
+// 只读 img.src，不重新上传、不下载转存，纯前端显示。
+const ImageViewer = {
+    root: null, img: null, url: '',
+    scale: 1, x: 0, y: 0,
+    dragging: false, px: 0, py: 0, moved: false
+};
+
+/** 把当前缩放/位移写到 img 上，并更新百分比标签 */
+function imageViewerApply() {
+    const iv = ImageViewer;
+    if (!iv.img) return;
+    iv.img.style.transform = 'translate(' + iv.x + 'px,' + iv.y + 'px) scale(' + iv.scale + ')';
+    iv.img.style.cursor = iv.dragging ? 'grabbing' : (iv.scale > 1 ? 'grab' : 'zoom-in');
+    const lab = iv.root && iv.root.querySelector('.iv-scale');
+    if (lab) lab.textContent = Math.round(iv.scale * 100) + '%';
+}
+
+/** 缩放（保留 0.1–8 倍；fit=1 表示「适应窗口」） */
+function imageViewerZoom(scale) {
+    const iv = ImageViewer;
+    iv.scale = Math.max(0.1, Math.min(8, scale));
+    if (iv.scale <= 1) { iv.x = 0; iv.y = 0; }
+    imageViewerApply();
+}
+
+/** 1:1 实际像素（用 img 的渲染宽度反推基准宽度） */
+function imageViewerActual() {
+    const iv = ImageViewer;
+    if (!iv.img) return 1;
+    const rect = iv.img.getBoundingClientRect();
+    const base = rect.width / iv.scale;
+    const natural = iv.img.naturalWidth || base;
+    return base > 0 ? Math.max(0.1, Math.min(8, natural / base)) : 1;
+}
+
+function closeImageViewer() {
+    const iv = ImageViewer;
+    if (!iv.root) return;
+    iv.root.remove();
+    iv.root = null; iv.img = null; iv.url = '';
+    iv.scale = 1; iv.x = 0; iv.y = 0; iv.dragging = false;
+    document.removeEventListener('keydown', imageViewerKey, true);
+}
+
+function imageViewerKey(ev) {
+    const iv = ImageViewer;
+    if (!iv.root) return;
+    if (ev.key === 'Escape') { ev.preventDefault(); closeImageViewer(); return; }
+    if (ev.key === '+' || ev.key === '=') { ev.preventDefault(); imageViewerZoom(iv.scale * 1.25); return; }
+    if (ev.key === '-' || ev.key === '_') { ev.preventDefault(); imageViewerZoom(iv.scale / 1.25); return; }
+    if (ev.key === '0') { ev.preventDefault(); imageViewerZoom(1); }
+}
+
+/** 打开图片查看器（同一时间只保留一个） */
+function openImageViewer(url) {
+    const href = String(url || '').trim();
+    if (!href) return;
+    closeImageViewer();
+    const iv = ImageViewer;
+    const root = document.createElement('div');
+    root.className = 'img-viewer';
+    root.innerHTML =
+        '<div class="iv-stage"><img class="iv-img" alt="图片" referrerpolicy="no-referrer"></div>'
+        + '<div class="iv-bar">'
+        + '<button type="button" data-iv="out" title="缩小">－</button>'
+        + '<span class="iv-scale">100%</span>'
+        + '<button type="button" data-iv="in" title="放大">＋</button>'
+        + '<button type="button" data-iv="fit" title="适应窗口">适应</button>'
+        + '<button type="button" data-iv="actual" title="原始大小">1:1</button>'
+        + '<button type="button" data-iv="open" title="在浏览器中打开">新标签</button>'
+        + '<button type="button" data-iv="copy" title="复制图片链接">复制链接</button>'
+        + '<button type="button" class="iv-x" data-iv="close" title="关闭">✕</button>'
+        + '</div>'
+        + '<div class="iv-hint">滚轮缩放 · 拖动移动 · 双击切换 1:1 · Esc 关闭</div>';
+    document.body.appendChild(root);
+    iv.root = root;
+    iv.url = href;
+    iv.scale = 1; iv.x = 0; iv.y = 0;
+    const img = root.querySelector('.iv-img');
+    iv.img = img;
+    img.src = href;
+    img.addEventListener('error', () => {
+        const stage = root.querySelector('.iv-stage');
+        if (stage) stage.innerHTML = '<div class="iv-bad">图片加载失败，可能已过期或需要登录<br><span>' + esc(href) + '</span></div>';
+    });
+
+    const stage = root.querySelector('.iv-stage');
+    stage.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0) return;
+        if (iv.scale <= 1.001) return;   // 适应窗口时不拖动，避免整张图被拖歪
+        iv.dragging = true; iv.moved = false;
+        iv.px = ev.clientX; iv.py = ev.clientY;
+        imageViewerApply();
+        ev.preventDefault();
+    });
+    stage.addEventListener('mousemove', (ev) => {
+        if (!iv.dragging) return;
+        const dx = ev.clientX - iv.px, dy = ev.clientY - iv.py;
+        if (Math.abs(dx) + Math.abs(dy) > 3) iv.moved = true;
+        iv.x += dx; iv.y += dy;
+        iv.px = ev.clientX; iv.py = ev.clientY;
+        imageViewerApply();
+    });
+    stage.addEventListener('mouseup', () => { iv.dragging = false; imageViewerApply(); });
+    stage.addEventListener('mouseleave', () => { iv.dragging = false; imageViewerApply(); });
+    // 点空白处关闭；点图片本身不关（方便拖动/双击）
+    stage.addEventListener('click', (ev) => {
+        if (iv.moved) { iv.moved = false; return; }   // 刚拖过，不当作“点空白关闭”
+        if (ev.target === stage || ev.target.classList.contains('iv-bad')) closeImageViewer();
+    });
+    // 双击图片：适应 ↔ 1:1
+    img.addEventListener('dblclick', (ev) => {
+        ev.preventDefault();
+        imageViewerZoom(iv.scale > 1.01 ? 1 : imageViewerActual());
+    });
+    stage.addEventListener('wheel', (ev) => {
+        ev.preventDefault();
+        const factor = Math.exp(-(ev.deltaY || 0) / 420);
+        imageViewerZoom(iv.scale * factor);
+    }, { passive: false });
+
+    root.querySelector('.iv-bar').addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-iv]');
+        if (!btn) return;
+        const act = btn.getAttribute('data-iv');
+        if (act === 'in') imageViewerZoom(iv.scale * 1.25);
+        else if (act === 'out') imageViewerZoom(iv.scale / 1.25);
+        else if (act === 'fit') imageViewerZoom(1);
+        else if (act === 'actual') imageViewerZoom(imageViewerActual());
+        else if (act === 'close') closeImageViewer();
+        else if (act === 'copy') copyText(href);
+        else if (act === 'open') window.open(href, '_blank', 'noopener,noreferrer');
+    });
+
+    document.addEventListener('keydown', imageViewerKey, true);
+    imageViewerApply();
+}
+
+/** 消息气泡文本：兼容 DRRR 的 Markdown 引用（行首 >）并沿用普通文本的换行与链接/图片胶囊。 */function appendChatText(container, text) {
     const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
     let i = 0;
     while (i < lines.length) {
@@ -3812,15 +4062,17 @@ function setTraysOpen(open, persist) {
         try { localStorage.setItem(TRAYS_KEY, open ? '1' : '0'); } catch { /* 忽略 */ }
     }
     if (open) {
-        const thought = $('thought'), ailog = $('ailog');
-        if (thought) thought.scrollTop = thought.scrollHeight;
+        const ailog = $('ailog'), errlog = $('ailogErr');
         if (ailog) ailog.scrollTop = ailog.scrollHeight;
+        if (errlog) errlog.scrollTop = errlog.scrollHeight;
     }
     updateTraysSummary();
 }
 function initTrays() {
     const btn = $('traysToggle');
     if (btn) btn.onclick = () => setTraysOpen(!($('trays') && $('trays').classList.contains('open')), true);
+    if ($('trayTabLog')) $('trayTabLog').onclick = () => setLogTab('log');
+    if ($('trayTabErr')) $('trayTabErr').onclick = () => setLogTab('err');
     let open = false;
     try { open = localStorage.getItem(TRAYS_KEY) === '1'; } catch { /* 忽略 */ }
     setTraysOpen(open, false);
@@ -3862,30 +4114,200 @@ function initSideDrawer() {
     setSideOpen(open, false);
 }
 
+const LOG_LINE_LIMIT = 300;
+const logState = {
+    tab: 'log',
+    errors: [],           // 最近 300 条异常原始记录（仅本次页面的显示层，不改服务端日志）
+    errorGroups: [],      // 按稳定消息签名合并后的分组，按最近发生倒序
+    errSeq: 0,
+    expandedErrors: new Set()
+};
+/** 与原有日志配色保持同一判定：❌/失败类归错误，⚠️/限速/超时归警告；两者都算“异常”。 */
+function logLineSeverity(line) {
+    const s = String(line == null ? '' : line);
+    if (/❌|异常|失败|错误/.test(s)) return 'err';
+    if (/⚠️|⚠|⏳|被限速|超时/.test(s)) return 'warn';
+    return '';
+}
+/**
+ * 重复异常的签名：只归一化重试次数/进度等易变计数，合并同一类连续报错。
+ * 保留 HTTP 状态码、模型名、错误原因等关键内容，避免把不同故障错误合并。
+ */
+function logErrorSignature(line) {
+    return String(line == null ? '' : line).trim()
+        .replace(/第\s*\d+\s*\/\s*\d+\s*次/g, '第 N 次')
+        .replace(/第\s*\d+\s*次/g, '第 N 次')
+        .replace(/[（(]\s*\d+\s*\/\s*\d+\s*[）)]/g, '(N/M)')
+        .replace(/失败\s*[（(]\s*\d+\s*[）)]/g, '失败(N)');
+}
+function rebuildLogErrorGroups() {
+    const map = new Map();
+    for (const row of logState.errors) {
+        let g = map.get(row.key);
+        if (!g) {
+            g = { key: row.key, severity: row.severity, line: row.line, count: 0, firstT: row.t, lastT: row.t, lastSeq: row.seq, items: [] };
+            map.set(row.key, g);
+        }
+        g.severity = row.severity;
+        g.line = row.line;
+        g.lastT = row.t;
+        g.lastSeq = row.seq;
+        g.count++;
+        g.items.push(row);
+    }
+    logState.errorGroups = Array.from(map.values()).sort((a, b) => b.lastSeq - a.lastSeq);
+}
+function renderLogErrors() {
+    const box = $('ailogErr');
+    if (!box) return;
+    const prevScroll = box.scrollTop;
+    box.innerHTML = '';
+    const groups = logState.errorGroups || [];
+    if (!groups.length) {
+        const empty = document.createElement('div');
+        empty.className = 'log-err-empty';
+        empty.textContent = '暂无异常记录';
+        box.appendChild(empty);
+        return;
+    }
+    for (const g of groups) {
+        const wrap = document.createElement('div');
+        wrap.className = 'log-err-group ' + (g.severity === 'err' ? 'is-err' : 'is-warn');
+        const open = logState.expandedErrors.has(g.key);
+        wrap.classList.toggle('open', open);
+
+        const head = document.createElement('button');
+        head.type = 'button';
+        head.className = 'log-err-head';
+        head.setAttribute('aria-expanded', open ? 'true' : 'false');
+        head.title = open ? '收起同类异常详情' : '展开查看每次发生的时间和原始报错';
+        const chev = document.createElement('span');
+        chev.className = 'log-err-chev';
+        chev.setAttribute('aria-hidden', 'true');
+        chev.textContent = '▸';
+        const msg = document.createElement('span');
+        msg.className = 'log-err-msg';
+        msg.textContent = g.line;
+        const meta = document.createElement('span');
+        meta.className = 'log-err-meta';
+        meta.textContent = '×' + g.count + ' · ' + g.lastT;
+        meta.title = '共 ' + g.count + ' 次，最近一次 ' + g.lastT;
+        head.appendChild(chev);
+        head.appendChild(msg);
+        head.appendChild(meta);
+
+        const detail = document.createElement('div');
+        detail.className = 'log-err-detail';
+        detail.hidden = !open;
+        for (let i = g.items.length - 1; i >= 0; i--) {
+            const it = g.items[i];
+            const row = document.createElement('div');
+            row.className = 'log-err-occ';
+            const tm = document.createElement('span');
+            tm.className = 'log-err-occ-time';
+            tm.textContent = '[' + it.t + ']';
+            const tx = document.createElement('span');
+            tx.className = 'log-err-occ-text';
+            tx.textContent = it.line;
+            row.appendChild(tm);
+            row.appendChild(tx);
+            detail.appendChild(row);
+        }
+        head.addEventListener('click', () => {
+            const next = !logState.expandedErrors.has(g.key);
+            if (next) logState.expandedErrors.add(g.key);
+            else logState.expandedErrors.delete(g.key);
+            wrap.classList.toggle('open', next);
+            detail.hidden = !next;
+            head.setAttribute('aria-expanded', next ? 'true' : 'false');
+            head.title = next ? '收起同类异常详情' : '展开查看每次发生的时间和原始报错';
+        });
+        wrap.appendChild(head);
+        wrap.appendChild(detail);
+        box.appendChild(wrap);
+    }
+    box.scrollTop = prevScroll;
+}
+function updateTraysErrorBadges() {
+    const groupCount = (logState.errorGroups || []).length;
+    const total = (logState.errors || []).length;
+    const tabCount = $('trayTabErrCount');
+    if (tabCount) {
+        tabCount.hidden = !groupCount;
+        tabCount.textContent = String(groupCount);
+    }
+    const tabErr = $('trayTabErr');
+    if (tabErr) tabErr.title = groupCount ? ('有 ' + groupCount + ' 类异常，共 ' + total + ' 条记录') : '暂无异常记录';
+    const badge = $('traysErrBadge');
+    if (badge) {
+        badge.hidden = !groupCount;
+        badge.textContent = groupCount ? ('异常 ' + groupCount) : '';
+        badge.title = groupCount ? ('最近日志中有 ' + groupCount + ' 类异常，共 ' + total + ' 条；展开后切到「异常」查看') : '';
+    }
+}
+function setLogTab(tab) {
+    logState.tab = tab === 'err' ? 'err' : 'log';
+    const isErr = logState.tab === 'err';
+    const logBtn = $('trayTabLog'), errBtn = $('trayTabErr');
+    const logBox = $('ailog'), errBox = $('ailogErr');
+    if (logBtn) { logBtn.classList.toggle('on', !isErr); logBtn.setAttribute('aria-selected', isErr ? 'false' : 'true'); }
+    if (errBtn) { errBtn.classList.toggle('on', isErr); errBtn.setAttribute('aria-selected', isErr ? 'true' : 'false'); }
+    if (logBox) logBox.hidden = isErr;
+    if (errBox) errBox.hidden = !isErr;
+}
+/** 清空当前账号的日志显示层（账号切换/重新订阅时调用）；原始落盘与服务端缓冲不受影响。 */
+function resetLogState(opts = {}) {
+    logState.errors = [];
+    logState.errorGroups = [];
+    logState.errSeq = 0;
+    logState.expandedErrors.clear();
+    const box = $('ailog');
+    if (box) box.innerHTML = '';
+    renderLogErrors();
+    setLogTab(opts.keepTab ? logState.tab : 'log');
+    updateTraysSummary();
+}
 function updateTraysSummary() {
     const sum = $('traysSummary');
-    if (!sum) return;
-    const thought = $('thought');
-    const logs = $('ailog');
-    const t = thought ? String(thought.textContent || '').replace(/^💭\s*/, '').trim() : '';
-    const lastRow = logs && logs.lastElementChild ? String(logs.lastElementChild.textContent || '').trim() : '';
-    const parts = [];
-    if (t) parts.push('💭 ' + t);
-    if (lastRow) parts.push('📜 ' + lastRow);
-    const text = parts.join(' · ');
-    sum.textContent = text;
-    sum.title = text;
+    if (sum) {
+        const logs = $('ailog');
+        const t = String(trayThoughtText || '').trim();
+        const lastRow = logs && logs.lastElementChild ? String(logs.lastElementChild.textContent || '').trim() : '';
+        const parts = [];
+        if (t) parts.push('💭 ' + t);
+        if (lastRow) parts.push('📜 ' + lastRow);
+        const text = parts.join(' · ');
+        sum.textContent = text;
+        sum.title = text;
+    }
+    updateTraysErrorBadges();
 }
 function appendLogLine(line, t) {
+    if (!line) return;
+    const text = String(line);
+    const stamp = t || nowHms();
+    const severity = logLineSeverity(text);
+    if (severity) {
+        logState.errors.push({
+            line: text,
+            t: stamp,
+            severity,
+            key: logErrorSignature(text),
+            seq: ++logState.errSeq
+        });
+        while (logState.errors.length > LOG_LINE_LIMIT) logState.errors.shift();
+        rebuildLogErrorGroups();
+        renderLogErrors();
+        updateTraysSummary();
+        return;
+    }
     const box = $('ailog');
-    if (!box || !line) return;
+    if (!box) return;
     const near = box.scrollHeight - box.scrollTop - box.clientHeight < 50;
     const d = document.createElement('div');
-    d.textContent = '[' + (t || nowHms()) + '] ' + line;
-    if (/❌|异常|失败|错误/.test(line)) d.className = 'errline';
-    else if (/⚠️|⏳|被限速|超时/.test(line)) d.className = 'warnline';
+    d.textContent = '[' + stamp + '] ' + text;
     box.appendChild(d);
-    while (box.children.length > 300) box.removeChild(box.firstChild);
+    while (box.children.length > LOG_LINE_LIMIT) box.removeChild(box.firstChild);
     if (near) box.scrollTop = box.scrollHeight;
     updateTraysSummary();
 }
@@ -4012,16 +4434,22 @@ function sendChat() {
         if (/^www\./i.test(manualUrl)) manualUrl = 'https://' + manualUrl;
         else { toast('URL 需要以 http:// 或 https:// 开头'); return; }
     }
-    if (!text && !manualUrl) return;
+    if (!text && !manualUrl) {
+        if (imageHostPending()) toast('图片还在上传，请稍等一秒再发送', 3000);
+        return;
+    }
     const imageUrl = manualUrl || firstImageUrlInText(text);
     const composeMode = composeModeFromState(S.state);
     if (composeMode === 'action' && (imageUrl || (S.dmTarget && S.dmTarget.name))) {
-        toast('动作模式（演）只能发送房间公开文字，不能附带图片/链接或私聊');
+        toast('动作模式不能附带图片、链接或私聊');
         try { inp.focus(); } catch { /* 忽略 */ }
         return;
     }
+    // DRRR 本体要求「带附件时正文不能为空」：空正文 + url 会返回 “Message is empty!” 且不入房，
+    // 面板只贴图不打字时前端先补一个 "."（服务端 /api/send 也会兜底补，兼容旧面板或外部调用）。
+    const sendText = imageUrl && !text ? '.' : text;
     // mode：normal=大字普通消息；quiet=loudness=3 轻言轻语；action=服务端自动加 /me 前缀的公开动作消息。
-    const payload = { accountId: S.accountId, text, mode: composeMode };
+    const payload = { accountId: S.accountId, text: sendText, mode: composeMode };
     if (imageUrl) payload.url = imageUrl;
     // 私聊：胶囊只作为显示标识，不写入正文；发送时带上目标用户
     if (S.dmTarget && S.dmTarget.name) {
@@ -4035,6 +4463,335 @@ function sendChat() {
     SEND_QUEUE.items.push(payload);
     pumpSendQueue();
 }
+// ---------------- 图床上传（粘贴/拖拽/选文件 → 自动上传并填入 URL 栏） ----------------
+// 后端见 src/imagehost.js + /api/imagehost/*；前端只负责把图片变成 base64 交给后端，
+// 拿回直链后填进 #mediaUrl（发送链路完全不变，DRRR 一次只带一张图）。
+const ImageHostUI = {
+    status: null,          // /api/imagehost/status 的最新结果
+    queue: [],             // 待上传：{ id, file, name, thumbUrl, state, progress }
+    seq: 0
+};
+
+/**
+ * 本机面板没有该路由（纯文本 404）时，`post`/`apiGet` 只能报「响应不是 JSON（HTTP 404）」，
+ * 容易被误读成图床地址写错。实际情况几乎都是：前端已刷新、后端进程还是旧版本（没有 /api/imagehost/*）。
+ * 这里把这种错误改写成可执行的提示，图床相关的请求统一走这两个包装。
+ */
+function imageHostApiHint(j) {
+    if (!j || typeof j.error !== 'string') return j;
+    if (!/响应不是 JSON（HTTP 40[45]）/.test(j.error)) return j;
+    return { ...j, ok: false, backendStale: true, error: '请完全退出并重新启动客户端' };
+}
+
+async function imageHostGet(path) {
+    return imageHostApiHint(await apiGet(path));
+}
+
+async function imageHostPost(path, body) {
+    return imageHostApiHint(await post(path, body));
+}
+
+function imageHostUsable() {
+    return !!(ImageHostUI.status && ImageHostUI.status.enabled && ImageHostUI.status.usable);
+}
+
+/** 粘贴是否自动上传（配置里可关；状态没加载到时默认允许） */
+ImageHostUI.pasteEnabled = function () {
+    const ib = S.state && S.state.client && S.state.client.imageHost;
+    if (ib && ib.uploadOnPaste === false) return false;
+    return true;
+};
+
+async function refreshImageHostStatus(force) {
+    if (!force && ImageHostUI.status && Date.now() - ImageHostUI.status.at < 30000) return ImageHostUI.status;
+    const r = await imageHostGet('/api/imagehost/status');
+    if (r && r.ok) {
+        ImageHostUI.status = { ...r, at: Date.now() };
+        updateImageHostUI();
+    } else if (r && r.error) {
+        ImageHostUI.status = { ...r, enabled: false, usable: false, error: r.error, at: Date.now() };
+    }
+    return ImageHostUI.status;
+}
+
+function updateImageHostUI() {
+    const btn = $('btnImage');
+    if (!btn) return;
+    const usable = imageHostUsable();
+    btn.classList.toggle('configured', usable);
+    btn.title = usable
+        ? '上传图片'
+        : (ImageHostUI.status && ImageHostUI.status.enabled
+            ? '请到设置 → 图床 补全上传接口'
+            : '图床未启用');
+}
+
+/** 读文件为 base64 data URL */
+function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ''));
+        fr.onerror = () => reject(fr.error || new Error('读取文件失败'));
+        fr.readAsDataURL(file);
+    });
+}
+
+function shortUrl(u, n = 42) {
+    const s = String(u || '');
+    return s.length <= n ? s : s.slice(0, n - 1) + '…';
+}
+
+/** 把直链填进 URL 栏（展开媒体条 + 点亮 🔗 按钮） */
+function fillImageUrl(url, { expand = true, toastMsg = true } = {}) {
+    const inp = $('mediaUrl');
+    if (!inp) return;
+    if (expand) {
+        const bar = $('composerMedia'), mb = $('btnMedia');
+        if (bar) bar.style.display = 'flex';
+        if (mb) mb.classList.add('open');
+    }
+    inp.value = url;
+    updateMediaButton();
+    if (toastMsg) toast('图片已上传，链接已填入', 3600);
+}
+
+/** 在 URL 栏上方追加/更新上传进度气泡 */
+function imageQueueBubble() {
+    const bar = $('composerMedia');
+    if (!bar || !bar.parentNode) return null;
+    let box = $('imageQueue');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'imageQueue';
+        box.className = 'image-queue';
+        bar.parentNode.insertBefore(box, bar);
+    }
+    return box;
+}
+
+function renderImageQueue() {
+    const box = imageQueueBubble();
+    if (!box) return;
+    if (!ImageHostUI.queue.length) {
+        box.style.display = 'none';
+        box.innerHTML = '';
+        return;
+    }
+    box.style.display = 'flex';
+    box.innerHTML = ImageHostUI.queue.map(item => (
+        '<div class="iq-item">'
+        + (item.thumbUrl ? '<img src="' + esc(item.thumbUrl) + '" alt="">' : '<span class="iq-ph">🖼️</span>')
+        + '<div class="iq-meta"><div class="iq-name">' + esc(shortUrl(item.name || 'image', 26)) + '</div>'
+        + '<div class="iq-bar"><i style="width:' + (Number(item.progress) || 0) + '%"></i></div>'
+        + '<div class="iq-stat">' + esc(item.state || '准备中…') + '</div></div>'
+        + '</div>'
+    )).join('');
+}
+
+/** 上传一个文件；成功后填入 URL 栏 */
+async function uploadImageFile(file, { silent = false } = {}) {
+    if (!file) return { ok: false, error: '空文件' };
+    await refreshImageHostStatus();
+    if (!imageHostUsable()) {
+        const st = ImageHostUI.status || {};
+        const err = st.backendStale
+            ? st.error
+            : (st.enabled
+                ? '请到设置 → 图床 补全上传接口'
+                : '请到设置 → 图床 开启');
+        if (!silent) toast(err, 5200);
+        return { ok: false, error: err };
+    }
+    const maxBytes = Number(ImageHostUI.status.maxBytes) || 10 * 1024 * 1024;
+    if (file.size > maxBytes) {
+        const err = '图片超过 ' + (Math.round(maxBytes / 1024 / 102.4) / 10) + 'MB，请先压缩';
+        if (!silent) toast(err, 4200);
+        return { ok: false, error: err };
+    }
+    const id = ++ImageHostUI.seq;
+    const item = { id, name: file.name || ('image-' + id), state: '上传中…', progress: 15 };
+    try { item.thumbUrl = URL.createObjectURL(file); } catch { /* 忽略 */ }
+    // DRRR 一次只发一张图：队列只保留当前这张的进度
+    ImageHostUI.queue = [item];
+    renderImageQueue();
+    let r;
+    try {
+        const dataUrl = await fileToDataUrl(file);
+        item.progress = 45;
+        renderImageQueue();
+        r = await imageHostPost('/api/imagehost/upload', { dataUrl });
+    } catch (e) {
+        r = { ok: false, error: (e && e.message) || String(e) };
+    }
+    if (!r || !r.ok) {
+        const err = String((r && r.error) || '上传失败');
+        item.state = '失败：' + err;
+        item.progress = 100;
+        renderImageQueue();
+        if (!silent) toast('上传失败：' + err, 5000);
+        setTimeout(() => {
+            ImageHostUI.queue = ImageHostUI.queue.filter(x => x.id !== id);
+            renderImageQueue();
+        }, 6000);
+        return { ok: false, error: err };
+    }
+    item.state = '已上传';
+    item.progress = 100;
+    renderImageQueue();
+    fillImageUrl(r.url, { expand: true, toastMsg: !silent });
+    setTimeout(() => {
+        ImageHostUI.queue = ImageHostUI.queue.filter(x => x.id !== id);
+        renderImageQueue();
+    }, 3500);
+    return { ok: true, url: r.url };
+}
+
+/**
+ * 从剪贴板 HTML 里找出「原图链接」。
+ * 场景：别人在网页/别的图床上右键复制图片，剪贴板同时带 <img src> 和图片二进制。
+ * 这时应该直接用原链接，绝不能再上传一份到客户端图床（避免重复转存、占用配额）。
+ */
+function imageUrlFromClipboardHtml(html) {
+    const s = String(html || '');
+    if (!s) return '';
+    const re = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let m;
+    while ((m = re.exec(s))) {
+        let raw = String(m[1] || m[2] || m[3] || '').trim();
+        if (!raw) continue;
+        if (/^\/\//.test(raw)) raw = 'https:' + raw;
+        if (!/^https?:\/\//i.test(raw)) continue;   // data:/blob:/相对路径都跳过
+        if (!isImageUrl(raw)) continue;
+        return raw;
+    }
+    return '';
+}
+
+/** 拖拽链接时浏览器给的 text/uri-list（每行一个 URL，# 开头是注释） */
+function imageUrlFromUriList(text) {
+    const s = String(text || '');
+    if (!s) return '';
+    for (const line of s.split(/\r?\n/)) {
+        let raw = line.trim();
+        if (!raw || raw.startsWith('#')) continue;
+        if (raw.startsWith('//')) raw = 'https:' + raw;
+        if (!/^https?:\/\//i.test(raw)) continue;
+        if (isImageUrl(raw)) return raw;
+    }
+    return '';
+}
+
+/** 从 DataTransfer / 剪贴板里取图片文件 */
+function imageFilesFromDataTransfer(dt) {
+    const files = [];
+    if (!dt) return files;
+    if (dt.files && dt.files.length) {
+        for (const f of dt.files) if (f && /^image\//i.test(f.type || '') && f.size > 0) files.push(f);
+        if (files.length) return files;
+    }
+    if (dt.items && dt.items.length) {
+        for (const it of dt.items) {
+            if (it.kind === 'file' && /^image\//i.test(it.type || '')) {
+                const f = it.getAsFile();
+                if (f) files.push(f);
+            }
+        }
+    }
+    return files;
+}
+
+/** 多图只发第一张，其余提示忽略 */
+async function handleImageFiles(files) {
+    if (!files || !files.length) return;
+    if (composeModeFromState(S.state) === 'action') {
+        toast('动作模式不能附带图片', 3600);
+        return;
+    }
+    if (files.length > 1) toast('一次只能发一张图：已上传第 1 张，其余 ' + (files.length - 1) + ' 张忽略', 3600);
+    await uploadImageFile(files[0], { silent: false });
+}
+
+/** 发消息时若还在上传，给出提示 */
+function imageHostPending() {
+    return ImageHostUI.queue.some(x => x.state === '上传中…' || x.state === '准备中…');
+}
+
+function chooseImageFile() {
+    const input = $('imageFileInput');
+    if (input) input.click();
+}
+
+function bindImageHost() {
+    // 选文件按钮
+    const btn = $('btnImage');
+    if (btn) btn.onclick = chooseImageFile;
+    const input = $('imageFileInput');
+    if (input) {
+        input.onchange = () => {
+            const files = imageFilesFromDataTransfer({ files: Array.from(input.files || []) });
+            input.value = '';
+            handleImageFiles(files);
+        };
+    }
+    // 粘贴：只拦含图片的剪贴板内容，纯文本粘贴保持原样
+    const inp = $('msgInput');
+    if (inp) {
+        inp.addEventListener('paste', (ev) => {
+            if (!ImageHostUI.pasteEnabled()) return;
+            const cd = ev.clipboardData;
+            const files = imageFilesFromDataTransfer(cd);
+            if (!files.length) return;
+            // 剪贴板里带原图链接（从网页/别的图床复制的图片）→ 直接用原链接，
+            // 不再上传一份到客户端图床：避免重复转存、浪费 24 小时配额，也尊重原作者图床。
+            const remote = imageUrlFromClipboardHtml(cd.getData('text/html'));
+            ev.preventDefault();
+            if (remote) {
+                fillImageUrl(remote, { expand: true, toastMsg: false });
+                return;
+            }
+            handleImageFiles(files);
+        });
+    }
+    // 拖拽：拖进发言区任意位置
+    const composer = document.querySelector('.composer');
+    if (composer) {
+        let depth = 0;
+        const show = (on) => composer.classList.toggle('img-drop', on);
+        composer.addEventListener('dragenter', (ev) => {
+            if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types || []).includes('Files')) return;
+            ev.preventDefault();
+            depth++;
+            show(true);
+        });
+        composer.addEventListener('dragover', (ev) => {
+            if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types || []).includes('Files')) return;
+            ev.preventDefault();
+            try { ev.dataTransfer.dropEffect = 'copy'; } catch { /* 忽略 */ }
+        });
+        composer.addEventListener('dragleave', () => {
+            depth = Math.max(0, depth - 1);
+            if (!depth) show(false);
+        });
+        composer.addEventListener('drop', (ev) => {
+            depth = 0;
+            show(false);
+            const dt = ev.dataTransfer;
+            const files = imageFilesFromDataTransfer(dt);
+            if (!files.length) return;
+            ev.preventDefault();
+            // 从网页/别的图床把图片拖进来时，dataTransfer 同样带原图链接。
+            // 和粘贴一致：优先用原链接，不再转存到客户端图床。
+            const remote = imageUrlFromClipboardHtml(dt.getData('text/html')) || imageUrlFromUriList(dt.getData('text/uri-list'));
+            if (remote) {
+                fillImageUrl(remote, { expand: true, toastMsg: false });
+                return;
+            }
+            handleImageFiles(files);
+        });
+    }
+    refreshImageHostStatus();
+}
+
 function updateMediaButton() {
     const btn = $('btnMedia'), inp = $('mediaUrl');
     if (!btn) return;
@@ -4064,67 +4821,6 @@ function bindMediaBar() {
     }
     updateMediaButton();
 }
-async function exportLog() {
-    if (!S.accountId) { toast('还没有选择账号'); return; }
-    const id = S.accountId;
-    const r = await apiGet('/api/history/rooms?account=' + encodeURIComponent(id));
-    if (!r || !r.ok) { toast('读取房间记录列表失败：' + ((r && r.error) || '')); return; }
-    const rooms = Array.isArray(r.rooms) ? r.rooms : [];
-    if (!rooms.length) { toast('该账号还没有聊天记录可导出'); return; }
-    const dl = (key, fmt) => {
-        const a = document.createElement('a');
-        a.href = '/api/export?account=' + encodeURIComponent(id) + (key ? '&room=' + encodeURIComponent(key) : '') + '&format=' + encodeURIComponent(fmt);
-        a.download = '';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-    };
-    // 选择要导出的房间（可多选）+ 右下角选择导出格式
-    const body = document.createElement('div');
-    body.innerHTML = '<div class="hint" style="margin-bottom:8px">选择要导出的聊天记录房间（可多选），再点右下角的格式按钮：</div>' +
-        '<label class="export-all"><input type="checkbox" id="exportCheckAll" checked> 全选 / 取消全选（' + rooms.length + ' 个房间）</label>' +
-        '<div class="export-rooms" id="exportRooms">' +
-        rooms.map((rm, i) => {
-            const when = rm.updatedAt ? new Date(rm.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
-            const isCur = rm.key === r.activeRoom;
-            return '<label class="export-room">' +
-                '<input type="checkbox" class="export-room-chk" data-idx="' + i + '" checked>' +
-                '<span class="er-body"><span class="er-name">' + esc(rm.name || rm.id || rm.key) + (isCur ? ' <span class="badge-act">当前</span>' : '') + '</span>' +
-                '<span class="er-meta">' + esc(String(rm.count || 0)) + ' 条' + (when ? ' · 最近记录 ' + esc(when) : '') + '</span></span>' +
-            '</label>';
-        }).join('') +
-        '</div>' +
-        '<div class="export-format-hint">导出格式：「查看器格式 JSON」含头像颜色、名字、Tripcode、设备、时间，可由临时聊天记录查看器（🗒️）直接导入查看；「纯文本 TXT」为原来的文本日志格式。</div>' +
-        '<div class="export-actions">' +
-            '<button type="button" id="exportCancel">取消</button>' +
-            '<button type="button" id="exportTxt" title="原来的纯文本日志格式">纯文本 TXT</button>' +
-            '<button type="button" id="exportJson" class="primary" title="含头像颜色、名字、Tripcode、设备、时间，可导入临时聊天记录查看器">查看器格式 JSON</button>' +
-        '</div>';
-    openFormModal('⤓ 导出聊天记录', body);
-    const chkAll = body.querySelector('#exportCheckAll');
-    const roomChks = [...body.querySelectorAll('.export-room-chk')];
-    const syncAll = () => { if (chkAll) chkAll.checked = roomChks.length > 0 && roomChks.every(c => c.checked); };
-    if (chkAll) chkAll.onchange = () => { roomChks.forEach(c => { c.checked = chkAll.checked; }); };
-    roomChks.forEach(c => { c.onchange = syncAll; });
-    const selected = () => roomChks.filter(c => c.checked).map(c => rooms[Number(c.dataset.idx)]).filter(Boolean);
-    const cancel = body.querySelector('#exportCancel');
-    if (cancel) cancel.onclick = closeModal;
-    const doExport = (fmt) => {
-        const sel = selected();
-        if (!sel.length) { toast('请至少选择一个要导出的房间'); return; }
-        sel.forEach((rm, i) => {
-            setTimeout(() => {
-                dl(rm.key, fmt);
-                if (i === sel.length - 1) toast('已开始导出 ' + sel.length + ' 个房间（' + (fmt === 'json' ? '查看器格式 JSON' : '纯文本 TXT') + '；导出后仍继续记录）');
-            }, i * 400);
-        });
-        closeModal();
-    };
-    const bTxt = body.querySelector('#exportTxt'), bJson = body.querySelector('#exportJson');
-    if (bTxt) bTxt.onclick = () => doExport('txt');
-    if (bJson) bJson.onclick = () => doExport('json');
-}
-
 // ============================================================
 // 音乐同步听（npbar）
 // ============================================================
@@ -4167,6 +4863,7 @@ const NP_ROOM_LOCK_KEY = 'drrr-np-room-lock';
 let npRoomLockState;
 let npPolicyRev = 0;              // 锁定/解锁时递增，丢弃旧策略下挂起的探测与弹窗回调
 let npAudioIntentRev = 0;         // 每次装载/停止/发起播放时递增，旧 play() 回调不能覆盖新状态
+let npIdleExpanded = false;       // 空闲收起时由用户手动展开（本次页面会话有效，切歌后恢复自动策略）
 let npSwitchPrompt = null;        // 当前普通的“是否切换歌曲”询问；锁定时主动取消
 let npLockedRetryNeeded = false;  // 锁定房间的自动播放被拦截/失败：保持锁定，下一次点击优先重试它
 let npSyncListenKnown = true;      // 记住最近一次 state 的全局总闸；切账号 S.state 暂空时也不能误开
@@ -4431,7 +5128,14 @@ function npRenderRoomLockButton(locked) {
         const name = locked.roomName || locked.roomId;
         btn.disabled = false;
         // 固定短文案；完整房名与状态用自定义信息框，悬停/键盘聚焦可看，点击/触屏可固定打开。
-        btn.textContent = '🔒 已锁定';
+        const ico = btn.querySelector('.np-lock-ico');
+        const lbl = btn.querySelector('.np-lock-label');
+        if (ico && lbl) {
+            ico.textContent = '🔒';
+            lbl.textContent = ' 已锁定';
+        } else {
+            btn.textContent = '🔒 已锁定';
+        }
         btn.removeAttribute('title');
         btn.setAttribute('aria-haspopup', 'dialog');
         btn.setAttribute('aria-expanded', pop && !pop.hidden ? 'true' : 'false');
@@ -4441,7 +5145,14 @@ function npRenderRoomLockButton(locked) {
         const rid = npViewedRoomId();
         if (pop && !pop.hidden) npHideLockPopover(true);
         btn.disabled = !rid;
-        btn.textContent = '🔓 锁定当前房间';
+        const ico = btn.querySelector('.np-lock-ico');
+        const lbl = btn.querySelector('.np-lock-label');
+        if (ico && lbl) {
+            ico.textContent = '🔓';
+            lbl.textContent = ' 锁定当前房间';
+        } else {
+            btn.textContent = '🔓 锁定当前房间';
+        }
         btn.removeAttribute('aria-haspopup');
         btn.removeAttribute('aria-expanded');
         btn.title = rid ? '开启后只收听当前查看房间的音乐；即使切到别的房间也继续播放锁定房间，锁定期间的新歌会自动跟播。'
@@ -5178,14 +5889,44 @@ async function npSwitchToViewedSong() {
     npPlayViewedNow(cur);
     updateNpBar();
 }
+/**
+ * 同步听空闲态的轻量显示：
+ * - off：播放中/锁定（同步听开启时）/避让/异常等有信息量的状态，维持原完整控制条；
+ * - collapsed：无播放且无特殊状态时，收成一整行轻量条；全局同步听已关闭也走这里（显示“同步听已关闭”，点击可展开查看禁用控件）；
+ * - expanded：用户在同一次空闲期间手动点开，保留完整控件，定时刷新不再自动收回。
+ */
+function npSetIdleUi(mode, statusText, collapsedAction) {
+    const bar = $('npBar'), btn = $('npIdleToggle');
+    if (!bar || !btn) return;
+    const idle = mode === 'collapsed' || mode === 'expanded';
+    bar.classList.toggle('np-idle', idle);
+    bar.classList.toggle('np-idle-collapsed', mode === 'collapsed');
+    if (!idle) {
+        btn.hidden = true;
+        btn.setAttribute('aria-expanded', 'false');
+        return;
+    }
+    const status = statusText || '暂无播放';
+    const textEl = $('npIdleText');
+    if (textEl) textEl.textContent = status;
+    const collapsed = mode === 'collapsed';
+    btn.hidden = false;
+    btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    btn.setAttribute('aria-label', collapsed ? ('展开同步听控制（房间锁、音量；' + status + '）') : '收起同步听控制');
+    btn.title = collapsed ? ('展开同步听控制（房间锁、音量）· ' + status) : '收起同步听控制';
+    const action = $('npIdleAction');
+    if (action) action.textContent = collapsed ? (collapsedAction || '同步听') : '收起';
+}
 function updateNpBar() {
     const titleEl = $('npTitle'), playBtn = $('npPlay'), openEl = $('npOpen'), audio = $('npAudio');
     if (!titleEl || !playBtn || !audio) return;
+    npSetIdleUi('off');
     const acct = S.accountId || '';
     const viewed = viewedNpInfo();
     const locked = npRoomLockGet();
     npRenderRoomLockButton(locked);
     if (watchMusicSuppressed()) {
+        npIdleExpanded = false;
         // 一起看打开期间：无论当前查看哪个聊天房间、是否开启了音乐房间锁，全部房间音乐都暂停避让。
         // 保留 npRoomLockGet() 的锁定与 npSyncListenKnown；关闭一起看后由 syncWatchMusicHold 触发本函数恢复，
         // 恢复顺序仍遵循现有策略：有音乐房间锁时只恢复锁定房间，否则走普通同步听规则。
@@ -5216,6 +5957,11 @@ function updateNpBar() {
         return;
     }
     if (!syncListenEnabled()) {
+        // 全局同步听关闭时也收成和普通空闲一样的轻量条；点击可展开查看锁定/音量等禁用控件。
+        // 不在这里重置 npIdleExpanded，避免每秒刷新把用户手动展开的控件又收回去；
+        // 切换总开关（init 的 #m-sync-listen handler）和切账号/房间时才复位。
+        npSetIdleUi(npIdleExpanded ? 'expanded' : 'collapsed',
+            locked ? '同步听已关闭 · 保留锁定房间' : '同步听已关闭', '展开');
         npAudioIntentRev++;
         npUnlockHoldKey = '';
         setNpRoomNowUi(false);
@@ -5243,6 +5989,7 @@ function updateNpBar() {
         return;
     }
     if (locked) {
+        npIdleExpanded = false;
         const applied = npApplyLockedPlayback(locked, audio);
         // 房间可能在等待期间改名：用最新观测标签刷新按钮，但身份仍是 roomId。
         npRenderRoomLockButton(locked);
@@ -5363,6 +6110,7 @@ function updateNpBar() {
     // ---- 根据 npActive 渲染 npbar ----
     const info = npActiveInfo();
     if (!info) {
+        npSetIdleUi(npIdleExpanded ? 'expanded' : 'collapsed', '暂无播放');
         npAudioIntentRev++;
         setNpRoomNowUi(false);
         titleEl.textContent = '当前没有播放';
@@ -5383,11 +6131,17 @@ function updateNpBar() {
     playBtn.disabled = !info.url;
     const ended = npEnded(info, audio);
     if (ended) {
-        // 当前固定播放的歌已结束：npPlay 只负责当前音轨，切换当前房间的歌由旁边的独立「切换播放」按钮完成
+        // 当前固定播放的歌已结束：等同于普通空闲，默认收成轻量条并保留歌名（已结束）状态，
+        // 但允许像空闲态一样手动展开查看仍保留的控件；不重置 npIdleExpanded。
+        npSetIdleUi(npIdleExpanded ? 'expanded' : 'collapsed', info.title + '（已结束）');
+        // npPlay 只负责当前音轨，切换当前房间的歌由旁边的独立「切换播放」按钮完成
         playBtn.disabled = true;
         if (!audio.paused) { audio.pause(); npAudioIntentRev++; }
         npWantedPlay = false;
         setNpPlayButton('▶', '同步听');
+    } else {
+        // 真正进入下一首播放状态后，清掉上一次空闲/已结束期间的手动展开偏好；下一首结束再自动收起。
+        npIdleExpanded = false;
     }
     titleEl.textContent = info.title + (ended ? '（已结束）' : '');
     titleEl.title = info.title;
@@ -5442,6 +6196,13 @@ function applyNpVolume(v, persist) {
 }
 function bindNpBar() {
     const play = $('npPlay'), audio = $('npAudio'), vol = $('npVol');
+    const idleToggle = $('npIdleToggle');
+    if (idleToggle) idleToggle.onclick = () => {
+        const bar = $('npBar');
+        if (!bar || !bar.classList.contains('np-idle')) return;
+        npIdleExpanded = !npIdleExpanded;
+        updateNpBar();
+    };
     if (play) play.onclick = () => {
         if (!syncListenEnabled()) { toast('全局同步听已关闭，请在音乐抽屉里开启'); return; }
         const a = $('npAudio');
@@ -5697,10 +6458,12 @@ function runModalCleanup() {
 function closeModal() {
     const m = $('modalMask');
     if (m) m.classList.remove('open');
+    const modal = m && m.querySelector('.modal');
+    if (modal) modal.classList.remove('wide', 'room-preset-modal');
     runModalCleanup();
     closeCtxMenu();
 }
-function openFormModal(title, nodeOrHtml) {
+function openFormModal(title, nodeOrHtml, opts = {}) {
     runModalCleanup();
     $('mTitle').textContent = title || '';
     const b = $('mBody');
@@ -5709,6 +6472,11 @@ function openFormModal(title, nodeOrHtml) {
     b.style.fontFamily = 'inherit';
     if (typeof nodeOrHtml === 'string') b.innerHTML = nodeOrHtml;
     else if (nodeOrHtml) b.appendChild(nodeOrHtml);
+    const modal = $('modalMask') && $('modalMask').querySelector('.modal');
+    if (modal) {
+        modal.classList.toggle('wide', !!(opts && opts.wide));
+        modal.classList.toggle('room-preset-modal', !!(opts && opts.roomPreset));
+    }
     $('modalMask').classList.add('open');
 }
 function openTextModal(title, text) {
@@ -5719,6 +6487,8 @@ function openTextModal(title, text) {
     b.style.whiteSpace = 'pre-wrap';
     b.style.fontFamily = 'Consolas, "Microsoft YaHei", monospace';
     b.textContent = text || '';
+    const modal = $('modalMask') && $('modalMask').querySelector('.modal');
+    if (modal) modal.classList.remove('wide', 'room-preset-modal');
     $('modalMask').classList.add('open');
 }
 
@@ -7139,6 +7909,7 @@ function buildConfigHtml(st, isBot) {
         '</div>' +
         '<div class="hint">全局设置（所有账号共用，立即生效并写入 config.json）。引用格式为 DRRR Markdown：每行行首一个 <code>&gt;</code>，官方网页会显示为灰框。单击头像插入 @、双击头像进入私聊的行为不受影响。</div>';
     mods.push(cfgModule('chat', cfgModuleHead(num++, '聊天（全局）', 'chat'), chatQuoteBody));
+    mods.push(cfgModule('imagehost', cfgModuleHead(num++, '图床（全局）', 'imagehost'), buildImageHostSection(st)));
     if (isBot) {
         mods.push(cfgModule('ai', cfgModuleHead(num++, 'AI 配置', 'ai'), aiConfigBody));
         mods.push(cfgModule('bot', cfgModuleHead(num++, 'Bot 配置', 'bot'), buildBotConfigSection(st)));
@@ -7169,6 +7940,153 @@ function buildConfigHtml(st, isBot) {
             '<button id="cfgCloseBtn">关闭</button>' +
         '</div>' +
         '<div class="hint">保存后立即写入 config.json；修改用户名 / 头像 / 设备 / 语言 / Tripcode 会自动重新登录。</div>';
+}
+
+/** 图床配置节（全局 client.imageHost；自建上传接口，2o7 一日图床已在配置里填好示例） */
+function buildImageHostSection(st) {
+    const cfg = (st.client && st.client.imageHost && typeof st.client.imageHost === 'object') ? st.client.imageHost : {};
+    const custom = cfg.custom || {};
+    const headerKeys = Object.keys(custom.headers || {});
+    // 供应商相关文案只在这里做「展示层」判断；上传逻辑本身完全由配置驱动（见 src/imagehost.js）。
+    // 地址由后端 imageHostPublicView 补全，所以这里一定能拿到当前接口地址，不写死任何域名。
+    const currentUrl = String(custom.url || '');
+    const isDenpara = /\/api\/denpara\/v1\/upload$/i.test(currentUrl);
+    const host = (() => { try { return currentUrl ? new URL(currentUrl).host : ''; } catch { return ''; } })();
+    const hostLabel = cfg.enabled
+        ? (cfg.enabled && host
+            ? '已启用 · ' + (isDenpara ? 'Denpara 专用接口（2o7）' : host)
+            : '已启用 · 使用默认接口')
+        : '未启用';
+    return '<div class="hint">所有账号共用。把图片 <b>粘贴</b> 到发言框、<b>拖进来</b>或点 🖼️ 选图，会自动上传并填入 URL 栏。DRRR 一次只能带一张图。</div>' +
+        (isDenpara
+            ? '<div class="hint">使用 <b>2o7 图床</b>：支持 JPG / PNG / GIF / WebP，单张不超过 10 MB，<b>链接公开，24 小时后自动删除</b>。同一 IP 60 秒内最多上传 5 次。</div>'
+            : '<div class="hint">使用自建图床：格式、大小和有效期由图床决定，可在「高级」中修改上传参数。</div>') +
+        '<div class="hint">当前状态：<b id="cfgIbState">' + esc(hostLabel) + '</b></div>' +
+        '<div class="checks">' +
+            chkHtml('cfg-ib-enabled', '启用图床自动上传', cfg.enabled === true, '关闭后不会自动上传图片。') +
+            chkHtml('cfg-ib-paste', '粘贴图片时自动上传', cfg.uploadOnPaste !== false, '取消后只能点 🖼️ 选图上传。') +
+        '</div>' +
+        '<div class="cfg-mod-actions">' +
+            '<button type="button" class="primary" data-cfg-save="imagehost">💾 保存图床设置</button> ' +
+            '<button type="button" id="btnImageHostTest">🧪 测试上传</button>' +
+            '<span id="cfg-ib-test" class="hint" style="margin-left:6px"></span>' +
+        '</div>' +
+        '<details class="cfg-adv"><summary>高级：换一个上传接口 / 自定义字段</summary>' +
+        '<div class="hint">当前接口：<code>' + esc(currentUrl || '未设置') + '</code>。留空则使用默认接口。</div>' +
+        '<div class="field"><label>上传接口地址</label>' +
+            '<input type="text" id="cfg-ib-url" value="' + esc(custom.url || '') + '" placeholder="https://example.com/upload" spellcheck="false"></div>' +
+        '<div class="field row2">' +
+            '<div><label>请求方式</label><select id="cfg-ib-method">' +
+                optionsHtml([['multipart', 'multipart/form-data'], ['json', 'JSON base64'], ['binary', '原始二进制']], String(custom.method || 'multipart').toLowerCase()) +
+            '</select></div>' +
+            '<div><label>文件字段名</label><input type="text" id="cfg-ib-file-field" value="' + esc(custom.fileField || 'file') + '" placeholder="file"></div>' +
+        '</div>' +
+        '<div class="field row2">' +
+            '<div><label>大小上限 MB</label><input type="number" id="cfg-ib-max-mb" min="1" max="100" step="1" value="' + esc(String(Math.round((Number(cfg.maxBytes) || 10 * 1024 * 1024) / 1024 / 1024))) + '"></div>' +
+            '<div><label>响应取值路径，多个用 | 分隔</label><input type="text" id="cfg-ib-resp-path" value="' + esc(custom.respUrlPath || 'url') + '" placeholder="url 或 data.url 或 $..url"></div>' +
+        '</div>' +
+        '<div class="field"><label>附加表单字段<br><span class="hint">每行一个 名称=值，$ts 替换为时间戳。默认接口不需要。</span></label>' +
+            '<textarea id="cfg-ib-extra" rows="2" placeholder="留空即可">' + esc(Object.entries(custom.extraFields || {}).filter(([k]) => k !== 'directUrl').map(([k, v]) => k + '=' + v).join('\n')) + '</textarea></div>' +
+        '<div class="field"><label>请求头<br><span class="hint">每行一个 名称=值，只保存在本机。</span></label>' +
+            '<textarea id="cfg-ib-headers" rows="2" placeholder="留空即可">' + esc(headerKeys.map(k => k + '=').join('\n')) + '</textarea></div>' +
+        '<div class="field"><label>直链改写模板<br><span class="hint">图床返回的不是图片直链时使用，支持 {url} {hash} {ext} {path}</span></label>' +
+            '<input type="text" id="cfg-ib-url-template" value="' + esc((cfg.urlTemplate && cfg.urlTemplate.value) || '') + '" placeholder="https://cdn.example.com/{path}" spellcheck="false"></div>' +
+        '<div class="checks">' +
+            chkHtml('cfg-ib-allow-private', '允许上传到内网地址', custom.allowPrivate === true, '图床在局域网时再打开。') +
+        '</div>' +
+        '</details>';
+}
+
+/** 读取图床配置节 → 保存 payload */
+/**
+ * 绑定图床卡片上的「🧪 测试上传」。
+ * 保存后立即真实上传一张内置 48×48 PNG（不写缓存），并把结果写到按钮旁。
+ * 地址留空时自动用 Denpara 专用接口（免密钥），所以用户只需勾选「启用」。
+ */
+function bindConfigImageHost() {
+    const ibTest = $('btnImageHostTest');
+    if (!ibTest) return;
+    ibTest.onclick = async () => {
+        if (ibTest.disabled) return;
+        const out = $('cfg-ib-test');
+        const ib = collectImageHostPayload();
+        // 地址留空 = 用后端默认专用接口（normalizeImageHostRoot 兜底），不在前端写死
+        ib.enabled = true;
+        ibTest.disabled = true;
+        if (out) out.textContent = '保存并上传测试图…';
+        try {
+            const save = await imageHostPost('/api/client/config', { imageHost: ib });
+            if (!save || !save.ok) { if (out) out.textContent = '保存失败：' + ((save && save.error) || ''); return; }
+            await refreshState();
+            ImageHostUI.status = null;
+            const r = await imageHostPost('/api/imagehost/test', {});
+            if (r && r.ok) {
+                if (out) out.textContent = '✅ 上传成功：' + r.url;
+                toast('图床测试成功', 3200);
+                refreshImageHostStatus(true);
+            } else if (r && r.backendStale) {
+                // 关键区分：这不是图床的问题，是本机面板后端没加载 /api/imagehost/*（旧进程）
+                if (out) out.textContent = '❌ ' + r.error;
+                toast('请重启客户端', 6000);
+            } else {
+                if (out) out.textContent = '❌ 失败：' + ((r && r.error) || '未知错误');
+            }
+        } finally {
+            ibTest.disabled = false;
+        }
+    };
+}
+
+function collectImageHostPayload() {
+    const val = (id) => { const e = $(id); return e ? e.value : ''; };
+    const checked = (id) => { const e = $(id); return !!(e && e.checked); };
+    const parseLines = (text) => {
+        const out = {};
+        for (const line of String(text || '').split(/\r?\n/)) {
+            const s = line.trim();
+            if (!s) continue;
+            const i = s.indexOf('=');
+            if (i <= 0) continue;
+            const k = s.slice(0, i).trim();
+            const v = s.slice(i + 1).trim();
+            if (k) out[k] = v;
+        }
+        return out;
+    };
+    const extra = parseLines(val('cfg-ib-extra'));
+    // 请求头：已存在的键在文本框里只显示「名称=」（不回显值）。
+    //   - 值非空 → 设置/覆盖
+    //   - 值为空 → 保持原值不变
+    //   - 整行被删掉 → 删除该请求头（headersDelete）
+    const existingKeys = ((S.state && S.state.client && S.state.client.imageHost && S.state.client.imageHost.custom && S.state.client.imageHost.custom.headers) ? Object.keys(S.state.client.imageHost.custom.headers) : []);
+    const headerRows = parseLines(val('cfg-ib-headers'));
+    const headers = {};
+    const headersDelete = [];
+    for (const [k, v] of Object.entries(headerRows)) {
+        if (v !== '') headers[k] = v;
+    }
+    for (const k of existingKeys) {
+        const has = Object.prototype.hasOwnProperty.call(headerRows, k);
+        if (!has) headersDelete.push(k);
+    }
+    const maxMb = Number(val('cfg-ib-max-mb'));
+    const urlTemplate = val('cfg-ib-url-template').trim();
+    return {
+        enabled: checked('cfg-ib-enabled'),
+        uploadOnPaste: checked('cfg-ib-paste'),
+        maxBytes: (Number.isFinite(maxMb) && maxMb > 0 ? maxMb : 10) * 1024 * 1024,
+        custom: {
+            url: val('cfg-ib-url').trim(),
+            method: val('cfg-ib-method') === 'json' ? 'json' : (val('cfg-ib-method') === 'binary' ? 'binary' : 'multipart'),
+            fileField: val('cfg-ib-file-field').trim() || 'file',
+            respUrlPath: val('cfg-ib-resp-path').trim() || 'url',
+            extraFields: extra,
+            headers,
+            headersDelete,
+            allowPrivate: checked('cfg-ib-allow-private')
+        },
+        urlTemplate: { value: urlTemplate }
+    };
 }
 
 function renderNickCapsules() {
@@ -7306,11 +8224,13 @@ async function openConfig() {
     };
 
     // 保护白名单文本框（以 # 说明行开头，保存时解析为 whitelist）
-    const wl = $('cfgWhitelist');
-    if (wl) wl.value = combinedWhitelistToLines(st.whitelist);
+    const wl = $('cfgWhitelist');    if (wl) wl.value = combinedWhitelistToLines(st.whitelist);
 
     const ta = $('cfgBanlist');
     if (ta) ta.addEventListener('input', () => { S.banlistDirty = true; });
+
+    // 图床「测试上传」：用内置 48×48 PNG 真实上传一次（先保存当前表单再测）
+    bindConfigImageHost();
 
     // 模块折叠（点击模块名展开/收起）
     body.querySelectorAll('.cfg-mod-head').forEach(h => {
@@ -7740,6 +8660,25 @@ async function saveConfigModule(module, st, isBot) {
             toast(e.message);
             return;
         }
+    } else if (module === 'imagehost') {
+        const ib = collectImageHostPayload();
+        setBusy(true);
+        try {
+            const r = await post('/api/client/config', { imageHost: ib });
+            if (!r || !r.ok) { toast('图床设置保存失败：' + ((r && r.error) || '')); return; }
+            // 读回服务端规范化后的配置（地址兜底为专用接口），再回填状态与表单
+            await refreshState();
+            ImageHostUI.status = null;
+            await refreshImageHostStatus(true);
+            const sb = buildImageHostSection(st || {});
+            const box = document.querySelector('[data-cfg-body="imagehost"]');
+            if (box) box.innerHTML = sb;
+            bindConfigImageHost();
+            toast(ib.enabled ? '图床设置已保存' : '图床已关闭');
+        } finally {
+            setBusy(false);
+        }
+        return;
     } else if (module === 'lists') {
         setBusy(true);
         let err = '';
@@ -8475,6 +9414,430 @@ async function saveHostSettings(kind, rawValue) {
     }
 }
 
+// ============================================================
+// 房主：房间名 / 简介预设（独立宽弹窗；保存/应用/删除仅房主）
+// ============================================================
+let roomPresetUi = null;
+let roomPresetLoadSeq = 0;
+
+function roomPresetRoomKey(st) {
+    const r = st && st.room;
+    return r ? String(r.realId || r.id || '') : '';
+}
+function roomPresetHostState() {
+    const st = S.state;
+    if (!st || !st.room || !st.room.selfIsHost) return null;
+    const mode = normMode(st.mode);
+    if (mode === 'offline' || mode === 'full') return null;
+    return st;
+}
+function roomPresetTimeText(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    try {
+        return new Date(n).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+    } catch { return ''; }
+}
+function roomPresetPreview(text, max) {
+    const t = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    const n = max || 80;
+    return t.length > n ? t.slice(0, n - 1) + '…' : t;
+}
+function roomPresetCurrentHtml(st) {
+    if (!st || !st.room) return '';
+    const r = st.room;
+    const acct = st.label || (st.account && st.account.name) || (st.profile && st.profile.name) || '当前账号';
+    const desc = String(r.description || '');
+    return '<div class="rp-current-head"><span class="rp-pill">👑 当前房主</span>' +
+        '<b class="rp-current-name">' + esc(r.name || r.id || '未命名房间') + '</b>' +
+        '<span class="rp-current-acct">账号：' + esc(acct) + '</span></div>' +
+        '<div class="rp-current-desc' + (desc ? '' : ' empty') + '">' + esc(desc || '（当前房间没有简介）') + '</div>';
+}
+function buildRoomPresetModalHtml() {
+    return '<div class="rp-modal">' +
+        '<div class="rp-current" id="rp-current"></div>' +
+        '<div class="rp-status" id="rp-status" role="status" aria-live="polite"></div>' +
+        '<div class="rp-cols">' +
+            '<section class="rp-pane rp-editor" aria-label="保存预设">' +
+                '<div class="rp-pane-head"><div class="rp-pane-title">添加 / 保存预设</div><div class="hint">新名称会添加新预设，同名会覆盖保存。</div></div>' +
+                '<div class="field"><label for="rp-preset-name">预设名称（最多 60 字符）</label><input type="text" id="rp-preset-name" maxlength="60" autocomplete="off" placeholder="例如：周末闲聊"></div>' +
+                '<div class="field"><label for="rp-room-name">房间名（最多 20 字符）</label><input type="text" id="rp-room-name" maxlength="20" autocomplete="off" placeholder="房间名"></div>' +
+                '<div class="field"><label for="rp-room-desc">房间简介（最多 1000 字符，可留空）</label><textarea id="rp-room-desc" rows="5" maxlength="1000" placeholder="房间简介，可留空"></textarea></div>' +
+                '<div class="rp-count" id="rp-count"></div>' +
+                '<div class="rp-actions"><button type="button" id="rp-fill-current" title="把当前房间的房名和简介填入表单，不改预设名称">读取当前房间</button><button type="button" id="rp-save" class="primary">保存为预设</button></div>' +
+                '<div class="hint rp-tip">编辑已有预设可先点右侧「编辑」。修改预设名称后保存会新增一条，不会改动原预设。</div>' +
+            '</section>' +
+            '<section class="rp-pane rp-saved" aria-label="已保存的预设">' +
+                '<div class="rp-pane-head rp-list-head"><div class="rp-pane-title">已保存的预设</div><span class="rp-count" id="rp-list-count"></span></div>' +
+                '<div class="rp-list" id="rp-list"></div>' +
+            '</section>' +
+        '</div>' +
+    '</div>';
+}
+function fillRoomPresetForm(name, roomName, description) {
+    const n = $('rp-preset-name'), r = $('rp-room-name'), d = $('rp-room-desc');
+    if (n) n.value = name == null ? '' : String(name);
+    if (r) r.value = roomName == null ? '' : String(roomName);
+    if (d) d.value = description == null ? '' : String(description);
+    updateRoomPresetCount();
+}
+function updateRoomPresetCount() {
+    const count = $('rp-count');
+    if (!count) return;
+    const r = $('rp-room-name'), d = $('rp-room-desc');
+    const rn = r ? r.value.length : 0;
+    const dn = d ? d.value.length : 0;
+    count.textContent = '房间名 ' + rn + ' / 20 · 简介 ' + dn + ' / 1000';
+}
+function roomPresetMatchSig(st) {
+    if (!st || !st.room) return null;
+    return String(st.room.name || '') + '\u0000' + String(st.room.description || '');
+}
+function setRoomPresetStatus(ui, text, kind) {
+    if (roomPresetUi !== ui) return;
+    const el = $('rp-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'rp-status' + (text ? ' on ' + (kind || 'info') : '');
+}
+function updateRoomPresetControls(ui) {
+    if (roomPresetUi !== ui) return;
+    const busy = !!ui.busy;
+    ['rp-fill-current', 'rp-preset-name', 'rp-room-name', 'rp-room-desc'].forEach(id => { const el = $(id); if (el) el.disabled = busy; });
+    const saveBtn = $('rp-save');
+    if (saveBtn) saveBtn.disabled = busy || !!ui.listLoading;
+}
+function setRoomPresetBusy(ui, action, id) {
+    ui.busy = !!action;
+    ui.busyAction = action || '';
+    ui.busyId = id || '';
+    if (roomPresetUi !== ui) return;
+    updateRoomPresetControls(ui);
+    renderRoomPresetList(ui);
+}
+function renderRoomPresetList(ui) {
+    if (roomPresetUi !== ui) return;
+    const box = $('rp-list');
+    if (!box) return;
+    const count = $('rp-list-count');
+    if (count) count.textContent = ui.listLoading ? '加载中…' : (ui.listError ? '' : (ui.presets.length ? ui.presets.length + ' 个' : ''));
+    if (ui.listLoading) {
+        ui.matchSig = null;
+        box.innerHTML = '<div class="rp-empty"><div class="rp-empty-title">正在加载预设…</div></div>';
+        return;
+    }
+    if (ui.listError) {
+        ui.matchSig = null;
+        box.innerHTML = '<div class="rp-empty rp-error"><div class="rp-empty-title">加载预设失败</div><div class="hint">' + esc(ui.listError) + '</div>' +
+            '<button type="button" class="rp-retry" data-rp-action="retry">重试</button></div>';
+        return;
+    }
+    const st = (S.state && S.accountId === ui.accountId) ? S.state : null;
+    ui.matchSig = roomPresetMatchSig(st);
+    if (!ui.presets.length) {
+        box.innerHTML = '<div class="rp-empty"><div class="rp-empty-title">还没有房间预设</div>' +
+            '<div class="hint">在左侧填好预设名称、房名和简介，点「保存为预设」后就能在这里一键应用。</div></div>';
+        return;
+    }
+    const curName = st && st.room ? String(st.room.name || '') : null;
+    const curDesc = st && st.room ? String(st.room.description || '') : null;
+    box.innerHTML = ui.presets.map(p => {
+        const id = String((p && p.id) || '');
+        const pname = String((p && p.name) || '');
+        const pRoom = String((p && p.roomName) || '');
+        const pDesc = String((p && p.description) || '');
+        const same = curName !== null && curName === pRoom && curDesc === pDesc;
+        const isApplying = ui.busyAction === 'apply' && ui.busyId === id;
+        const isDeleting = ui.busyAction === 'delete' && ui.busyId === id;
+        const when = roomPresetTimeText(p && (p.updatedAt || p.createdAt));
+        const dis = ui.busy ? ' disabled' : '';
+        const applyDis = (ui.busy || same) ? ' disabled' : '';
+        const applyTitle = same ? '当前房间已与此预设一致' : '把此预设的房名和简介应用到当前房间';
+        return '<div class="rp-row' + (same ? ' is-current' : '') + '" data-rp-id="' + esc(id) + '">' +
+            '<div class="rp-row-head"><div class="rp-row-name" title="' + esc(pname) + '">' + esc(pname) + '</div>' +
+                (same ? '<span class="rp-pill rp-pill-current">当前使用中</span>' : '') + '</div>' +
+            '<div class="rp-row-room"><span class="rp-row-label">房名</span><span class="rp-row-roomname">' + esc(pRoom) + '</span></div>' +
+            '<div class="rp-row-desc' + (pDesc ? '' : ' empty') + '" title="' + esc(pDesc || '无简介') + '">' + esc(pDesc || '（无简介）') + '</div>' +
+            '<div class="rp-row-foot"><span class="rp-row-meta">' + (when ? '更新于 ' + esc(when) : '') + '</span><div class="rp-row-ops">' +
+                '<button type="button" class="primary rp-apply" data-rp-action="apply"' + applyDis + ' title="' + applyTitle + '">' + (isApplying ? '应用中…' : (same ? '已应用' : '应用')) + '</button>' +
+                '<button type="button" class="rp-edit" data-rp-action="edit"' + dis + ' title="载入到左侧表单编辑">编辑</button>' +
+                '<button type="button" class="rp-del" data-rp-action="delete"' + dis + ' title="只删除预设，不修改当前房间">' + (isDeleting ? '删除中…' : '删除') + '</button>' +
+            '</div></div></div>';
+    }).join('');
+}
+async function loadRoomPresets(ui) {
+    if (roomPresetUi !== ui) return;
+    const seq = ++roomPresetLoadSeq;
+    ui.listLoading = true;
+    ui.listError = '';
+    updateRoomPresetControls(ui);
+    renderRoomPresetList(ui);
+    const r = await apiGet('/api/room/presets?account=' + encodeURIComponent(ui.accountId));
+    if (roomPresetUi !== ui || seq !== roomPresetLoadSeq) return;
+    ui.listLoading = false;
+    if (r && r.ok) {
+        ui.presets = Array.isArray(r.presets) ? r.presets : [];
+        ui.listError = '';
+    } else {
+        ui.listError = (r && r.error) || '未知错误';
+    }
+    updateRoomPresetControls(ui);
+    renderRoomPresetList(ui);
+}
+function bindRoomPresetModal(ui) {
+    const nameEl = $('rp-preset-name'), roomNameEl = $('rp-room-name'), descEl = $('rp-room-desc');
+    [nameEl, roomNameEl, descEl].forEach(el => { if (el) el.addEventListener('input', updateRoomPresetCount); });
+    const enterSave = (ev) => {
+        if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault();
+            saveRoomPresetFromModal(ui);
+        }
+    };
+    if (nameEl) nameEl.addEventListener('keydown', enterSave);
+    if (roomNameEl) roomNameEl.addEventListener('keydown', enterSave);
+    if (descEl) descEl.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing) {
+            ev.preventDefault();
+            saveRoomPresetFromModal(ui);
+        }
+    });
+    const fillBtn = $('rp-fill-current');
+    if (fillBtn) fillBtn.onclick = () => {
+        if (roomPresetUi !== ui || ui.busy) return;
+        const st = roomPresetHostState();
+        if (!st) { toast('只有当前房间的房主可以读取房间信息'); return; }
+        if (roomNameEl) roomNameEl.value = st.room.name || '';
+        if (descEl) descEl.value = st.room.description || '';
+        updateRoomPresetCount();
+        setRoomPresetStatus(ui, '已读取当前房间的房名和简介（预设名称保留）', 'info');
+    };
+    const saveBtn = $('rp-save');
+    if (saveBtn) saveBtn.onclick = () => { saveRoomPresetFromModal(ui); };
+    const list = $('rp-list');
+    if (list) list.onclick = (ev) => {
+        if (roomPresetUi !== ui) return;
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-rp-action]') : null;
+        if (!btn) return;
+        const action = btn.getAttribute('data-rp-action');
+        if (action === 'retry') { loadRoomPresets(ui); return; }
+        const row = btn.closest('.rp-row');
+        const id = row ? row.getAttribute('data-rp-id') : '';
+        if (action === 'apply') applyRoomPresetFromModal(ui, id);
+        else if (action === 'edit') editRoomPresetInForm(ui, id);
+        else if (action === 'delete') deleteRoomPresetFromModal(ui, id);
+    };
+}
+function openRoomPresetsModal() {
+    const st = roomPresetHostState();
+    if (!st) { toast('只有当前房间的房主可以使用房间预设'); return; }
+    const ui = {
+        accountId: S.accountId,
+        roomKey: roomPresetRoomKey(st),
+        presets: [],
+        busy: false,
+        busyAction: '',
+        busyId: '',
+        confirmBusy: false,
+        listLoading: true,
+        listError: '',
+        matchSig: null
+    };
+    roomPresetLoadSeq++;
+    openFormModal('📋 房间预设', buildRoomPresetModalHtml(), { wide: true, roomPreset: true });
+    roomPresetUi = ui;
+    S.modalCleanup = () => {
+        if (roomPresetUi === ui) roomPresetUi = null;
+        roomPresetLoadSeq++;
+    };
+    const cur = $('rp-current');
+    if (cur) cur.innerHTML = roomPresetCurrentHtml(st);
+    fillRoomPresetForm('', st.room.name || '', st.room.description || '');
+    bindRoomPresetModal(ui);
+    loadRoomPresets(ui);
+}
+function syncRoomPresetUi(st) {
+    const ui = roomPresetUi;
+    if (!ui) return;
+    const mode = st ? normMode(st.mode) : '';
+    const hostOk = !!(st && st.id === ui.accountId && roomPresetRoomKey(st) === ui.roomKey &&
+        st.room && st.room.selfIsHost && mode !== 'offline' && mode !== 'full');
+    if (!hostOk) {
+        closeModal();
+        toast('已不再是该房间的房主或房间已切换，房间预设已关闭');
+        return;
+    }
+    const cur = $('rp-current');
+    if (cur) cur.innerHTML = roomPresetCurrentHtml(st);
+    if (!ui.busy && !ui.listLoading && !ui.listError && ui.matchSig !== roomPresetMatchSig(st)) renderRoomPresetList(ui);
+}
+function readRoomPresetForm() {
+    const nameEl = $('rp-preset-name'), roomEl = $('rp-room-name'), descEl = $('rp-room-desc');
+    if (!nameEl || !roomEl || !descEl) return { error: '表单不可用，请关闭后重试' };
+    const name = nameEl.value.trim();
+    if (!name) return { error: '请填写预设名称', field: nameEl };
+    if (name.length > 60) return { error: '预设名称不能超过 60 个字符', field: nameEl };
+    const roomName = roomEl.value.trim();
+    if (!roomName) return { error: '房间名不能为空', field: roomEl };
+    if (roomName.length > 20) return { error: '房间名不能超过 20 个字符', field: roomEl };
+    const description = descEl.value.replace(/\r\n?/g, '\n').trim();
+    if (description.length > 1000) return { error: '房间简介不能超过 1000 个字符', field: descEl };
+    return { value: { name, roomName, description } };
+}
+async function roomPresetConfirm(ui, message, opts) {
+    if (roomPresetUi !== ui || ui.busy || ui.confirmBusy) return false;
+    ui.confirmBusy = true;
+    try {
+        return await uiConfirm(message, opts || {});
+    } finally {
+        ui.confirmBusy = false;
+    }
+}
+function editRoomPresetInForm(ui, id) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    const item = ui.presets.find(p => p && p.id === id);
+    if (!item) return;
+    fillRoomPresetForm(item.name, item.roomName, item.description);
+    setRoomPresetStatus(ui, '已载入预设「' + item.name + '」，可修改后保存覆盖。', 'info');
+    const nameEl = $('rp-preset-name');
+    if (nameEl) {
+        try { nameEl.focus(); nameEl.scrollIntoView({ block: 'nearest' }); } catch { /* 忽略 */ }
+    }
+}
+async function saveRoomPresetFromModal(ui) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    if (ui.listLoading) {
+        setRoomPresetStatus(ui, '正在加载预设列表，请稍候…', 'info');
+        return;
+    }
+    const draft = readRoomPresetForm();
+    if (draft.error) {
+        setRoomPresetStatus(ui, draft.error, 'error');
+        toast(draft.error);
+        if (draft.field) { try { draft.field.focus(); } catch { /* 忽略 */ } }
+        return;
+    }
+    const existing = ui.presets.find(p => p && p.name === draft.value.name);
+    if (existing) {
+        const ok = await roomPresetConfirm(ui, '已存在同名预设「' + existing.name + '」。\n保存会用当前填写的内容覆盖它（不会修改当前房间）。', { title: '覆盖保存预设', okText: '覆盖保存' });
+        if (!ok || roomPresetUi !== ui || ui.busy) return;
+    }
+    setRoomPresetBusy(ui, 'save', '');
+    setRoomPresetStatus(ui, '正在保存预设…', 'info');
+    const r = await post('/api/room/presets', { action: 'save', accountId: ui.accountId, ...draft.value });
+    if (roomPresetUi === ui && r && r.ok) {
+        ui.presets = Array.isArray(r.presets) ? r.presets : ui.presets;
+        ui.listLoading = false;
+        ui.listError = '';
+        roomPresetLoadSeq++;
+    }
+    setRoomPresetBusy(ui, '', '');
+    if (!r || !r.ok) {
+        const msg = (r && r.error) || '未知错误';
+        setRoomPresetStatus(ui, '保存预设失败：' + msg, 'error');
+        toast('保存预设失败：' + msg);
+        return;
+    }
+    const savedName = (r.preset && r.preset.name) || draft.value.name;
+    if (roomPresetUi === ui) {
+        fillRoomPresetForm(draft.value.name, draft.value.roomName, draft.value.description);
+        setRoomPresetStatus(ui, (r.created === false ? '已更新预设「' : '已保存预设「') + savedName + '」', 'ok');
+    }
+    toast(r.created === false ? '已覆盖保存预设「' + savedName + '」' : '已保存房间预设「' + savedName + '」');
+}
+async function applyRoomPresetFromModal(ui, id) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    const item = ui.presets.find(p => p && p.id === id);
+    if (!item) return;
+    const st = roomPresetHostState();
+    if (!st) {
+        setRoomPresetStatus(ui, '只有当前房间的房主可以应用预设', 'error');
+        toast('只有当前房间的房主可以应用预设');
+        return;
+    }
+    const oldName = String(st.room.name || '');
+    const oldDesc = String(st.room.description || '');
+    if (oldName === item.roomName && oldDesc === item.description) {
+        toast('当前房间已与预设「' + item.name + '」一致');
+        return;
+    }
+    const lines = [];
+    if (oldName !== item.roomName) lines.push('房名：' + (oldName || '（空）') + ' → ' + item.roomName);
+    if (oldDesc !== item.description) {
+        const from = oldDesc ? '当前 ' + oldDesc.length + ' 字' : '当前无简介';
+        const to = item.description ? '「' + roomPresetPreview(item.description, 80) + '」（' + item.description.length + ' 字）' : '（清空）';
+        lines.push('简介：' + from + ' → ' + to);
+    }
+    const ok = await roomPresetConfirm(ui,
+        '确定把预设「' + item.name + '」应用到当前房间吗？\n\n' + lines.join('\n') +
+        '\n\n会直接修改当前房间；两项内容依次保存，遇官方限速或网络抖动时可能需要等待。',
+        { title: '应用房间预设', okText: '应用' });
+    if (!ok || roomPresetUi !== ui || ui.busy) return;
+    if (!roomPresetHostState()) {
+        setRoomPresetStatus(ui, '只有当前房间的房主可以应用预设', 'error');
+        toast('只有当前房间的房主可以应用预设');
+        return;
+    }
+    setRoomPresetBusy(ui, 'apply', item.id);
+    setRoomPresetStatus(ui, '正在应用预设「' + item.name + '」，请稍候…（遇官方限速会自动等待重试）', 'info');
+    const r = await post('/api/room/presets', { action: 'apply', accountId: ui.accountId, id: item.id });
+    const okRes = !!(r && r.ok);
+    if (okRes && S.state && S.accountId === ui.accountId && S.state.room && roomPresetRoomKey(S.state) === ui.roomKey) {
+        S.state.room.name = item.roomName;
+        S.state.room.description = item.description;
+        if (!S.hostEditing) {
+            renderTopRoom(S.state);
+            renderRoomInfo(S.state);
+            renderHostOptions(S.state);
+        }
+    }
+    setRoomPresetBusy(ui, '', '');
+    if (okRes) {
+        if (roomPresetUi === ui) {
+            if (S.state) syncRoomPresetUi(S.state);
+            if (roomPresetUi === ui) {
+                fillRoomPresetForm(item.name, item.roomName, item.description);
+                setRoomPresetStatus(ui, '已应用预设「' + item.name + '」', 'ok');
+            }
+        }
+        toast('已应用房间预设「' + item.name + '」');
+        setTimeout(refreshState, 1500);
+        setTimeout(refreshState, 5000);
+        return;
+    }
+    const msg = (r && r.error) || '未知错误';
+    setRoomPresetStatus(ui, '应用预设失败：' + msg, 'error');
+    toast('应用预设失败：' + msg);
+    // 两项依次提交，可能只成功了一项：立即拉取权威状态，避免界面停留在半应用状态。
+    refreshState();
+}
+async function deleteRoomPresetFromModal(ui, id) {
+    if (roomPresetUi !== ui || ui.busy) return;
+    const item = ui.presets.find(p => p && p.id === id);
+    if (!item) return;
+    const ok = await roomPresetConfirm(ui, '确定删除预设「' + item.name + '」吗？\n\n只会删除这条预设，不会修改当前房间。', { title: '删除房间预设', okText: '删除', danger: true });
+    if (!ok || roomPresetUi !== ui || ui.busy) return;
+    setRoomPresetBusy(ui, 'delete', item.id);
+    setRoomPresetStatus(ui, '正在删除预设「' + item.name + '」…', 'info');
+    const r = await post('/api/room/presets', { action: 'delete', accountId: ui.accountId, id: item.id });
+    if (roomPresetUi === ui && r && r.ok) {
+        ui.presets = Array.isArray(r.presets) ? r.presets : ui.presets.filter(p => p && p.id !== item.id);
+        roomPresetLoadSeq++;
+    }
+    setRoomPresetBusy(ui, '', '');
+    if (!r || !r.ok) {
+        const msg = (r && r.error) || '未知错误';
+        setRoomPresetStatus(ui, '删除预设失败：' + msg, 'error');
+        toast('删除预设失败：' + msg);
+        return;
+    }
+    if (roomPresetUi === ui) {
+        const nameEl = $('rp-preset-name');
+        if (nameEl && nameEl.value.trim() === item.name) nameEl.value = '';
+        setRoomPresetStatus(ui, '已删除预设「' + item.name + '」', 'ok');
+    }
+    toast('已删除房间预设「' + item.name + '」');
+}
+
 async function init() {
     // 先注册客户端 data/fonts 中的导入字体（旧 IndexedDB 字体会自动迁移），再应用已保存的字体设置
     await loadImportedFonts();
@@ -8624,6 +9987,7 @@ async function init() {
             return;
         }
         if (S.state) S.state.client = { ...(S.state.client || {}), syncListen: on };
+        npIdleExpanded = false;
         updateNpBar();
         toast(on ? '已开启全局同步听' : '已关闭全局同步听（所有房间）');
         refreshState();
@@ -8633,7 +9997,6 @@ async function init() {
     });
     if ($('btnLounge')) $('btnLounge').onclick = openLoungeModal;
     if ($('btnLoungeCreate')) $('btnLoungeCreate').onclick = openCreateRoomModal;
-    if ($('btnExport')) $('btnExport').onclick = exportLog;
 
     // 聊天
     if ($('dmChipClear')) $('dmChipClear').onclick = clearDmTarget;
@@ -8655,6 +10018,7 @@ async function init() {
     }
     if ($('btnSend')) $('btnSend').onclick = sendChat;
     if ($('msgInput')) bindMentionPopup();
+    if ($('btnImage') || $('msgInput')) bindImageHost();
     preloadSfx();
 
     // 右侧 bot 控制
@@ -8702,6 +10066,13 @@ async function init() {
     if ($('roomInfo')) {
         $('roomInfo').addEventListener('dblclick', hostEditDblclick);
         $('roomInfo').addEventListener('click', (ev) => {
+            const presetBtn = ev.target && ev.target.closest ? ev.target.closest('#btnRoomPresets') : null;
+            if (presetBtn) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                openRoomPresetsModal();
+                return;
+            }
             const btn = ev.target && ev.target.closest ? ev.target.closest('[data-copy-room-id]') : null;
             if (!btn) return;
             ev.preventDefault();

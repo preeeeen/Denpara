@@ -23,6 +23,7 @@
 | [`features/ai-chat.md`](features/ai-chat.md) | AI 触发/回复/多 AI/提示词/发送 |
 | [`features/accounts-runtime.md`](features/accounts-runtime.md) | 账号生命周期/登录/进房/轮询/Socket/聊天记录/导出/快照 |
 | [`features/room-metadata-sync.md`](features/room-metadata-sync.md) | 房主改房名/简介/人数后的即时同步与轮询竞态 |
+| [`features/room-presets.md`](features/room-presets.md) | 房主房间名/简介预设：侧栏入口、独立加宽弹窗、`/api/room/presets` 与 `data/room-presets.json` |
 | [`features/music.md`](features/music.md) | 点歌/搜索/播放兜底/FM/专辑/音乐数据/同步听面板 |
 | [`features/schedules-guards-lists.md`](features/schedules-guards-lists.md) | 定时播报/欢迎送别插嘴/安保/主人/白名单/封禁 |
 | [`features/bot-commands.md`](features/bot-commands.md) | Bot 自定义指令触发词、20 条成功回复（点歌默认留白）、22 条逐指令失败回复开关（默认关闭留白）、独立指令白名单、独立 Bot 预设 |
@@ -31,6 +32,7 @@
 | [`features/server-api.md`](features/server-api.md) | `/api/*` 路由/SSE/静态资源/面板请求契约 |
 | [`features/updater.md`](features/updater.md) | 检查更新/下载安装/敏感信息复制/自动重启 |
 | [`features/frontend-panel.md`](features/frontend-panel.md) | `app.js`/`index.html`/`style.css` 面板交互与状态 |
+| [`features/skin-packs.md`](features/skin-packs.md) | 皮肤包（`src/skins/` 内置 + `data/skins/` 用户文件夹/zip 自动发现、`/api/skins`、动态主题） |
 | [`features/lanshare.md`](features/lanshare.md) | 局域网分享模块（独立内网端口/可选密码/白名单脱敏/`/api/lanshare`/皮肤弹层入口） |
 | [`features/watch-together.md`](features/watch-together.md) | **一起看视频模块导航（先读）**：组成、接线、跨模块不变量、该选哪张小卡 |
 | [`features/watch-sync-server.md`](features/watch-sync-server.md) | 一起看同步服务：独立进程、房间/成员/房主、控制权、SSE、限流配额、快照 |
@@ -43,7 +45,7 @@
 | [`how-to/with-ai-session.md`](how-to/with-ai-session.md) | 怎么给其他 AI 会话下任务最省 token |
 | [`how-to/testing.md`](how-to/testing.md) | 无真实数据的安全测试方法 |
 | [`how-to/release.md`](how-to/release.md) | 版本号、更新分支、Release、脱敏打包通用清单 |
-| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.2.1 / 1.2.0 / 1.1.7 / 1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
+| [`history/CHANGELOG.md`](history/CHANGELOG.md) | 更新记录（1.2.3 / 1.2.2 / 1.2.1 / 1.2.0 / 1.1.7 / 1.1.6 / 1.1.5 / 1.1.4 / 1.1.3 / 1.1.2 / 1.1.1 / 1.1.0） |
 | `tools/refresh-symbol-map.js` | 自动生成 `SYMBOL_MAP.md` 的小工具（无依赖，Node 直接跑；识别顶层与 UMD/IIFE 包装模块内函数和 `prototype` 方法） |
 
 ## 维护规则

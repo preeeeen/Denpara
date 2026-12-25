@@ -979,6 +979,15 @@ class DrrrClient {
             if (native && native.kind !== 'roll' && native.kind !== 'share') {
                 return { confirmed: true, accepted: true, attempts: attempt, requestId, native: native.kind };
             }
+            // 普通发言成功时 DRRR 返回 2xx 空响应（或 JSON 回执）；非空纯文本 / JSON error 是服务器的拒绝文案
+            // （例如带附件但正文为空 → “Message is empty!”）。不能当成功反复重发并把“只有本地乐观气泡”留给用户。
+            const serverError = (data && typeof data === 'object' && typeof data.error === 'string') ? data.error.trim() : '';
+            if (!native && (feedback || serverError)) {
+                if (await this._waitForSent(params, before, 800)) {
+                    return { confirmed: true, attempts: attempt, requestId, feedback: feedback || serverError };
+                }
+                throw new DrrrError(`发言被服务器拒绝：${String(feedback || serverError).slice(0, 160)}`, 'SEND_REJECTED');
+            }
 
             // 2xx：服务器接受了；等房间回显确认真的上了墙
             accepted = true;

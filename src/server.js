@@ -17,8 +17,69 @@ const { loadJSONFile, saveJSONFile } = require('./store');
 const { Updater } = require('./updater');
 const { LanShareServer, hashPassword } = require('./lanshare');
 const { WatchBridge } = require('./watch');
+const { ImageHost, imageHostPublicView, normalizeImageHostConfig, normalizeImageHostRoot } = require('./imagehost');
+const { SkinStore } = require('./skins');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
+
+/**
+ * 合并图床配置（_applySave 用）：
+ * - 未出现的字段保持原值（局部保存不会清掉其他字段）；
+ * - 字符串字段只接受字符串；headers / extraFields 传空字符串视为「删除该键」；
+ * - urlTemplate 支持只改其中一项。
+ */
+function mergeImageHostConfig(cur, patch) {
+    const base = (cur && typeof cur === 'object') ? JSON.parse(JSON.stringify(cur)) : {};
+    const next = Object.assign({}, base);
+    const p = (patch && typeof patch === 'object') ? patch : {};
+    for (const k of ['enabled', 'uploadOnPaste', 'allowPrivate']) {
+        if (p[k] !== undefined) next[k] = p[k] === true || p[k] === 'true' || p[k] === 1 || p[k] === 'on';
+    }
+    for (const k of ['type', 'method', 'fileField', 'maxBytes', 'timeoutMs']) {
+        if (p[k] !== undefined) next[k] = p[k];
+    }
+    if (!next.custom || typeof next.custom !== 'object' || Array.isArray(next.custom)) next.custom = {};
+    const pc = p.custom;
+    if (pc && typeof pc === 'object' && !Array.isArray(pc)) {
+        for (const k of ['url', 'method', 'fileField', 'respUrlPath']) {
+            if (pc[k] !== undefined) next.custom[k] = String(pc[k] == null ? '' : pc[k]);
+        }
+        if (pc.maxBytes !== undefined) next.custom.maxBytes = pc.maxBytes;
+        if (pc.allowPrivate !== undefined) next.custom.allowPrivate = pc.allowPrivate === true;
+        const pickObj = (src, curObj) => {
+            const out = (curObj && typeof curObj === 'object' && !Array.isArray(curObj)) ? { ...curObj } : {};
+            if (!src || typeof src !== 'object' || Array.isArray(src)) return out;
+            for (const [key, val] of Object.entries(src)) {
+                if (!key) continue;
+                if (val === '' || val === null) delete out[key];
+                else out[key] = String(val);
+            }
+            return out;
+        };
+        if (pc.extraFields !== undefined) next.custom.extraFields = pickObj(pc.extraFields, next.custom.extraFields);
+        if (pc.headers !== undefined) next.custom.headers = pickObj(pc.headers, next.custom.headers);
+        // 面板「请求头」文本框：非空值覆盖、空值保持原值、整行删除才真正删除该键
+        if (Array.isArray(pc.headersDelete)) {
+            const curH = (next.custom.headers && typeof next.custom.headers === 'object') ? next.custom.headers : {};
+            for (const k of pc.headersDelete) {
+                if (!k || typeof k !== 'string') continue;
+                const keep = pc.headers && typeof pc.headers === 'object' && Object.prototype.hasOwnProperty.call(pc.headers, k) && String(pc.headers[k] || '').trim() !== '';
+                if (!keep) delete curH[k];
+            }
+            next.custom.headers = curH;
+        }
+    }
+    if (p.urlTemplate && typeof p.urlTemplate === 'object' && !Array.isArray(p.urlTemplate)) {
+        const curT = (next.urlTemplate && typeof next.urlTemplate === 'object') ? next.urlTemplate : {};
+        next.urlTemplate = { ...curT };
+        for (const k of ['value', 'format', 'field']) {
+            if (p.urlTemplate[k] !== undefined) next.urlTemplate[k] = String(p.urlTemplate[k] == null ? '' : p.urlTemplate[k]);
+        }
+    }
+    const n = normalizeImageHostRoot(next);
+    delete n.custom.maxBytes;
+    return JSON.parse(JSON.stringify(n));
+}
 
 class PanelServer {
     /**
@@ -36,9 +97,16 @@ class PanelServer {
         this.server = null;
         // 在线更新：根目录取 manager 的 rootDir，测试时可以注入 opts.updater 或 opts.updateOptions
         const rootDir = this.manager.rootDir || path.join(__dirname, '..');
+        const dataDir = this.manager.dataDir || path.join(rootDir, 'data');
+        // 皮肤包：内置包在 src/skins/，用户包在 data/skins/（可放文件夹或 .zip，见 src/skins.js）
+        this.skins = new SkinStore({
+            builtinDir: path.join(__dirname, 'skins'),
+            userDir: path.join(dataDir, 'skins')
+        });
+        try { this.skins.ensureUserDir(); } catch { /* 启动时不阻塞；/api/skins 会重试并报告 */ }
         this.updater = opts.updater || new Updater(Object.assign({
             rootDir,
-            dataDir: this.manager.dataDir || path.join(rootDir, 'data')
+            dataDir
         }, opts.updateOptions || {}));
         this._updateExitScheduled = false;
         // 局域网分享（可选）：独立模块 src/lanshare.js，只绑定内网地址反代本面板
@@ -51,10 +119,15 @@ class PanelServer {
         this._lanShareLogger = opts.lanShareLogger;
         // 一起看视频（独立模块 src/watch.js）：本地配置/媒体代理/B 站解析 + 转发独立同步服务
         this.watch = new WatchBridge({
-            dataDir: this.manager.dataDir || path.join(rootDir, 'data'),
+            dataDir,
             allowLoopbackProxy: opts.watchAllowLoopbackProxy === true,
             logger: opts.watchLogger
         });
+        // 图床上传（独立模块 src/imagehost.js）：全局 client.imageHost，自建上传接口
+        this.imageHost = new ImageHost(
+            () => (this.manager.config && this.manager.config.client && this.manager.config.client.imageHost) || {},
+            { rootDir, log: opts.imageHostLogger }
+        );
     }
 
     start() {
@@ -251,6 +324,29 @@ class PanelServer {
         });
     }
 
+    /** 带体积上限的 JSON 读取（图床 base64 上传用）；超限立即销毁请求并报错 */
+    _bodyLimited(req, limit) {
+        const max = Math.max(1024, Number(limit) || 12 * 1024 * 1024);
+        return new Promise((resolve, reject) => {
+            const chunks = [];
+            let size = 0;
+            let done = false;
+            const fail = (e) => { if (done) return; done = true; try { req.destroy(); } catch { } reject(e); };
+            req.on('data', c => {
+                size += c.length;
+                if (size > max) { fail(new Error('请求体积超过上限')); return; }
+                chunks.push(c);
+            });
+            req.on('end', () => {
+                if (done) return;
+                done = true;
+                try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+                catch (e) { reject(e); }
+            });
+            req.on('error', (e) => fail(e));
+        });
+    }
+
     /** 启动独立的重启辅助进程：等待旧进程退出、端口释放后，用新代码重新启动 index.js */
     _spawnUpdateRestartHelper() {
         if (this._updateExitScheduled) throw new Error('客户端已经在重启中');
@@ -326,6 +422,64 @@ class PanelServer {
         });
     }
 
+    _htmlAttr(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    /** 首页：head 中动态注入当前扫描到的全部皮肤包 CSS（含 data-skin-style 标记，前端刷新时复用） */
+    _serveIndex(res) {
+        fs.readFile(path.join(PUBLIC_DIR, 'index.html'), 'utf8', (err, html) => {
+            if (err) { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('index.html 读取失败'); }
+            let links = '';
+            try {
+                const { skins } = this.skins.scan();
+                links = skins.map(s => '<link rel="stylesheet" data-skin-style="' + this._htmlAttr(s.id)
+                    + '" href="' + this._htmlAttr(s.cssUrl) + '">').join('\n');
+            } catch { /* 扫描异常不阻塞面板；前端仍会请求 /api/skins */ }
+            const marker = '<!--DENPARA_SKIN_STYLES-->';
+            const injected = html.includes(marker)
+                ? html.replace(marker, links)
+                : html.replace('</head>', links + '\n</head>');
+            res.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store'
+            });
+            res.end(injected);
+        });
+    }
+
+    /** 皮肤包静态资源：/skins/<id>/<包内相对路径>（只提供白名单静态类型，见 src/skins.js） */
+    _serveSkinAsset(res, url) {
+        const rest = url.pathname.slice('/skins/'.length);
+        const slash = rest.indexOf('/');
+        if (slash <= 0) { res.writeHead(404); return res.end('not found'); }
+        let id;
+        let rel;
+        try {
+            id = decodeURIComponent(rest.slice(0, slash));
+            rel = rest.slice(slash + 1).split('/').map(decodeURIComponent).join('/');
+        } catch {
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+            return res.end('bad request');
+        }
+        const hit = this.skins.resolveAsset(id, rel);
+        if (!hit) { res.writeHead(404); return res.end('not found'); }
+        fs.readFile(hit.file, (err, buf) => {
+            if (err) { res.writeHead(404); return res.end('not found'); }
+            res.writeHead(200, {
+                'Content-Type': hit.mime,
+                'Content-Length': buf.length,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                // 皮肤资源本身不应作为可执行文档运行（SVG 被直接打开时也不允许脚本）
+                'Content-Security-Policy': "default-src 'none'"
+            });
+            res.end(buf);
+        });
+    }
+
     // ---------- 导入字体（保存在客户端 data/fonts/，随客户端目录一起迁移） ----------
     _fontsDir() {
         return path.join(this.manager.dataDir || path.join(__dirname, '..', 'data'), 'fonts');
@@ -370,8 +524,17 @@ class PanelServer {
         const url = new URL(req.url, `http://${this.host}:${this.port}`);
         const p = url.pathname;
         try {
-            if (req.method === 'GET' && (p === '/' || p.startsWith('/public/'))) {
-                return this._static(res, p === '/' ? 'index.html' : p);
+            if (req.method === 'GET' && (p === '/' || p === '/index.html' || p === '/public/index.html')) {
+                return this._serveIndex(res);
+            }
+            if (req.method === 'GET' && p === '/api/skins') {
+                return this._json(res, 200, this.skins.clientView());
+            }
+            if (req.method === 'GET' && p.startsWith('/skins/')) {
+                return this._serveSkinAsset(res, url);
+            }
+            if (req.method === 'GET' && p.startsWith('/public/')) {
+                return this._static(res, p);
             }
             if (req.method === 'GET' && p === '/favicon.ico') { res.writeHead(204); return res.end(); }
 
@@ -408,6 +571,30 @@ class PanelServer {
                 return;
             }
 
+            // ---- 图床上传（全局 client.imageHost；自建上传接口）----
+            if (p.startsWith('/api/imagehost')) {
+                if (req.method === 'GET' && p === '/api/imagehost/status') {
+                    if (!this.manager.config.client) this.manager.config.client = {};
+                    const imageHost = imageHostPublicView(this.manager.config.client.imageHost);
+                    return this._json(res, 200, { ok: true, ...this.imageHost.status(), imageHost });
+                }
+                if (req.method === 'POST' && p === '/api/imagehost/upload') {
+                    let body;
+                    try { body = await this._bodyLimited(req, (this.imageHost.cfg().maxBytes * 2) + 1024 * 1024); }
+                    catch (e) { return this._json(res, 413, { ok: false, error: (e && e.message) || '请求体积过大' }); }
+                    const r = await this.imageHost.uploadFromDataUrl(body && body.dataUrl);
+                    // 失败统一用 200 + { ok:false, error, status }：前端 post() 只按 HTTP 200 解析，
+                    // 若返回 400，浏览器层会把 JSON 丢掉，面板就永远看不到 error 原文。
+                    return this._json(res, 200, r);
+                }
+                if (req.method === 'POST' && p === '/api/imagehost/test') {
+                    let body = {};
+                    try { body = await this._bodyLimited(req, 256 * 1024); } catch { body = {}; }
+                    const r = await this.imageHost.test(body && body.dataUrl);
+                    return this._json(res, 200, r);
+                }
+                return this._json(res, 404, { ok: false, error: '未知的图床接口' });
+            }
             // ---- 导入字体（保存在 data/fonts/，换客户端时随 data/ 一起迁移）----
             if (p === '/api/fonts/file') {
                 if (req.method !== 'GET') return this._json(res, 405, { ok: false, error: 'method not allowed' });
@@ -492,6 +679,9 @@ class PanelServer {
                 if (body.soundEffects !== undefined) c.soundEffects = !!body.soundEffects;
                 if (body.muteKnockSound !== undefined) c.muteKnockSound = !!body.muteKnockSound;
                 if (body.chatQuote !== undefined) c.chatQuote = !!body.chatQuote;
+                if (body.imageHost !== undefined && body.imageHost && typeof body.imageHost === 'object' && !Array.isArray(body.imageHost)) {
+                    c.imageHost = mergeImageHostConfig(c.imageHost, body.imageHost);
+                }
                 this.manager.saveConfig();
                 for (const id of this.manager.runtimes.keys()) this.manager.pushState(id);
                 return this._json(res, 200, { ok: true, client: { syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false, muteKnockSound: c.muteKnockSound === true, chatQuote: c.chatQuote !== false } });
@@ -696,6 +886,9 @@ class PanelServer {
                 if (composeMode === 'action' && !parseDrrrCommand(outboundText)) {
                     outboundText = '/me ' + outboundText.replace(/\s+/g, ' ').trim();
                 }
+                // DRRR 本体硬性要求「带附件时正文不能为空」，否则整条被拒。
+                // 面板只贴了图、没打字时补一个「.」占位（用户可见，也能看出这是配图文案）。
+                if (attachmentUrl && !outboundText.trim()) outboundText = '.';
                 const sendOpts = { to, toName, url: attachmentUrl, reliable: true };
                 if (composeMode === 'normal') sendOpts.forceQuiet = false;
                 else if (composeMode === 'quiet') sendOpts.forceQuiet = true;
@@ -1053,6 +1246,71 @@ class PanelServer {
                 }
             }
 
+            // ---- 房间名/简介预设（全局 data/room-presets.json；保存/应用/删除仅当前房主）----
+            if (p === '/api/room/presets') {
+                if (req.method === 'GET') {
+                    const rt = this._rt(url);
+                    if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                    return this._json(res, 200, { ok: true, presets: this._loadRoomPresets().map(x => this._roomPresetSummary(x)) });
+                }
+                if (req.method === 'POST') {
+                    const body = await this._body(req);
+                    const rt = this._rt(url, body);
+                    if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
+                    const action = String(body.action || '');
+                    if (!['save', 'apply', 'delete'].includes(action)) {
+                        return this._json(res, 400, { ok: false, error: '未知 action（save / apply / delete）' });
+                    }
+                    if (rt.mode === 'offline' || rt.mode === 'full') {
+                        return this._json(res, 400, { ok: false, error: rt.mode === 'full' ? '账号处于全静默，暂不可操作房间预设' : '账号已下线，请先上线' });
+                    }
+                    if (!this._isRoomHost(rt)) {
+                        return this._json(res, 403, { ok: false, error: '只有当前房间的房主才能管理房间预设' });
+                    }
+                    try {
+                        if (action === 'save') {
+                            const fields = this._normalizeRoomPresetInput(body);
+                            const list = this._loadRoomPresets();
+                            const now = Date.now();
+                            let item = list.find(x => x.name === fields.name);
+                            const created = !item;
+                            if (item) {
+                                item.roomName = fields.roomName;
+                                item.description = fields.description;
+                                item.updatedAt = now;
+                            } else {
+                                item = {
+                                    id: 'room-preset-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+                                    ...fields, createdAt: now, updatedAt: now
+                                };
+                                list.unshift(item);
+                            }
+                            this._saveRoomPresets(list.map(x => this._roomPresetSummary(x)));
+                            return this._json(res, 200, { ok: true, created, preset: this._roomPresetSummary(item), presets: list.map(x => this._roomPresetSummary(x)) });
+                        }
+                        if (action === 'apply') {
+                            const id = String(body.id || '');
+                            const list = this._loadRoomPresets();
+                            const item = list.find(x => x.id === id);
+                            if (!item) return this._json(res, 404, { ok: false, error: '房间预设不存在' });
+                            const fields = this._normalizeRoomPresetInput(item);
+                            const r = await rt.client.updateRoom({ name: fields.roomName, description: fields.description });
+                            return this._json(res, 200, { ...r, ok: true, applied: true, preset: this._roomPresetSummary(item) });
+                        }
+                        if (action === 'delete') {
+                            const id = String(body.id || '');
+                            const list = this._loadRoomPresets();
+                            if (!list.some(x => x.id === id)) return this._json(res, 404, { ok: false, error: '房间预设不存在' });
+                            const next = list.filter(x => x.id !== id);
+                            this._saveRoomPresets(next.map(x => this._roomPresetSummary(x)));
+                            return this._json(res, 200, { ok: true, deleted: true, presets: next.map(x => this._roomPresetSummary(x)) });
+                        }
+                    } catch (e) {
+                        return this._json(res, (e && e.statusCode) || 400, { ok: false, error: (e && e.message) || String(e) });
+                    }
+                }
+            }
+
             // ---- 黑名单 ----
             if (req.method === 'GET' && p === '/api/banlist') {
                 const rt = this._rt(url);
@@ -1160,7 +1418,7 @@ class PanelServer {
                 if (!rt) return this._json(res, 404, { ok: false, error: '账号不存在' });
                 const roomKey = url.searchParams.get('room') || '';
                 const fmt = url.searchParams.get('format') === 'json' ? 'json' : 'txt';
-                // 查看器格式 JSON：含头像颜色、名字、Tripcode、设备、时间，可由临时聊天记录查看器直接导入
+                // 查看器格式 JSON：含头像颜色、名字、Tripcode、设备、时间，可由聊天记录查看器直接导入
                 const c = fmt === 'json' ? JSON.stringify(rt.exportRich(roomKey), null, 2) : rt.exportText(roomKey);
                 const meta = roomKey ? rt.chatIndex.rooms[roomKey] : null;
                 const roomPart = meta && meta.name ? '_' + String(meta.name).replace(/[^\w\u4e00-\u9fa5-]/g, '_').slice(0, 24) : '';
@@ -1231,6 +1489,79 @@ class PanelServer {
                 model: (a && a.provider && a.provider.model) || ''
             })),
             personaLength: String(ai.persona || '').length
+        };
+    }
+
+    // ---------- 房间名/简介预设（全局；保存/应用/删除仅当前房主） ----------
+    _roomPresetsFile() {
+        return path.join(this.manager.dataDir || path.join(__dirname, '..', 'data'), 'room-presets.json');
+    }
+
+    _isRoomHost(rt) {
+        const c = rt && rt.client;
+        return !!(c && c.room && c.profile && c.room.host && c.room.host.id != null && c.profile.id != null && c.room.host.id === c.profile.id);
+    }
+
+    _normalizeRoomPresetInput(src) {
+        const bad = (msg) => {
+            const e = new Error(msg);
+            e.statusCode = 400;
+            return e;
+        };
+        if (!src || typeof src !== 'object' || Array.isArray(src)) throw bad('房间预设格式不正确');
+        if (typeof src.name !== 'string') throw bad('预设名称不能为空');
+        const name = src.name.trim();
+        if (!name) throw bad('预设名称不能为空');
+        if (name.length > 60) throw bad('预设名称不能超过 60 个字符');
+        if (typeof src.roomName !== 'string') throw bad('房间名不能为空');
+        const roomName = src.roomName.trim();
+        if (!roomName) throw bad('房间名不能为空');
+        if (roomName.length > 20) throw bad('房间名不能超过 20 个字符');
+        if (src.description != null && typeof src.description !== 'string') throw bad('房间简介格式不正确');
+        const description = String(src.description == null ? '' : src.description).replace(/\r\n?/g, '\n').trim();
+        if (description.length > 1000) throw bad('房间简介不能超过 1000 个字符');
+        return { name, roomName, description };
+    }
+
+    _normalizeRoomPresetRecord(p) {
+        if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.id !== 'string' || !p.id) return null;
+        try {
+            const fields = this._normalizeRoomPresetInput(p);
+            return {
+                id: p.id,
+                ...fields,
+                createdAt: Number(p.createdAt) || 0,
+                updatedAt: Number(p.updatedAt) || 0
+            };
+        } catch { return null; }
+    }
+
+    _loadRoomPresets() {
+        const raw = loadJSONFile(this._roomPresetsFile(), []);
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const item of raw) {
+            const rec = this._normalizeRoomPresetRecord(item);
+            if (!rec || seen.has(rec.id)) continue;
+            seen.add(rec.id);
+            out.push(rec);
+        }
+        return out;
+    }
+
+    _saveRoomPresets(list) {
+        if (!saveJSONFile(this._roomPresetsFile(), list)) throw new Error('写入房间预设文件失败');
+    }
+
+    _roomPresetSummary(p) {
+        return {
+            id: p.id,
+            name: p.name,
+            roomName: p.roomName,
+            description: p.description,
+            createdAt: Number(p.createdAt) || 0,
+            updatedAt: Number(p.updatedAt) || 0
         };
     }
 
@@ -1832,6 +2163,14 @@ class PanelServer {
                 if (Number.isFinite(n) && n > 0) c.pollIntervalMs = Math.max(5000, n);
             }
             if (pl.client.panelHost !== undefined) c.panelHost = String(pl.client.panelHost || '127.0.0.1');
+            if (pl.client.imageHost !== undefined) {
+                if (!pl.client.imageHost || typeof pl.client.imageHost !== 'object' || Array.isArray(pl.client.imageHost)) {
+                    const e = new Error('图床配置格式不正确');
+                    e.statusCode = 400;
+                    throw e;
+                }
+                c.imageHost = mergeImageHostConfig(c.imageHost, pl.client.imageHost);
+            }
             for (const rtx of this.manager.runtimes.values()) {
                 rtx.pollState.pollIntervalMs = Math.max(Number(c.pollIntervalMs) || 2000, 5000);
             }

@@ -5,24 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Denpara</title>
 <script>
-/* 首屏防主题闪烁：样式表渲染前就按浏览器记住的选择打上 data-theme，
-   否则会先按默认主题（aurora）画一帧，app.js 加载后再跳到用户主题。
-   这里的 id 列表须与 app.js 的 THEMES 保持一致；读不到或不在列表内时回退默认。 */
+/* 首屏防主题闪烁：样式表渲染前就按浏览器记住的选择打上 data-theme。
+   皮肤包由服务端扫描 src/skins 与 data/skins 后动态注入下方 <link>，这里不再维护硬编码 id 列表；
+   若记住的皮肤已被删除，app.js 拿到 /api/skins 后会校准并回退默认主题。 */
 (function () {
-    var ids = ['aurora', 'ocean', 'forest', 'sunset', 'amber', 'dawn', 'island', 'dither', 'naive', 'y2k'];
     var id = 'aurora';
     try {
         var saved = localStorage.getItem('drrr-panel-theme');
-        if (saved && ids.indexOf(saved) !== -1) id = saved;
+        if (saved) id = saved;
     } catch (e) { /* 无痕模式等读写受限时用默认主题 */ }
     document.documentElement.setAttribute('data-theme', id);
 })();
 </script>
 <link rel="stylesheet" href="/public/style.css">
-<link rel="stylesheet" href="/public/skin-island.css">
-<link rel="stylesheet" href="/public/skin-dither.css">
-<link rel="stylesheet" href="/public/skin-naive.css">
-<link rel="stylesheet" href="/public/skin-y2k.css">
+<!-- 皮肤包样式由 server.js 按 src/skins 与 data/skins 的扫描结果在此注入 -->
+<!--DENPARA_SKIN_STYLES-->
 <link rel="stylesheet" href="/public/watch-together.css">
 </head>
 <body>
@@ -47,7 +44,6 @@
             <div class="top-actions" role="group" aria-label="顶部操作">
                 <button id="btnMusic" title="音乐" aria-label="音乐"><span class="tb-ico">🎵</span><span class="tb-txt">音乐</span></button>
                 <button id="btnLounge" title="大厅" aria-label="大厅"><span class="tb-ico">🌐</span><span class="tb-txt">大厅</span></button>
-                <button id="btnExport" title="导出聊天记录" aria-label="导出聊天记录"><span class="tb-ico">⤓</span><span class="tb-txt">导出</span></button>
                 <button id="btnConfig" class="primary" title="配置" aria-label="配置"><span class="tb-ico">⚙</span><span class="tb-txt">配置</span></button>
             </div>
         </header>
@@ -66,8 +62,8 @@
                     <button type="button" id="btnChatNew" class="chat-new" hidden aria-label="有新消息，点击回到最新" title="有新消息，点击回到最新">0</button>
                 </div>
 
-                <div id="npBar" aria-label="音乐同步听">
-                    <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐">🔓 锁定当前房间</button>
+                <div id="npBar" class="np-idle np-idle-collapsed" aria-label="音乐同步听">
+                    <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐"><span class="np-lock-ico">🔓</span><span class="np-lock-label"> 锁定当前房间</span></button>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
                     <span id="npRoomNow" class="np-room-now" hidden><span class="np-room-label">当前房间：</span><span id="npRoomNowTitle" class="np-room-title"></span></span>
@@ -76,16 +72,21 @@
                     <input id="npVol" type="range" min="0" max="1" step="0.01" value="0.3" title="同步听音量（默认 30%，调整后自动记住）">
                     <span id="npVolVal" class="npvol-val" title="当前同步听音量">30%</span>
                     <a id="npOpen" href="#" target="_blank" rel="noopener noreferrer" style="display:none"><span class="np-open-full">打开源</span><span class="np-open-short">源</span></a>
+                    <button id="npIdleToggle" class="np-idle-toggle" type="button" aria-expanded="false" aria-label="展开同步听控制（房间锁、音量）" title="展开同步听控制（房间锁、音量）"><span class="np-idle-main"><span class="np-idle-ico" aria-hidden="true">♪</span><span id="npIdleText">暂无播放</span></span><span class="np-idle-end"><span id="npIdleAction">同步听</span><span class="np-idle-chev" aria-hidden="true">▾</span></span></button>
                     <audio id="npAudio" preload="auto"></audio>
                 </div>
 
                 <div id="trays">
                     <button id="traysToggle" type="button" aria-expanded="false" title="展开 / 收起思考与日志">
-                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span>
+                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span><span id="traysErrBadge" class="tr-badge" hidden></span>
                     </button>
                     <div id="traysBody">
-                        <div id="thought" class="tray">💭 等待思考...</div>
-                        <div id="ailog" class="tray"><div>&gt; 系统就绪</div></div>
+                        <div id="trayTabs" class="tray-tabs" role="tablist" aria-label="日志类型">
+                            <button type="button" id="trayTabLog" class="tray-tab on" role="tab" aria-selected="true" aria-controls="ailog">运行日志</button>
+                            <button type="button" id="trayTabErr" class="tray-tab" role="tab" aria-selected="false" aria-controls="ailogErr">异常 <span id="trayTabErrCount" class="tray-tab-count" hidden>0</span></button>
+                        </div>
+                        <div id="ailog" class="tray log-panel" role="tabpanel" aria-labelledby="trayTabLog"><div>&gt; 系统就绪</div></div>
+                        <div id="ailogErr" class="tray log-panel log-err-panel" role="tabpanel" aria-labelledby="trayTabErr" hidden></div>
                     </div>
                 </div>
 
@@ -93,15 +94,17 @@
                     <span id="dmChip" class="dm-chip" style="display:none" title="正在私聊；点击 × 退出私聊"><span id="dmChipText"></span><button type="button" id="dmChipClear" title="退出私聊">×</button></span>
                     <div id="composerMedia" class="composer-media" style="display:none">
                         <span class="cm-icon">🔗</span>
-                        <input type="text" id="mediaUrl" placeholder="粘贴图片或任意链接 URL（随消息作为附件发送）" autocomplete="off" spellcheck="false">
+                        <input type="text" id="mediaUrl" placeholder="图片或链接 URL" autocomplete="off" spellcheck="false">
                         <button type="button" id="mediaClear">清空</button>
                     </div>
                     <div id="composerInputWrap" class="composer-input-wrap">
                         <textarea id="msgInput" rows="1" placeholder="以此账号发言…（Enter 发送，Shift+Enter 换行，↑ 加载上一条）"></textarea>
                         <button type="button" id="btnMeMode" class="me-mode-btn" style="display:none" title="发言模式（响 / 轻言轻语 / /me 动作）" aria-label="发言模式">响</button>
                     </div>
+                    <button type="button" id="btnImage" class="media-toggle image-toggle" title="上传图片" aria-label="上传图片">🖼️</button>
                     <button type="button" id="btnMedia" class="media-toggle" title="添加图片或链接 URL" aria-label="添加图片或链接 URL">🔗</button>
                     <button class="primary" id="btnSend">发送</button>
+                    <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/avif" multiple style="display:none">
                 </div>
             </section>
 
@@ -200,6 +203,7 @@
             <div class="sec-title">配色主题</div>
             <div id="themeGrid" class="theme-grid"></div>
             <div class="hint">点击即可切换并自动记住（保存在当前浏览器）；只影响面板外观，不会改动账号配置。</div>
+            <div class="hint" id="skinPackHint">皮肤包：把皮肤文件夹或 .zip 放到客户端 data/skins/，打开本页会自动识别。</div>
 
             <div class="sec-title" style="margin-top:14px;">界面字体</div>
             <div class="field row2">
@@ -332,7 +336,7 @@
 <script src="/public/bot-events.js"></script>
 <script src="/public/personal.js"></script>
 <script src="/public/app.js"></script>
-<!-- 临时聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
+<!-- 聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
 <script src="/public/temp-log-viewer.js"></script>
 <!-- 一起看视频（模块化；移除本行、watch-together.js/css 与 index.html 的 #btnWatch 即可整块去掉） -->
 <script src="/public/watch-mse.js"></script>

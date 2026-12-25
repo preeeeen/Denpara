@@ -1,13 +1,14 @@
-/* 临时聊天记录查看器（模块化，可整块移除）
+/* 聊天记录查看器（模块化，可整块移除；内部文件名沿用 temp-log-viewer.js）
  * 支持从 Denpara 面板读取已保存的房间聊天记录、搜索/过滤，也保留导入本地 JSON/TXT。
- * 只读预览，不改动原聊天记录；只在本浏览器 localStorage 记忆上次选择的账号+房间 ID。 */
+ * 只读预览，不改动原聊天记录；导出入口（当前房间 / 其他房间多选）也在这里。
+ * 只在当前浏览器 localStorage 记忆上次选择的账号+房间 ID。 */
 (function () {
     'use strict';
 
     const ROOT = (typeof window !== 'undefined') ? window : globalThis;
     if (ROOT.__DRRR_TEMP_LOG_VIEWER__) return;
 
-    const NOTICE_TEXT = '此聊天会话为临时页，关闭或退出后，页面不会保留。';
+    const NOTICE_TEXT = '可查看 Denpara 已保存的聊天记录，也可导入本地 JSON / TXT 文件（仅本次预览）；只读，不会修改或删除原记录。';
     const SYSTEM_TYPES = new Set(['join', 'leave', 'timeout', 'new-host', 'knock', 'system', 'system-me', 'user-profile', 'host', 'roll', 'kick', 'ban', 'unban']);
     const DEVICE_MAP = {
         bot: ['🔧', '机器人'], desktop: ['💻', '电脑'], mobile: ['📱', '手机'], tablet: ['📱', '平板'],
@@ -26,6 +27,7 @@
         olderEnd: 0,
         loadingOlder: false,
         stickBottom: true,
+        jumpActive: false,
         renderToken: 0,
         openToken: 0,
         roomCatalogToken: 0,
@@ -424,8 +426,74 @@
 .temp-log-notice { font-size: 13px; line-height: 1.6; color: var(--txt); }
 .temp-log-err { font-size: 12px; line-height: 1.5; color: var(--bad); }
 .temp-log-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* 导出入口：放在导入旁边；下拉默认导出当前完整房间，其余房间收进多选面板 */
+.temp-export-wrap { position: relative; display: inline-flex; }
+.temp-export-caret { display: inline-block; margin-left: -2px; font-size: 9px; line-height: 1; opacity: .8; }
+.temp-export-menu {
+    position: absolute; top: calc(100% + 7px); right: 0; z-index: 40;
+    width: 270px; max-width: min(320px, calc(100vw - 20px)); padding: 6px;
+    display: flex; flex-direction: column; gap: 2px; text-align: left;
+    background: var(--panel-solid); color: var(--txt);
+    border: 1px solid var(--line-strong); border-radius: 11px; box-shadow: var(--shadow);
+}
+.temp-export-menu[hidden] { display: none !important; }
+.temp-export-title { padding: 5px 8px 1px; font-size: 10.5px; font-weight: 700; color: var(--dim); letter-spacing: .02em; }
+.temp-export-room { padding: 0 8px 5px; font-size: 12px; font-weight: 700; color: var(--txt); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.temp-export-room.is-local { color: var(--dim); font-weight: 500; }
+#tempLogMask .temp-export-menu button.temp-export-item {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    width: 100%; height: auto; min-height: 0; margin: 0; padding: 7px 8px;
+    border: 0; border-radius: 7px; background: transparent; box-shadow: none;
+    color: var(--txt); font: inherit; font-size: 12px; line-height: 1.35;
+    text-align: left; text-transform: none; white-space: normal; cursor: pointer; transform: none;
+}
+#tempLogMask .temp-export-menu button.temp-export-item:hover,
+#tempLogMask .temp-export-menu button.temp-export-item:focus-visible { background: var(--hover); border: 0; box-shadow: none; outline: none; }
+#tempLogMask .temp-export-menu button.temp-export-item:disabled { opacity: .42; cursor: not-allowed; }
+#tempLogMask .temp-export-menu button.temp-export-item:disabled:hover { background: transparent; }
+.tei-name { display: inline-flex; align-items: center; gap: 5px; color: var(--txt); font-size: 12px; font-weight: 700; line-height: 1.4; }
+.tei-desc { color: var(--dim); font-size: 10.5px; font-weight: 400; line-height: 1.4; }
+.tei-tag {
+    display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 999px;
+    color: var(--ok); background: rgba(var(--ok-rgb), .13); border: 1px solid rgba(var(--ok-rgb), .3);
+    font-size: 9.5px; font-weight: 700; line-height: 1;
+}
+.temp-export-sep { height: 1px; margin: 4px 6px; background: var(--line); }
+:root[data-theme="y2k"] #tempLogMask .temp-log-top .top-actions .tb-ico {
+    display: inline-block; width: auto; height: auto; flex: 0 0 auto;
+    font-size: 14px !important; line-height: 1; background: transparent !important;
+    -webkit-mask-image: none !important; mask-image: none !important;
+}
+.temp-export-mask {
+    position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
+    padding: 16px; background: rgba(0, 0, 0, .55);
+}
+.temp-export-mask[hidden] { display: none !important; }
+.temp-export-dialog {
+    width: 540px; max-width: 94vw; max-height: 86vh; display: flex; flex-direction: column; overflow: hidden;
+    background: var(--panel-solid); color: var(--txt); border: 1px solid var(--line-strong);
+    border-radius: 14px; box-shadow: var(--shadow);
+}
+.temp-export-dlg-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
+    padding: 12px 16px; border-bottom: 1px solid var(--line); color: var(--acc2); font-size: 14px;
+}
+.temp-export-dlg-head b { font-weight: 700; }
+.temp-export-x {
+    width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px;
+    background: transparent; color: var(--dim); font-size: 16px; line-height: 1; cursor: pointer;
+}
+.temp-export-x:hover { color: var(--txt); background: var(--hover); }
+.temp-export-dlg-body { padding: 14px 16px 16px; overflow-y: auto; }
+.temp-export-note { margin-bottom: 8px; color: var(--dim); font-size: 11.5px; line-height: 1.55; }
+.temp-export-dlg-body .export-rooms { max-height: 42vh; }
+.temp-export-account { margin: 8px 2px 2px; color: var(--dim); font-size: 10.5px; font-weight: 700; letter-spacing: .02em; }
+.temp-export-account:first-child { margin-top: 0; }
+.temp-export-dlg-body .export-format-hint { line-height: 1.55; }
+.temp-export-dlg-body .export-actions button { min-height: 32px; }
 .temp-log-page { flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--bg); }
 header.temp-log-top {
+    position: relative; z-index: 5;
     display: flex; align-items: center; gap: 10px; padding: 10px 16px;
     background: var(--panel); backdrop-filter: blur(20px);
     border-bottom: 1px solid var(--line); flex-shrink: 0; flex-wrap: wrap;
@@ -511,8 +579,18 @@ header.temp-log-top {
 :root[data-theme="island"] .temp-log-inner .talk.date-sep .date-sep-line { color: var(--dim); opacity: .9; font-weight: 600; }
 :root[data-theme="island"] .temp-log-inner .talk.date-sep .date-sep-line::before { background: linear-gradient(90deg, transparent, var(--island-border-strong)); }
 :root[data-theme="island"] .temp-log-inner .talk.date-sep .date-sep-line::after { background: linear-gradient(90deg, var(--island-border-strong), transparent); }
+/* 长按搜索结果/任意消息跳到时间线位置时的短暂高亮 */
+.temp-log-inner .talk.temp-log-jump-target {
+    background: var(--acc-soft, rgba(168, 85, 247, .18));
+    box-shadow: 0 0 0 2px var(--acc, #a855f7) inset;
+    border-radius: 8px;
+    transition: background .2s, box-shadow .2s;
+}
 @media (max-width: 760px) {
     header.temp-log-top { flex-wrap: nowrap; gap: 6px; padding: 8px 10px; }
+    #tempLogMask .temp-export-menu { position: fixed; top: 58px; left: 10px; right: 10px; width: auto; max-width: none; }
+    .temp-export-dlg-body .export-rooms { max-height: 38vh; }
+    .temp-export-dlg-body .export-actions button { flex: 1 1 auto; }
     .temp-log-top .tmp-ident { max-width: 48%; min-width: 0; overflow: hidden; }
     .temp-log-top .tmp-profile, .temp-log-top .tmp-room { max-width: 100%; }
     .temp-log-top .top-actions { flex: 0 0 auto; width: auto; gap: 5px; margin-left: auto; justify-content: flex-end; flex-wrap: nowrap; }
@@ -553,8 +631,8 @@ header.temp-log-top {
         const btn = document.createElement('button');
         btn.id = 'btnTempLog';
         btn.type = 'button';
-        btn.title = '临时查看聊天记录（仅本地，不保存）';
-        btn.setAttribute('aria-label', '临时查看聊天记录');
+        btn.title = '聊天记录（查看 / 导出）';
+        btn.setAttribute('aria-label', '聊天记录（查看与导出）');
         btn.textContent = '🗒️';
         btn.addEventListener('click', open);
         // 位于皮肤栏（🎨）上方
@@ -566,21 +644,21 @@ header.temp-log-top {
         const mask = document.createElement('div');
         mask.id = 'tempLogMask';
         mask.setAttribute('role', 'dialog');
-        mask.setAttribute('aria-label', '临时聊天记录');
+        mask.setAttribute('aria-label', '聊天记录');
         mask.innerHTML =
             '<div class="temp-log-dialog" id="tempLogDialog">' +
-                '<div class="temp-log-dtitle">🗒️ 临时聊天记录</div>' +
+                '<div class="temp-log-dtitle">🗒️ 聊天记录</div>' +
                 '<div class="temp-log-notice">' + NOTICE_TEXT + '</div>' +
                 '<div class="temp-log-err" id="tempLogErr" style="display:none"></div>' +
                 '<div class="temp-log-server">' +
-                    '<div class="temp-log-server-title">📚 直接预览 Denpara 已保存的聊天记录</div>' +
+                    '<div class="temp-log-server-title">📚 查看 Denpara 已保存的聊天记录</div>' +
                     '<div class="temp-log-pick-row">' +
                         '<select id="tempLogRoomPick" aria-label="选择要预览的账号和房间"><option value="-1">正在读取已保存的房间…</option></select>' +
                         '<button type="button" class="primary" id="tempLogLoadRoom" disabled>打开所选记录</button>' +
                     '</div>' +
-                    '<div class="temp-log-pick-hint" id="tempLogRoomPickHint">按账号/房间列出本机保存的聊天记录；只读预览，不改动原记录。点🗒️打开时默认定位到当前账号当前房间的记录。</div>' +
+                    '<div class="temp-log-pick-hint" id="tempLogRoomPickHint">按账号和房间列出本机保存的聊天记录；只读预览，不会修改或删除原记录。点 🗒️ 默认打开当前账号当前房间的记录。</div>' +
                 '</div>' +
-                '<div class="temp-log-or">—— 或者导入电脑里的聊天记录文件 ——</div>' +
+                '<div class="temp-log-or">—— 或者导入电脑里的 JSON / TXT 文件（仅本次预览） ——</div>' +
                 '<div class="temp-log-actions">' +
                     '<button type="button" id="tempLogCancel">取消</button>' +
                     '<button type="button" id="tempLogImport1">导入本地文件</button>' +
@@ -588,13 +666,24 @@ header.temp-log-top {
             '</div>' +
             '<div class="temp-log-page" id="tempLogPage" style="display:none">' +
                 '<header class="temp-log-top">' +
-                    '<span class="tmp-dot" title="临时查看（不保存）"></span>' +
+                    '<span class="tmp-dot" title="只读预览"></span>' +
                     '<div class="tmp-ident">' +
-                        '<span class="tmp-profile" id="tempLogProfile">🗒️ 临时记录</span>' +
+                        '<span class="tmp-profile" id="tempLogProfile">🗒️ 聊天记录</span>' +
                         '<span class="tmp-room" id="tempLogRoomName">房间：<b>未导入</b></span>' +
                     '</div>' +
                     '<span class="spacer"></span>' +
-                    '<div class="top-actions" role="group" aria-label="临时记录操作">' +
+                    '<div class="top-actions" role="group" aria-label="聊天记录操作">' +
+                        '<div class="temp-export-wrap" id="tempLogExportWrap">' +
+                            '<button type="button" id="tempLogExport" title="导出聊天记录" aria-label="导出聊天记录" aria-haspopup="menu" aria-expanded="false" aria-controls="tempLogExportMenu"><span class="tb-ico">⤴</span><span class="tb-txt">导出聊天记录</span><span class="temp-export-caret" aria-hidden="true">▾</span></button>' +
+                            '<div class="temp-export-menu" id="tempLogExportMenu" role="menu" aria-label="导出聊天记录" hidden>' +
+                                '<div class="temp-export-title">导出当前房间（完整记录）</div>' +
+                                '<div class="temp-export-room" id="tempLogExportRoom"></div>' +
+                                '<button type="button" class="temp-export-item" id="tempLogExportJson" role="menuitem"><span class="tei-name">JSON <span class="tei-tag">推荐</span></span><span class="tei-desc">可再次导入聊天记录里查看</span></button>' +
+                                '<button type="button" class="temp-export-item" id="tempLogExportTxt" role="menuitem"><span class="tei-name">纯文本 TXT</span><span class="tei-desc">方便阅读和分享</span></button>' +
+                                '<div class="temp-export-sep" role="separator"></div>' +
+                                '<button type="button" class="temp-export-item" id="tempLogExportOther" role="menuitem"><span class="tei-name">导出其他房间…</span><span class="tei-desc">多选已保存的房间批量导出</span></button>' +
+                            '</div>' +
+                        '</div>' +
                         '<button type="button" id="tempLogImport2" title="导入本地文件" aria-label="导入本地文件"><span class="tb-ico">⤓</span><span class="tb-txt">导入本地文件</span></button>' +
                         '<button type="button" class="primary" id="tempLogClose" title="关闭" aria-label="关闭"><span class="tb-ico">✕</span><span class="tb-txt">关闭</span></button>' +
                     '</div>' +
@@ -603,7 +692,7 @@ header.temp-log-top {
                     '<button type="button" id="tempLogLoadOlder" disabled>⬆ 加载更早</button>' +
                     '<span class="tmp-meta" id="tempLogMeta">已显示 0 条 · 聊天记录完整保存（不设上限）</span>' +
                     '<span class="spacer"></span>' +
-                    '<span class="tmp-mode-hint" id="tempLogModeHint">临时页 · 关闭后不保留</span>' +
+                    '<span class="tmp-mode-hint" id="tempLogModeHint">只读预览 · 不会修改原记录</span>' +
                 '</div>' +
                 '<div class="temp-log-toolbar" id="tempLogToolbar">' +
                     '<div class="temp-log-toolbar-row">' +
@@ -621,6 +710,12 @@ header.temp-log-top {
                     '<div class="temp-log-search-status" id="tempLogSearchStatus" role="status"></div>' +
                 '</div>' +
                 '<div class="temp-log-list" id="tempLogList"><div class="temp-log-inner" id="tempLogInner"></div></div>' +
+            '</div>' +
+            '<div class="temp-export-mask" id="tempLogExportMask" hidden>' +
+                '<div class="temp-export-dialog" role="dialog" aria-modal="true" aria-labelledby="tempLogExportDlgTitle">' +
+                    '<div class="temp-export-dlg-head"><b id="tempLogExportDlgTitle">导出聊天记录</b><button type="button" class="temp-export-x" id="tempLogExportClose" title="关闭" aria-label="关闭导出窗口">✕</button></div>' +
+                    '<div class="temp-export-dlg-body" id="tempLogExportDlgBody"></div>' +
+                '</div>' +
             '</div>' +
             '<input type="file" id="tempLogFile" accept=".json,.txt,application/json,text/plain" style="display:none">';
         document.body.appendChild(mask);
@@ -648,7 +743,17 @@ header.temp-log-top {
             searchFrom: mask.querySelector('#tempLogSearchFrom'),
             searchTo: mask.querySelector('#tempLogSearchTo'),
             searchClear: mask.querySelector('#tempLogSearchClear'),
-            searchStatus: mask.querySelector('#tempLogSearchStatus')
+            searchStatus: mask.querySelector('#tempLogSearchStatus'),
+            exportWrap: mask.querySelector('#tempLogExportWrap'),
+            exportBtn: mask.querySelector('#tempLogExport'),
+            exportMenu: mask.querySelector('#tempLogExportMenu'),
+            exportRoom: mask.querySelector('#tempLogExportRoom'),
+            exportJson: mask.querySelector('#tempLogExportJson'),
+            exportTxt: mask.querySelector('#tempLogExportTxt'),
+            exportOther: mask.querySelector('#tempLogExportOther'),
+            exportMask: mask.querySelector('#tempLogExportMask'),
+            exportDlgBody: mask.querySelector('#tempLogExportDlgBody'),
+            exportClose: mask.querySelector('#tempLogExportClose')
         };
         state.els = els;
 
@@ -657,6 +762,17 @@ header.temp-log-top {
         mask.querySelector('#tempLogImport2').addEventListener('click', pick);
         mask.querySelector('#tempLogCancel').addEventListener('click', close);
         mask.querySelector('#tempLogClose').addEventListener('click', close);
+        if (els.exportBtn) els.exportBtn.addEventListener('click', (ev) => {
+            if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+            toggleExportMenu();
+        });
+        if (els.exportJson) els.exportJson.addEventListener('click', () => exportCurrentRoom('json'));
+        if (els.exportTxt) els.exportTxt.addEventListener('click', () => exportCurrentRoom('txt'));
+        if (els.exportOther) els.exportOther.addEventListener('click', () => openExportPicker());
+        if (els.exportClose) els.exportClose.addEventListener('click', closeExportPicker);
+        if (els.exportMask) els.exportMask.addEventListener('click', (ev) => {
+            if (ev.target === els.exportMask) closeExportPicker();
+        });
         if (els.loadRoom) els.loadRoom.addEventListener('click', onDialogLoadRoom);
         if (els.roomPick) els.roomPick.addEventListener('change', syncDialogLoadButton);
         if (els.roomSwitch) els.roomSwitch.addEventListener('change', onRoomSwitchChosen);
@@ -676,6 +792,40 @@ header.temp-log-top {
             state.stickBottom = gap <= 24;
             if (state.open) updateChatBar();
         }, { passive: true });
+        bindEntryLongPress(els.inner);
+    }
+
+    /** 长按任意一条聊天记录：跳回完整时间线并显示该条前后上下文（触屏约 520ms；移动超过 10px 取消）。 */
+    function bindEntryLongPress(inner) {
+        if (!inner || inner.dataset.lpBound) return;
+        inner.dataset.lpBound = '1';
+        let timer = null, sx = 0, sy = 0, target = null;
+        const cancel = () => {
+            if (timer) { clearTimeout(timer); timer = null; }
+            target = null;
+        };
+        inner.addEventListener('pointerdown', (ev) => {
+            if (ev.button !== undefined && ev.button !== 0 && ev.pointerType !== 'touch') return;
+            const node = ev.target && ev.target.closest ? ev.target.closest('.talk[data-entry-index]') : null;
+            if (!node) return;
+            const idx = Number(node.dataset.entryIndex);
+            if (!isFinite(idx) || idx < 0) return;
+            cancel();
+            sx = ev.clientX; sy = ev.clientY; target = node;
+            timer = setTimeout(() => {
+                timer = null;
+                const t = target;
+                target = null;
+                if (t === node) jumpToEntryInTimeline(idx);
+            }, 520);
+        });
+        inner.addEventListener('pointermove', (ev) => {
+            if (!timer) return;
+            if (Math.abs(ev.clientX - sx) > 10 || Math.abs(ev.clientY - sy) > 10) cancel();
+        });
+        inner.addEventListener('pointerup', cancel);
+        inner.addEventListener('pointercancel', cancel);
+        inner.addEventListener('pointerleave', cancel);
     }
 
     function bindGlobal() {
@@ -683,10 +833,18 @@ header.temp-log-top {
         state.bound = true;
         window.addEventListener('keydown', (ev) => {
             if (ev.key === 'Escape' && state.open) {
+                if (isExportPickerOpen()) { ev.preventDefault(); ev.stopPropagation(); closeExportPicker(); return; }
+                if (isExportMenuOpen()) { ev.preventDefault(); ev.stopPropagation(); closeExportMenu(); return; }
                 ev.preventDefault();
                 close();
             }
         }, true);
+        document.addEventListener('click', (ev) => {
+            if (!state.open || !isExportMenuOpen()) return;
+            const wrap = state.els.exportWrap;
+            if (wrap && typeof wrap.contains === 'function' && wrap.contains(ev.target)) return;
+            closeExportMenu();
+        });
         // 离开页面时清空内存引用
         window.addEventListener('pagehide', clearMemory);
         if (!state.narrowBound) {
@@ -717,10 +875,17 @@ function viewerAtBottom() {
         if (!list) return true;
         return list.scrollHeight - list.scrollTop - list.clientHeight <= 24;
     }
-    /** 回到最新记录位置（快速定位到最底部） */
+    /** 回到最新记录位置（快速定位到最底部；从“长按跳转”的局部时间线回到最新时重新渲染最新一段） */
     function scrollViewerToLatest() {
         const list = state.els.list;
         if (!list) return;
+        if (state.jumpActive) {
+            state.jumpActive = false;
+            state.stickBottom = true;
+            if (state.els.inner) state.els.inner.innerHTML = '';
+            renderInitial(state.entries || state.allEntries, ++state.renderToken);
+            return;
+        }
         state.stickBottom = true;
         list.scrollTop = list.scrollHeight;
         updateChatBar();
@@ -735,9 +900,9 @@ function viewerAtBottom() {
         state.stickBottom = false;
         list.scrollTop = Math.max(0, list.scrollTop + first.getBoundingClientRect().top - list.getBoundingClientRect().top - 6);
     }
-    /** 按钮在最新位置 = 加载更早；离开最新位置 = 回到最新 */
+    /** 按钮在最新位置 = 加载更早；离开最新位置或处于长按跳转的局部上下文 = 回到最新 */
     function onLoadOlderClick() {
-        if (!viewerAtBottom()) { scrollViewerToLatest(); return; }
+        if (state.jumpActive || !viewerAtBottom()) { scrollViewerToLatest(); return; }
         loadOlder();
     }
     function updateChatBar() {
@@ -750,7 +915,7 @@ function viewerAtBottom() {
                 meta.textContent = isNarrow()
                     ? ('匹配 ' + matched + '/' + total + ' · 显示 ' + state.rendered)
                     : ('已筛选：匹配 ' + matched + ' / 总 ' + total + ' 条 · 当前已显示 ' + state.rendered + ' 条（只读预览，原记录未改动）');
-            } else if (isNarrow()) meta.textContent = '显示 ' + state.rendered + ' 条 · 临时查看';
+            } else if (isNarrow()) meta.textContent = '显示 ' + state.rendered + ' 条 · 只读预览';
             else meta.textContent = '已显示 ' + state.rendered + ' 条 · 共 ' + total + ' 条 · 聊天记录完整保存（不设上限）';
         }
         const status = state.els.searchStatus;
@@ -761,7 +926,7 @@ function viewerAtBottom() {
                 if (state.search.sender) bits.push('发送者「' + state.search.sender + '」');
                 if (state.search.tc) bits.push('TC「' + state.search.tc + '」');
                 if (state.search.from || state.search.to) bits.push('时间 ' + (state.search.from || '最早') + ' → ' + (state.search.to || '最新'));
-                status.textContent = '已筛选：' + matched + ' / ' + total + ' 条 · ' + bits.join(' · ');
+                status.textContent = '已筛选：' + matched + ' / ' + total + ' 条 · ' + bits.join(' · ') + ' · 长按任意消息可跳回完整时间线中的位置';
                 status.classList.add('active');
             } else {
                 status.textContent = total ? ('显示全部 ' + total + ' 条（可输入关键词/名字/TC 或选择日期范围筛选）') : '选择房间后即可预览和搜索。';
@@ -776,18 +941,19 @@ function viewerAtBottom() {
                 btn.disabled = true;
                 btn.textContent = '加载中…';
                 btn.title = '正在加载更早记录';
-            } else if (viewerAtBottom()) {
+            } else if (state.jumpActive || !viewerAtBottom()) {
+                // 长按跳转后只渲染目标附近的一段，后面还有更新记录，优先提供“回到最新”。
+                btn.disabled = false;
+                btn.textContent = '回到最新';
+                btn.title = state.jumpActive ? '当前只显示目标消息附近的上下文；点击回到最新记录' : '回到最新记录';
+            } else {
                 btn.disabled = !more;
                 btn.textContent = isNarrow() ? '加载更早' : '⬆ 加载更早';
                 btn.title = more ? '加载更早记录' : '没有更早记录了';
-            } else {
-                btn.disabled = false;
-                btn.textContent = '回到最新';
-                btn.title = '回到最新记录';
             }
         }
         const hint = state.els.profile;
-        if (hint) hint.title = state.fileName || '临时记录';
+        if (hint) hint.title = state.fileName || '聊天记录';
     }
 
     function setRoomTitle(roomName) {
@@ -806,6 +972,7 @@ function viewerAtBottom() {
         state.roomLoadToken++;
         state.entries = [];
         state.allEntries = [];
+        state.jumpActive = false;
         state.source = null;
         state.selectedIndex = -1;
         state.loadingRoom = false;
@@ -824,6 +991,8 @@ function viewerAtBottom() {
     function open() {
         if (typeof document === 'undefined') return;
         ensureDom();
+        closeExportMenu();
+        closeExportPicker();
         state.open = true;
         state.fileName = '';
         state.roomName = '';
@@ -853,6 +1022,8 @@ function viewerAtBottom() {
     }
 
     function close() {
+        closeExportMenu();
+        closeExportPicker();
         state.open = false;
         clearMemory();
         state.renderToken++;
@@ -919,9 +1090,143 @@ function viewerAtBottom() {
         } catch { /* 忽略 */ }
         return '';
     }
-    function viewerToast(msg) {
-        try { if (typeof toast === 'function') { toast(msg); return; } } catch { /* 忽略 */ }
+    function viewerToast(msg, ms) {
+        try { if (typeof toast === 'function') { toast(msg, ms); return; } } catch { /* 忽略 */ }
         if (state.els.roomPickHint) state.els.roomPickHint.textContent = String(msg || '');
+    }
+    function escLogHtml(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    function currentSavedSource() {
+        const src = state.source;
+        if (!src || !src.accountId || !src.roomKey) return null;
+        return src;
+    }
+    function exportRoomLabel() {
+        const src = currentSavedSource();
+        return String(state.roomName || (src && src.roomKey) || '当前房间');
+    }
+    function isExportMenuOpen() {
+        return !!(state.els.exportMenu && !state.els.exportMenu.hidden);
+    }
+    function isExportPickerOpen() {
+        return !!(state.els.exportMask && !state.els.exportMask.hidden);
+    }
+    function closeExportMenu() {
+        const menu = state.els.exportMenu, btn = state.els.exportBtn;
+        if (menu) menu.hidden = true;
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+    function syncExportMenuState() {
+        const src = currentSavedSource();
+        const roomEl = state.els.exportRoom;
+        const jsonBtn = state.els.exportJson, txtBtn = state.els.exportTxt, otherBtn = state.els.exportOther;
+        if (roomEl) {
+            roomEl.textContent = src ? exportRoomLabel() : '当前是导入的本地文件';
+            roomEl.classList.toggle('is-local', !src);
+            roomEl.title = src ? exportRoomLabel() : '';
+        }
+        if (jsonBtn) jsonBtn.disabled = !src;
+        if (txtBtn) txtBtn.disabled = !src;
+        const canOther = (state.roomOptions || []).length > 0;
+        if (otherBtn) {
+            otherBtn.disabled = !canOther;
+            const desc = otherBtn.querySelector('.tei-desc');
+            if (desc) desc.textContent = canOther ? '多选已保存的房间批量导出' : '还没有已保存的房间可导出';
+        }
+    }
+    function toggleExportMenu() {
+        const menu = state.els.exportMenu, btn = state.els.exportBtn;
+        if (!menu) return;
+        if (!menu.hidden) { closeExportMenu(); return; }
+        syncExportMenuState();
+        menu.hidden = false;
+        if (btn) btn.setAttribute('aria-expanded', 'true');
+    }
+    /** 触发服务端 /api/export 下载；TXT/JSON 均为每个房间的完整已保存记录，和查看器里的筛选无关。 */
+    function triggerExportDownload(accountId, roomKey, fmt) {
+        const a = document.createElement('a');
+        a.href = '/api/export?account=' + encodeURIComponent(accountId) + (roomKey ? '&room=' + encodeURIComponent(roomKey) : '') + '&format=' + encodeURIComponent(fmt);
+        a.download = '';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    }
+    function exportCurrentRoom(fmt) {
+        const src = currentSavedSource();
+        closeExportMenu();
+        if (!src) {
+            viewerToast('当前是导入的本地文件；请用「导出其他房间…」选择已保存的记录', 3600);
+            return;
+        }
+        triggerExportDownload(src.accountId, src.roomKey, fmt === 'json' ? 'json' : 'txt');
+        viewerToast('已开始导出「' + exportRoomLabel() + '」的完整记录（' + (fmt === 'json' ? 'JSON · 可再次导入查看' : '纯文本 TXT') + '）', 3600);
+    }
+    function closeExportPicker() {
+        const m = state.els.exportMask;
+        if (m) m.hidden = true;
+        if (state.els.exportDlgBody) state.els.exportDlgBody.innerHTML = '';
+    }
+    function openExportPicker() {
+        closeExportMenu();
+        const options = Array.isArray(state.roomOptions) ? state.roomOptions : [];
+        if (!options.length) { viewerToast('还没有已保存的房间可导出'); return; }
+        const body = state.els.exportDlgBody;
+        if (!body) return;
+        const groups = new Map();
+        options.forEach((o, i) => {
+            const label = o.accountLabel || o.accountId || '账号';
+            if (!groups.has(label)) groups.set(label, []);
+            groups.get(label).push({ o, i });
+        });
+        let roomHtml = '';
+        for (const [label, list] of groups) {
+            roomHtml += '<div class="temp-export-account">' + escLogHtml(label) + '</div>';
+            for (const { o, i } of list) {
+                const when = o.updatedAt ? new Date(o.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+                const name = o.roomName || o.roomKey || '未命名房间';
+                roomHtml += '<label class="export-room">' +
+                    '<input type="checkbox" class="export-room-chk" data-idx="' + i + '" checked>' +
+                    '<span class="er-body"><span class="er-name">' + escLogHtml(name) + (o.isActive ? ' <span class="badge-act">当前房间</span>' : '') + '</span>' +
+                    '<span class="er-meta">' + escLogHtml(String(o.count || 0)) + ' 条' + (when ? ' · 最近记录 ' + escLogHtml(when) : '') + '</span></span>' +
+                '</label>';
+            }
+        }
+        body.innerHTML =
+            '<div class="temp-export-note">默认全选已保存的房间，可取消不想导出的项。导出的是每个房间的完整记录，不受查看器里的搜索筛选影响。</div>' +
+            '<label class="export-all"><input type="checkbox" id="exportCheckAll" checked> 全选 / 取消全选（' + options.length + ' 个房间）</label>' +
+            '<div class="export-rooms" id="exportRooms">' + roomHtml + '</div>' +
+            '<div class="export-format-hint">JSON（推荐）：含头像颜色、名字、Tripcode、设备、时间，可重新导入聊天记录里查看。纯文本 TXT：原来的文本日志格式，方便阅读和分享。</div>' +
+            '<div class="export-actions">' +
+                '<button type="button" id="exportCancel">取消</button>' +
+                '<button type="button" id="exportTxt" title="原来的纯文本日志格式">纯文本 TXT</button>' +
+                '<button type="button" id="exportJson" class="primary" title="含头像颜色、名字、Tripcode、设备、时间，可重新导入聊天记录里查看">JSON（可再次导入）</button>' +
+            '</div>';
+        const chkAll = body.querySelector('#exportCheckAll');
+        const roomChks = Array.from(body.querySelectorAll('.export-room-chk'));
+        const syncAll = () => { if (chkAll) chkAll.checked = roomChks.length > 0 && roomChks.every(c => c.checked); };
+        if (chkAll) chkAll.onchange = () => { roomChks.forEach(c => { c.checked = chkAll.checked; }); };
+        roomChks.forEach(c => { c.onchange = syncAll; });
+        const doBatchExport = (fmt) => {
+            const sel = roomChks.filter(c => c.checked).map(c => options[Number(c.dataset.idx)]).filter(Boolean);
+            if (!sel.length) { viewerToast('请至少选择一个要导出的房间'); return; }
+            closeExportPicker();
+            sel.forEach((o, i) => {
+                setTimeout(() => {
+                    triggerExportDownload(o.accountId, o.roomKey, fmt);
+                    if (i === sel.length - 1) viewerToast('已开始导出 ' + sel.length + ' 个房间（' + (fmt === 'json' ? 'JSON · 可再次导入查看' : '纯文本 TXT') + '）', 3600);
+                }, i * 400);
+            });
+        };
+        const cancel = body.querySelector('#exportCancel');
+        if (cancel) cancel.onclick = closeExportPicker;
+        const bTxt = body.querySelector('#exportTxt'), bJson = body.querySelector('#exportJson');
+        if (bTxt) bTxt.onclick = () => doBatchExport('txt');
+        if (bJson) bJson.onclick = () => doBatchExport('json');
+        state.els.exportMask.hidden = false;
     }
     function roomOptionLabel(o) {
         const when = o.updatedAt ? new Date(o.updatedAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
@@ -1113,6 +1418,7 @@ function viewerAtBottom() {
         const filters = readSearchInputs();
         state.search = filters;
         state.entries = filterEntries(state.allEntries, filters);
+        state.jumpActive = false;
         state.rendered = 0;
         state.olderEnd = state.entries.length;
         state.loadingOlder = false;
@@ -1131,14 +1437,59 @@ function viewerAtBottom() {
         }
     }
 
+    /**
+     * 长按某条记录：清除搜索条件，把完整时间线定位到该条附近并短暂高亮。
+     * 只渲染目标前后的一段，避免一次插入全部历史；需要更早时仍可用「加载更早」。
+     */
+    function jumpToEntryInTimeline(idx) {
+        if (!state.open || !state.els || !state.els.inner) return;
+        const all = state.allEntries || [];
+        const target = Math.floor(Number(idx));
+        if (!isFinite(target) || target < 0 || target >= all.length) return;
+        if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+        for (const k of ['searchKeyword', 'searchSender', 'searchTc', 'searchFrom', 'searchTo']) {
+            if (state.els[k]) state.els[k].value = '';
+        }
+        state.search = { keyword: '', sender: '', tc: '', from: '', to: '' };
+        state.entries = all;
+        const token = ++state.renderToken;
+        const inner = state.els.inner;
+        inner.innerHTML = '';
+        const start = Math.max(0, target - Math.floor(CHUNK_SIZE / 2));
+        const end = Math.min(all.length, start + CHUNK_SIZE);
+        inner.appendChild(buildChunk(all, start, end));
+        state.olderEnd = start;
+        state.rendered = end - start;
+        state.stickBottom = false;
+        state.jumpActive = end < all.length;
+        refreshDateSeparators(inner);
+        updateChatBar();
+        const node = inner.querySelector('[data-entry-index="' + target + '"]');
+        if (node) {
+            node.classList.add('temp-log-jump-target');
+            setTimeout(() => {
+                if (token !== state.renderToken) return;
+                try { node.scrollIntoView({ block: 'center' }); }
+                catch { node.scrollIntoView(); }
+            }, 0);
+            setTimeout(() => { node.classList.remove('temp-log-jump-target'); }, 2600);
+        }
+        viewerToast('已定位到这条消息在时间线中的位置（附近为上下文）', 3000);
+    }
+
     function showEntries(name, entries, roomName, source) {
         state.fileName = name;
         state.roomName = roomName || '';
+        // 记录每条在完整时间线里的下标：搜索过滤后仍用同一对象引用，可据此长按跳回上下文。
+        for (let i = 0; i < entries.length; i++) {
+            if (entries[i] && typeof entries[i] === 'object') entries[i].__idx = i;
+        }
         state.entries = entries;
         state.allEntries = entries;
         state.source = source || null;
         state.selectedIndex = source ? state.roomOptions.findIndex(o => o.accountId === source.accountId && o.roomKey === source.roomKey) : -1;
         state.openToken++;
+        state.jumpActive = false;
         resetSearchInputs();
         state.rendered = 0;
         state.olderEnd = entries.length;
@@ -1257,6 +1608,7 @@ function viewerAtBottom() {
     function renderEntry(m) {
         if (!m) return null;
         const el = document.createElement('div');
+        if (typeof m.__idx === 'number') el.dataset.entryIndex = String(m.__idx);
         const dayKey = entryDayKey(m);
         if (dayKey) el.dataset.day = dayKey;
         if (m.type === 'room-switch') {

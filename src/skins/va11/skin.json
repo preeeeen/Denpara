@@ -1,0 +1,11 @@
+{
+  "id": "va11",
+  "name": "VA-11 深夜酒吧",
+  "desc": "赛博雨夜 · 像素字体 · 霓虹天际线",
+  "colors": ["#ff5d8f", "#ffb26b", "#63d8d2"],
+  "bg": "#08060d",
+  "css": "skin.css",
+  "order": 5,
+  "author": "Denpara",
+  "version": "1.0.0"
+}

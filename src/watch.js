@@ -15,7 +15,10 @@
  *   POST /api/watch/connect | /api/watch/config
  *   GET  /api/watch/proxy?url=...&referer=...
  *   POST /api/watch/resolve { url | bvid, cid? }
- * 其余 `/api/watch/*`（rooms / stream / time / health ...）原样转发到同步服务。
+ *   GET  /api/watch/search/sources
+ *   GET  /api/watch/search?source=bilibili&q=...&page=1
+ *   POST /api/watch/search/parse { source, url, title? }
+ * 其余 `/api/watch/*`（rooms / stream / time / health ...）原样转发给同步服务。
  *
  * 集成方式（server.js）：
  *   const { WatchBridge } = require('./watch');
@@ -29,6 +32,12 @@ const dns = require('node:dns');
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadJSONFile, saveJSONFile } = require('./store');
+const {
+    listWatchSearchSources,
+    getWatchSearchSource,
+    searchWatchSource,
+    resolveWatchSearchSource
+} = require('./watch-search-sources');
 
 const DEFAULT_SYNC_URL = 'http://127.0.0.1:8790';
 
@@ -59,6 +68,23 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 const BILI_REFERER = 'https://www.bilibili.com/';
 const DANMAKU_URL = 'https://api.bilibili.com/x/v1/dm/list.so?oid=';
+
+/** 生成临时 buvid3 Cookie；B 站搜索/播放接口不带 Cookie 时容易返回 HTTP 412 风控。 */
+function makeBuvid3() {
+    const hex = '0123456789abcdef';
+    let s = '';
+    for (let i = 0; i < 32; i++) s += hex[Math.floor(Math.random() * 16)];
+    return s.slice(0, 8) + '-' + s.slice(8, 12) + '-' + s.slice(12, 16) + '-' + s.slice(16, 20) + '-' + s.slice(20) + 'infoc';
+}
+
+function isBilibiliHost(url) {
+    try {
+        const h = new URL(url).hostname.toLowerCase();
+        return h === 'bilibili.com' || /\.bilibili\.com$/.test(h);
+    } catch {
+        return false;
+    }
+}
 const DANMAKU_CACHE_TTL_MS = 5 * 60 * 1000;
 const DANMAKU_CACHE_MAX = 16;
 const DANMAKU_MAX_ITEMS = 30000;
@@ -350,6 +376,13 @@ function parseBilibiliPlayUrl(json, view) {
             out.push(q);
         }
     }
+    let durlDurationMs = 0;
+    if (Array.isArray(data.durl)) {
+        for (const part of data.durl) {
+            const len = Math.max(0, Number(part && (part.length || part.duration)) || 0);
+            if (len > 0) durlDurationMs += len;
+        }
+    }
     if (!out.length && Array.isArray(data.durl) && data.durl.length) {
         // 旧版推进式（单文件 mp4/flv）兜底：没有独立音轨
         const durl = data.durl[0];
@@ -371,12 +404,16 @@ function parseBilibiliPlayUrl(json, view) {
         e.statusCode = 502;
         throw e;
     }
+    // 推进式片段的真实时长取各段 length 之和；PGC 试看片段只有前几分钟，不能沿用整集 timelength。
+    const mediaDuration = durlDurationMs > 0
+        ? Math.round(durlDurationMs / 1000)
+        : Math.max(0, Number(data.timelength) / 1000 || 0);
     return {
         kind: 'bilibili',
         bvid: view.bvid,
         cid: view.cid,
         title: view.title,
-        duration: view.duration || Math.max(0, Number(data.timelength) / 1000 || 0),
+        duration: view.duration || mediaDuration,
         qualities: out
     };
 }
@@ -458,6 +495,7 @@ class WatchBridge {
         this.allowLoopbackProxy = opts.allowLoopbackProxy === true;
         this._configCache = null;
         this._danmakuCache = new Map();
+        this._biliBuvid = makeBuvid3();
         this._initLockedConfig(opts.lockedSync);
     }
 
@@ -546,7 +584,7 @@ class WatchBridge {
                 hasAccessToken: !!cfg.accessToken,
                 locked: cfg.locked === true
             },
-            features: { proxy: true, resolve: true, danmaku: true },
+            features: { proxy: true, resolve: true, danmaku: true, search: true },
             time: Date.now()
         };
     }
@@ -582,6 +620,21 @@ class WatchBridge {
             if (p === '/api/watch/danmaku') {
                 if (req.method !== 'GET') { safeJson(res, 405, { ok: false, error: 'method not allowed' }); return true; }
                 await this._handleDanmaku(req, res, url);
+                return true;
+            }
+            if (p === '/api/watch/search/sources') {
+                if (req.method !== 'GET') { safeJson(res, 405, { ok: false, error: 'method not allowed' }); return true; }
+                safeJson(res, 200, { ok: true, sources: listWatchSearchSources() });
+                return true;
+            }
+            if (p === '/api/watch/search') {
+                if (req.method !== 'GET') { safeJson(res, 405, { ok: false, error: 'method not allowed' }); return true; }
+                await this._handleSearch(req, res, url);
+                return true;
+            }
+            if (p === '/api/watch/search/parse') {
+                if (req.method !== 'POST') { safeJson(res, 405, { ok: false, error: 'method not allowed' }); return true; }
+                await this._handleSearchParse(req, res);
                 return true;
             }
             // 其余 /api/watch/* 转发给独立同步服务
@@ -785,16 +838,91 @@ class WatchBridge {
         upReq.end();
     }
 
+    // ---------- 搜索源 ----------
+
+    async _handleSearch(req, res, url) {
+        const q = String(url.searchParams.get('q') || '').trim();
+        if (!q) return safeJson(res, 400, { ok: false, error: '请输入搜索关键词' });
+        if (q.length > 100) return safeJson(res, 400, { ok: false, error: '搜索关键词过长' });
+        const sourceId = String(url.searchParams.get('source') || '').trim();
+        const source = getWatchSearchSource(sourceId);
+        if (!source) return safeJson(res, 400, { ok: false, error: '未知的搜索源' });
+        const page = Math.max(1, Math.min(50, Math.floor(Number(url.searchParams.get('page')) || 1)));
+        try {
+            const result = await searchWatchSource(source, q, page, (u, timeoutMs, referer) => this._fetchJson(u, timeoutMs, referer));
+            return safeJson(res, 200, result);
+        } catch (e) {
+            const msg = (e && e.message) || '未知错误';
+            this._log(`搜索失败 source=${source.id}：${msg}`);
+            return safeJson(res, (e && e.statusCode) || 502, { ok: false, error: '搜索失败：' + msg });
+        }
+    }
+
+    async _handleSearchParse(req, res) {
+        const body = await readJson(req, MAX_LOCAL_BODY);
+        const sourceId = String(body.source || '').trim();
+        const source = getWatchSearchSource(sourceId);
+        if (!source) return safeJson(res, 400, { ok: false, error: '未知的搜索源' });
+        const raw = String(body.url || '').trim();
+        if (!raw) return safeJson(res, 400, { ok: false, error: '缺少视频地址' });
+        if (raw.length > MAX_URL_LENGTH) return safeJson(res, 400, { ok: false, error: '视频地址过长' });
+        let parsed;
+        try {
+            parsed = parseHttpUrl(raw, MAX_URL_LENGTH);
+        } catch (e) {
+            return safeJson(res, 400, { ok: false, error: e.message || '视频地址无效' });
+        }
+        try {
+            const result = await resolveWatchSearchSource(
+                source,
+                parsed.href,
+                (u, timeoutMs) => this._fetchText(u, timeoutMs, source.referer || ''),
+                body.title || ''
+            );
+            return safeJson(res, 200, result);
+        } catch (e) {
+            const msg = (e && e.message) || '未知错误';
+            this._log(`解析失败 source=${source.id}：${msg}`);
+            return safeJson(res, (e && e.statusCode) || 502, { ok: false, error: '解析失败：' + msg });
+        }
+    }
+
     // ---------- B 站解析（只返回本机可代理的流地址；不携带/上传 Cookie） ----------
 
-    async _fetchJson(url, timeoutMs = 12000) {
+    async _fetchText(url, timeoutMs = 12000, referer) {
         const headers = {
             'User-Agent': UA,
-            'Referer': BILI_REFERER,
-            'Origin': 'https://www.bilibili.com',
             'Accept': 'application/json, text/plain, */*',
             'Accept-Language': 'zh-CN,zh;q=0.9'
         };
+        if (referer) headers.Referer = referer;
+        else if (referer === undefined) headers.Referer = BILI_REFERER;
+        if (isBilibiliHost(url)) headers.Cookie = 'buvid3=' + this._biliBuvid;
+        const opts = { headers };
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') opts.signal = AbortSignal.timeout(timeoutMs);
+        const resp = await this.fetchImpl(url, opts);
+        if (!resp || !resp.ok) {
+            const e = new Error('接口请求失败（HTTP ' + (resp && resp.status) + '）');
+            e.statusCode = 502;
+            throw e;
+        }
+        return resp.text();
+    }
+
+    async _fetchJson(url, timeoutMs = 12000, referer) {
+        const headers = {
+            'User-Agent': UA,
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9'
+        };
+        if (referer) {
+            headers.Referer = referer;
+            try { headers.Origin = new URL(referer).origin; } catch { /* 忽略 */ }
+        } else if (referer === undefined) {
+            headers.Referer = BILI_REFERER;
+            headers.Origin = 'https://www.bilibili.com';
+        }
+        if (isBilibiliHost(url)) headers.Cookie = 'buvid3=' + this._biliBuvid;
         const opts = { headers };
         if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') opts.signal = AbortSignal.timeout(timeoutMs);
         const resp = await this.fetchImpl(url, opts);
@@ -887,6 +1015,64 @@ class WatchBridge {
         }
     }
 
+    /** 番剧/影视页（ep/ss）先经 PGC 剧集接口拿到对应集的 bvid/cid/ep 编号，再交给播放接口。 */
+    async _resolveBilibiliPgcEp(kind, id) {
+        const num = String(id || '').replace(/[^\d]/g, '');
+        if (!num) throw new Error('缺少剧集编号');
+        const api = 'https://api.bilibili.com/pgc/view/web/season?' + (kind === 'ep' ? 'ep_id=' : 'season_id=') + encodeURIComponent(num);
+        const json = await this._fetchJson(api);
+        if (!json || json.code !== 0 || !json.result) {
+            throw new Error((json && (json.message || json.msg)) || 'B 站剧集接口返回异常');
+        }
+        const list = Array.isArray(json.result.episodes) ? json.result.episodes : [];
+        const ep = kind === 'ep'
+            ? list.find((x) => x && String(x.id) === num)
+            : list.find((x) => x && /^BV[0-9A-Za-z]{10}$/.test(String(x.bvid || '')));
+        if (!ep) throw new Error(kind === 'ep' ? '未找到对应剧集' : '该剧集暂无可用剧集');
+        const bvid = String(ep.bvid || '').trim();
+        if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) throw new Error('该剧集缺少视频编号');
+        const seasonTitle = String(json.result.season_title || '').trim();
+        const epTitle = String(ep.long_title || ep.index_title || ep.title || '').trim();
+        return {
+            bvid: bvid,
+            cid: Math.floor(Number(ep.cid) || 0),
+            epId: Math.floor(Number(ep.id) || 0),
+            title: (seasonTitle && epTitle && epTitle !== '正片' ? seasonTitle + ' · ' + epTitle : (seasonTitle || epTitle)).slice(0, 120)
+        };
+    }
+
+    /** PGC 播放接口（ep_id）：返回可直接播放的结果；接口本身不可用时返回 null 走旧链路。 */
+    async _resolveBilibiliPgcPlay(pgcEp) {
+        if (!pgcEp || !pgcEp.epId) return null;
+        const url = 'https://api.bilibili.com/pgc/player/web/playurl?ep_id=' + encodeURIComponent(String(pgcEp.epId))
+            + '&qn=127&fnval=16&fourk=1&try_look=1';
+        let json;
+        try {
+            json = await this._fetchJson(url);
+        } catch (e) {
+            return null;
+        }
+        if (!json || json.code !== 0 || !json.result || typeof json.result !== 'object') return null;
+        const data = json.result;
+        const hasDash = !!(data.dash && Array.isArray(data.dash.video) && data.dash.video.length);
+        const hasDurl = Array.isArray(data.durl) && data.durl.length > 0;
+        if (!hasDash && !hasDurl) {
+            return { ok: false, statusCode: 502, error: 'B 站影视解析失败：该影视暂无可播放流（可能需要大会员/付费，或受地区限制）' };
+        }
+        const title = (pgcEp.title || pgcEp.bvid) + (Number(data.is_preview) === 1 ? '（试看）' : '');
+        try {
+            const parsed = parseBilibiliPlayUrl({ code: 0, data: data }, {
+                bvid: pgcEp.bvid,
+                cid: pgcEp.cid,
+                title: title.slice(0, 120),
+                duration: 0
+            });
+            return { ok: true, ...parsed, pages: [] };
+        } catch (e) {
+            return { ok: false, statusCode: (e && e.statusCode) || 502, error: 'B 站影视解析失败：' + ((e && e.message) || e) };
+        }
+    }
+
     async _handleResolve(req, res) {
         const body = await readJson(req, MAX_LOCAL_BODY);
         const input = String(body.url || body.bvid || '').trim();
@@ -907,7 +1093,23 @@ class WatchBridge {
             }
         }
 
-        let bvid = extractBvidFromText(input);
+        // 番剧/影视页（/bangumi/play/ep123 或 ss123）：先换算成该集的 bvid/cid/ep 编号，再交给播放接口
+        let pgcEp = null;
+        const pgcMatch = /^https?:\/\/(?:www\.)?bilibili\.com\/bangumi\/play\/(ep|ss)(\d+)/i.exec(input);
+        if (pgcMatch) {
+            try {
+                pgcEp = await this._resolveBilibiliPgcEp(pgcMatch[1].toLowerCase(), pgcMatch[2]);
+            } catch (e) {
+                return safeJson(res, (e && e.statusCode) || 502, { ok: false, error: 'B 站番剧/影视解析失败：' + ((e && e.message) || e) });
+            }
+        }
+        // 影视/电影在普通 x/player 接口下会返回 -404（啥都木有），优先走 PGC 播放接口：
+        // 免费剧集拿到完整 DASH，付费影视拿到试看片段（前端按真实片段时长同步）。
+        if (pgcEp) {
+            const pgcPlay = await this._resolveBilibiliPgcPlay(pgcEp);
+            if (pgcPlay) return safeJson(res, pgcPlay.ok ? 200 : (pgcPlay.statusCode || 502), pgcPlay);
+        }
+        let bvid = pgcEp ? pgcEp.bvid : extractBvidFromText(input);
         if (!bvid && /^https?:\/\//i.test(input)) bvid = await this._expandB23(input);
         if (!bvid || !/^BV[0-9A-Za-z]{10}$/.test(bvid)) {
             return safeJson(res, 400, { ok: false, error: '未识别到 BV 号，请粘贴 B 站视频链接或 BV 号' });
@@ -925,7 +1127,7 @@ class WatchBridge {
         } catch (e) {
             return safeJson(res, 502, { ok: false, error: 'B 站解析失败：' + (e.message || e) });
         }
-        const wantedCid = Math.floor(Number(body.cid) || 0);
+        const wantedCid = Math.floor(Number((pgcEp && pgcEp.cid) || body.cid) || 0);
         if (wantedCid > 0 && view.cid !== wantedCid) {
             const page = view.pages.find((p) => p.cid === wantedCid);
             if (page) {

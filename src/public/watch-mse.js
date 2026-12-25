@@ -219,6 +219,7 @@
         this._initialized = false;
         this._timer = null;
         this._seekTimer = null;
+        this._streamEnded = false;
         this._evicting = false;
         this.mediaSource = null;
         this.objectUrl = '';
@@ -404,6 +405,7 @@
 
     /** 把两条轨的下一分片指针移到目标时间；已缓冲的分片自动跳过，中止旧的预取。 */
     DashMsePlayer.prototype._resetTracks = function (time) {
+        this._streamEnded = false;
         var tracks = [this.videoTrack, this.audioTrack];
         var t = Math.max(0, Number(time) || 0);
         for (var i = 0; i < tracks.length; i++) {
@@ -442,6 +444,31 @@
         try { this.onError(e); } catch (e2) { /* 忽略回调异常 */ }
     };
 
+    /** 两轨分片全部追加完后主动 endOfStream：否则 MSE 停在最后一段末尾等待“后续数据”，不会触发 ended。 */
+    DashMsePlayer.prototype._maybeEndStream = function () {
+        if (this._destroyed || this._failed || !this._initialized || this._streamEnded) return;
+        var ms = this.mediaSource, vt = this.videoTrack, at = this.audioTrack;
+        if (!ms || !vt || !at || ms.readyState !== 'open') return;
+        if (vt.busy || at.busy || this._seekTimer) return;
+        if (vt.nextIdx < vt.segments.length || at.nextIdx < at.segments.length) return;
+        var end = 0;
+        var tracks = [vt, at];
+        for (var i = 0; i < tracks.length; i++) {
+            var segs = tracks[i].segments;
+            if (!segs.length) { end = 0; break; }
+            var last = segs[segs.length - 1];
+            var e = last.startTime + last.duration;
+            if (isFinite(e) && e > end) end = e;
+        }
+        this._streamEnded = true;
+        try {
+            if (end > 0 && isFinite(end)) ms.duration = end;
+            ms.endOfStream();
+        } catch (e) {
+            this._streamEnded = false;
+        }
+    };
+
     DashMsePlayer.prototype._pumpTrack = async function (track) {
         if (!track || track.busy || this._destroyed || this._failed) return;
         track.busy = true;
@@ -475,6 +502,7 @@
             }
         } finally {
             track.busy = false;
+            this._maybeEndStream();
         }
     };
 
@@ -483,6 +511,7 @@
         this._pumpTrack(this.videoTrack);
         this._pumpTrack(this.audioTrack);
         this._evictOld();
+        this._maybeEndStream();
     };
 
     /** 建立 MediaSource、拉取两轨 init+sidx、追加初始化段并开始按需缓冲。 */

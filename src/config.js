@@ -243,7 +243,14 @@ function defaultRootConfig() {
         client: {
             pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true,
             // 局域网分享：默认关闭；开启后在独立内网端口反代面板，访客只读白名单+脱敏；credential 只存 scrypt 哈希
-            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null }
+            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null },
+            // 图床（全局共用）：默认关闭；开启后粘贴/拖拽/选图自动上传，直链填进 URL 栏。
+            // 默认地址是 Denpara 专用接口（2o7，公开免密钥），开启即可用，不需要再填任何东西。
+            imageHost: {
+                enabled: false, type: 'denpara', uploadOnPaste: true, maxBytes: 10 * 1024 * 1024, timeoutMs: 30000,
+                custom: { url: 'https://img.2o7.space/api/denpara/v1/upload', method: 'multipart', fileField: 'file', extraFields: {}, headers: {}, respUrlPath: 'url', allowPrivate: false },
+                urlTemplate: { value: '', format: '', field: 'format' }
+            }
         },
         accounts: []
     };

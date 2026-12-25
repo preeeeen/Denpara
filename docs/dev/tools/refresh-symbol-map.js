@@ -59,6 +59,7 @@ const descriptions = {
     'src/colors.js': '名字颜色映射与持久化',
     'src/hanconv.js': '简繁转换',
     'src/server.js': 'PanelServer：HTTP 静态资源/API/SSE/配置保存/更新路由',
+    'src/skins.js': '皮肤包扫描/校验/静态资源解析（内置 src/skins + 用户 data/skins 文件夹或 zip）',
     'src/lanshare.js': '局域网分享网关：独立内网端口 / 可选密码与会话 / 白名单反向代理与脱敏',
     'src/watch-sync-server.js': '一起看视频独立同步服务：房间元数据/成员/SSE/聊天/时间接口与 DRRR 房间自动绑定（零依赖 CLI）',
     'src/watch.js': '一起看视频本地桥接：data/watch.json 配置/同步服务转发/本机媒体代理/B 站解析',
