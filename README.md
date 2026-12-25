@@ -80,8 +80,6 @@
 |---|---|
 | ![VA-11 深夜酒吧 桌面端](previews/denpara-va11-pc.png) | ![VA-11 深夜酒吧 手机端](previews/denpara-va11-mobile.png) |
 
-> 同人素材说明：本皮肤素材目录包含《VA-11 HALL-A》官方 Logo、Jill 像素立绘与 Moonblast 饮品小图；当前界面在「外观」弹层使用 Logo、在顶栏账号状态处用 Moonblast 饮品作呼吸指示灯。版权归 Sukeban Games，仅作同人皮肤展示，不随项目代码许可授权。详见 [skin-va11/licenses/VA-11-HALL-A-NOTICE.txt](src/skins/va11/skin-va11/licenses/VA-11-HALL-A-NOTICE.txt)。
-
 ### 🧩 自定义皮肤包
 
 皮肤包由 `skin.json` + `skin.css` + 素材组成。把文件夹或 `.zip` 放进客户端 `data/skins/`，打开「🎨 皮肤·字体」就会自动识别，无需改代码或重启；首次启动会自动创建 `data/skins/README.txt`（含格式说明与示例）。内置皮肤包在 `src/skins/`（island / dither / naive / y2k / va11），可整套复制出来改造。完整格式与接口见 [docs/dev/features/skin-packs.md](docs/dev/features/skin-packs.md)。
