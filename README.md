@@ -28,13 +28,17 @@
 | 🔄 账号状态 | 在线 / 半静默 / 全静默 / 下线，右键头像切换。 |
 | 🧠 多 AI 大脑 | 每个 bot 可配多个模型与人设，串行回复不串台。 |
 | 🎵 点歌与 FM | 支持点播、专辑连播与 FM 漫游。 |
-| 📝 聊天记录 | 按房间保存不设上限，可多选导出 JSON / TXT。 |
+| 📝 聊天记录 | 按房间保存不设上限，可多选导出 JSON / TXT；长按某条记录可定位到该词条的上下文。 |
+| 📋 房间预设 | 房主可在房间侧栏打开独立弹窗，添加 / 保存 / 应用 / 删除房间名与简介预设。 |
+| 🧩 皮肤包 | 把皮肤包文件夹或 `.zip` 放进 `data/skins/` 即自动识别（内置 5 套皮肤包 + 6 套基础配色）。 |
+| 🖼️ 图床与图片预览 | 聊天时粘贴 / 拖拽 / 选图自动上传到图床并填入直链；聊天图片可在客户端内放大预览。 |
+| 📺 一起看 | 房间同步看片，支持 B 站 / 苹果 CMS 搜索、播放列表、自动连播与本地收藏；所在房间一起看时小电视图标会亮起提示。 |
 | 🔁 断线自愈 | WebSocket 优先，1 秒重连，断开房间后自动重进。 |
 | 🪟 后台守护 | 无窗口运行，崩溃自动重启，支持开机自启。 |
 
 ## 🎨 皮肤界面预览
 
-面板左下角 🎨 可切换主题，当前共 10 套配色/皮肤。下面是 4 套独立制作的皮肤截图（左：Windows 桌面端 · 右：手机端）。
+面板左下角 🎨 可切换主题，内置 6 套基础配色 + 5 套独立皮肤包；把自定义皮肤包放进 `data/skins/` 还会自动出现在列表里。下面是 5 套独立制作的皮肤截图（左：Windows 桌面端 · 右：手机端）。
 
 ### 🏝️ 动物岛 · `island`
 
@@ -67,6 +71,20 @@
 | Windows 桌面端 | 手机端 |
 |---|---|
 | ![Y2K 桌面端](previews/denpara-y2k-pc.png) | ![Y2K 手机端](previews/denpara-y2k-mobile.png) |
+
+### 🍸 VA-11 深夜酒吧 · `va11`
+
+> 赛博雨夜 · 像素字体 · 霓虹天际线
+
+| Windows 桌面端 | 手机端 |
+|---|---|
+| ![VA-11 深夜酒吧 桌面端](previews/denpara-va11-pc.png) | ![VA-11 深夜酒吧 手机端](previews/denpara-va11-mobile.png) |
+
+> 同人素材说明：本皮肤素材目录包含《VA-11 HALL-A》官方 Logo、Jill 像素立绘与 Moonblast 饮品小图；当前界面在「外观」弹层使用 Logo、在顶栏账号状态处用 Moonblast 饮品作呼吸指示灯。版权归 Sukeban Games，仅作同人皮肤展示，不随项目代码许可授权。详见 [skin-va11/licenses/VA-11-HALL-A-NOTICE.txt](src/skins/va11/skin-va11/licenses/VA-11-HALL-A-NOTICE.txt)。
+
+### 🧩 自定义皮肤包
+
+皮肤包由 `skin.json` + `skin.css` + 素材组成。把文件夹或 `.zip` 放进客户端 `data/skins/`，打开「🎨 皮肤·字体」就会自动识别，无需改代码或重启；首次启动会自动创建 `data/skins/README.txt`（含格式说明与示例）。内置皮肤包在 `src/skins/`（island / dither / naive / y2k / va11），可整套复制出来改造。完整格式与接口见 [docs/dev/features/skin-packs.md](docs/dev/features/skin-packs.md)。
 
 ## 🚀 快速开始
 

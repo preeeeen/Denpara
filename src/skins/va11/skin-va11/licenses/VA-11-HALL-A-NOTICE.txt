@@ -1,0 +1,40 @@
+VA-11 HALL-A original assets used in the Denpara fan skin
+=========================================================
+
+The following files are original VA-11 HALL-A artwork / trademarks and are
+NOT covered by Denpara's license:
+
+- logo-main.png
+  VA-11 HALL-A official logo (cropped to the main title mark).
+- logo-neon.svg
+  Single-colour vector neon sign traced from the transparent title silhouette of
+  the official high-resolution VA-11 HALL-A logo in Sukeban Games' press kit.
+  Rendered in soft pale pink (#ff9fb4). This replaces the earlier
+  logo-neon-outer.png / logo-neon-inner.png split-glyph outline masks.
+  Official artwork / trademark.
+- jill.png
+  Jill Stingray pixel character art.
+- drink-moblast.png
+  Moonblast drink pixel sprite.
+
+Copyright and trademark rights remain with Sukeban Games.
+
+These files are included only for personal, non-commercial fan use inside the
+"VA-11 深夜酒吧" Denpara skin. They may not be redistributed as standalone
+assets, sold, or used in a commercial product without permission from
+Sukeban Games.
+
+If you plan to publish or sell Denpara, remove these files (or obtain the
+necessary permission) before release. The rest of the skin (CSS, icons,
+background, font licenses) is original work or separately licensed.
+
+Reference sources (for provenance; the rights still belong to Sukeban Games):
+- https://github.com/Z4DFL/va-11-skin/blob/main/assets/logo.webp
+- https://github.com/NoPlagiarism/va11-icons
+- https://github.com/Sallyn0225/eidolon-sc/tree/main/frontend/public/bar/img
+- https://gamesdb.launchbox-app.com/games/details/118860-va-11-hall-a-cyberpunk-bartender-action (full clear logo reference)
+- https://sukeban.moe/press/Cyberpunk_Bartender_Action%20VA-11%20HALL-A/images/logo.png (high-resolution official title silhouette used for logo-neon.svg)
+
+Official game / press page:
+- https://waifubartending.com/
+- https://sukeban.moe/press/sheet.php?p=Cyberpunk_Bartender_Action+VA-11+HALL-A
