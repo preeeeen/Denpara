@@ -19,7 +19,7 @@ class DrrrSocket {
      * @param {import('./drrr').DrrrClient} opts.client  （复用其 cookie jar）
      * @param {(line:string)=>void} [opts.log]
      * @param {(talk:object)=>void} [opts.onTalk]        实时消息（原始 talk 对象）
-     * @param {(kind:string, data?:*)=>void} [opts.onControl]  控制事件
+     * @param {(kind:string, data?:*)=>void} [opts.onControl]  控制事件（含本地 connected / disconnected）
      */
     constructor(opts) {
         this.client = opts.client;
@@ -96,7 +96,12 @@ class DrrrSocket {
                     this.log(`🔌 实时连接断开：${e.message}，${Math.round(this._backoff / 1000)}s 后重连`);
                 }
             }
+            // 曾经连上后掉线才通知本地上层唤醒一次轮询兜底；初次握手失败由既有轮询/退避处理。
+            const hadConnection = !!this.connected;
             this.connected = false;
+            if (hadConnection && this.running && gen === this._generation) {
+                try { this.onControl('disconnected', { retryInMs: this._backoff }); } catch { }
+            }
             if (this.running && gen === this._generation) {
                 await new Promise(r => setTimeout(r, this._backoff));
                 this._backoff = Math.min(60000, this._backoff * 2);

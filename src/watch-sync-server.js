@@ -41,6 +41,9 @@ const DEFAULTS = {
     port: DEFAULT_PORT,
     persistFile: '',
     persistIntervalMs: 30 * 1000,
+    waitReadyTimeoutMs: 8000,
+    startLeadMs: 2000,
+    forceStartLeadMs: 800,
     offlineTimeoutMs: 30 * 1000,
     emptyRoomTtlMs: 10 * 60 * 1000,
     sweepIntervalMs: 3000,
@@ -150,17 +153,22 @@ function sanitizeVideo(v) {
         if (u.username || u.password) return null;
         const url = u.href.slice(0, MAX_URL);
         const title = cleanText(v.title, MAX_TITLE) || decodeURIComponentSafe(u.pathname.split('/').pop() || '') || '直链视频';
-        return { kind: 'url', url, title };
+        return { kind: 'url', url, title, duration: clampPosition(v.duration) };
     }
     const bvid = String(v.bvid || '').trim();
     if (!BVID_RE.test(bvid)) return null;
     const cid = Math.max(0, Math.floor(Number(v.cid) || 0));
+    const pageNum = Number(v.page);
+    const page = Number.isSafeInteger(pageNum) && pageNum > 0 ? pageNum : 1;
+    const url = `https://www.bilibili.com/video/${bvid}${page > 1 ? `?p=${page}` : ''}`;
     return {
         kind: 'bilibili',
         bvid,
         cid,
         title: cleanText(v.title, MAX_TITLE) || bvid,
-        duration: clampPosition(v.duration)
+        duration: clampPosition(v.duration),
+        page,
+        url
     };
 }
 
@@ -176,6 +184,15 @@ function sanitizePlaylist(list) {
         if (video) out.push(video);
     }
     return out;
+}
+
+/** 判断两个已规范化视频是否指向同一项（B 站同 BV、同分P且 cid 不冲突；直链同规范化 URL）。 */
+function samePlaylistVideo(a, b) {
+    if (!a || !b || a.kind !== b.kind) return false;
+    if (a.kind === 'url') return a.url === b.url;
+    if (a.bvid !== b.bvid) return false;
+    if (a.page !== b.page) return false;
+    return !a.cid || !b.cid || Number(a.cid) === Number(b.cid);
 }
 
 function readBody(req, limit) {
@@ -259,6 +276,13 @@ function publicState(room) {
     const members = Array.from(room.members.values())
         .sort((a, b) => (a.joinedAt - b.joinedAt) || a.id.localeCompare(b.id))
         .map(publicMember);
+    let onlineCount = 0;
+    let readyCount = 0;
+    for (const m of room.members.values()) {
+        if (!m.online) continue;
+        onlineCount++;
+        if (m.ready) readyCount++;
+    }
     return {
         roomId: room.id,
         title: room.title,
@@ -271,7 +295,17 @@ function publicState(room) {
         controlPolicy: room.controlPolicy,
         members,
         version: room.version,
-        playlist: room.playlist.map((v) => ({ ...v }))
+        playlist: room.playlist.map((v) => ({ ...v })),
+        autoNext: !!room.autoNext,
+        allowViewerPlaylistAdd: !!room.allowViewerPlaylistAdd,
+        ended: !!room.ended,
+        waitForReady: !!room.waitForReady,
+        waiting: !!room.waiting,
+        playAt: Number(room.playAt) || 0,
+        waitStartedAt: Number(room.waitStartedAt) || 0,
+        waitDeadlineAt: Number(room.waitDeadlineAt) || 0,
+        onlineCount,
+        readyCount
     };
 }
 
@@ -284,6 +318,9 @@ class WatchSyncServer {
      * @param {string} [opts.basePath] 可选秘密路径前缀，如 /rnd-xxxx（所有接口只在该前缀下响应，其它路径一律 404）
      * @param {string} [opts.token] 可选访问令牌；设置后请求须带 X-Watch-Access 头，否则 403
      * @param {number} [opts.persistIntervalMs=30000]
+     * @param {number} [opts.waitReadyTimeoutMs=8000] 新视频等待全员 ready 的最长时间
+     * @param {number} [opts.startLeadMs=2000] 全员 ready/超时后到统一开播的提前量
+     * @param {number} [opts.forceStartLeadMs=800] 强制立即开始的提前量
      * @param {number} [opts.offlineTimeoutMs=30000] 成员/房主离线多久后移除/转让
      * @param {number} [opts.emptyRoomTtlMs=600000] 空房间回收时间
      * @param {number} [opts.sweepIntervalMs=3000]
@@ -315,6 +352,12 @@ class WatchSyncServer {
         this.basePath = normalizeBasePath(opts.basePath);
         this.token = String(opts.token == null ? '' : opts.token).trim().slice(0, 256);
         this.persistIntervalMs = Math.max(1000, Number(opts.persistIntervalMs) || DEFAULTS.persistIntervalMs);
+        this.waitReadyTimeoutMs = Math.max(100, Number.isFinite(Number(opts.waitReadyTimeoutMs))
+            ? Number(opts.waitReadyTimeoutMs) : DEFAULTS.waitReadyTimeoutMs);
+        this.startLeadMs = Math.max(0, Number.isFinite(Number(opts.startLeadMs))
+            ? Number(opts.startLeadMs) : DEFAULTS.startLeadMs);
+        this.forceStartLeadMs = Math.max(0, Number.isFinite(Number(opts.forceStartLeadMs))
+            ? Number(opts.forceStartLeadMs) : DEFAULTS.forceStartLeadMs);
         this.offlineTimeoutMs = Math.max(100, Number(opts.offlineTimeoutMs) || DEFAULTS.offlineTimeoutMs);
         this.emptyRoomTtlMs = Math.max(100, Number(opts.emptyRoomTtlMs) || DEFAULTS.emptyRoomTtlMs);
         this.sweepIntervalMs = Math.max(50, Number(opts.sweepIntervalMs) || 1200);
@@ -346,6 +389,8 @@ class WatchSyncServer {
         this._boundPort = 0;
         this._sweepTimer = null;
         this._persistTimer = null;
+        this._waitTimers = new Map();
+        this._startTimers = new Map();
         this._dirty = false;
     }
 
@@ -395,6 +440,10 @@ class WatchSyncServer {
     async stop() {
         if (this._sweepTimer) { clearInterval(this._sweepTimer); this._sweepTimer = null; }
         if (this._persistTimer) { clearInterval(this._persistTimer); this._persistTimer = null; }
+        for (const timer of this._waitTimers.values()) clearTimeout(timer);
+        this._waitTimers.clear();
+        for (const timer of this._startTimers.values()) clearTimeout(timer);
+        this._startTimers.clear();
         if (this.persistFile && this._dirty) {
             try { this._saveSnapshot(); } catch { }
         }
@@ -506,6 +555,14 @@ class WatchSyncServer {
             controlPolicy: opts.controlPolicy === 'everyone' ? 'everyone' : 'host',
             version: 1,
             playlist: sanitizePlaylist(opts.playlist),
+            autoNext: !!opts.autoNext,
+            allowViewerPlaylistAdd: !!opts.allowViewerPlaylistAdd,
+            ended: !!opts.ended,
+            waitForReady: !!opts.waitForReady,
+            waiting: false,
+            playAt: 0,
+            waitStartedAt: 0,
+            waitDeadlineAt: 0,
             members: new Map(),
             chat: [],
             chatSeq: 0,
@@ -569,8 +626,180 @@ class WatchSyncServer {
         for (const res of member.conns) sseSend(res, 'role', payload);
     }
 
+    // ---------- 等待开播 / Ready 屏障 ----------
+
+    _clearWaitTimer(room) {
+        const timer = this._waitTimers.get(room.id);
+        if (timer) {
+            clearTimeout(timer);
+            this._waitTimers.delete(room.id);
+        }
+    }
+
+    _clearStartTimer(room) {
+        const timer = this._startTimers.get(room.id);
+        if (timer) {
+            clearTimeout(timer);
+            this._startTimers.delete(room.id);
+        }
+    }
+
+    _onlineCount(room) {
+        let n = 0;
+        for (const m of room.members.values()) if (m.online) n++;
+        return n;
+    }
+
+    _allOnlineReady(room) {
+        let online = 0;
+        for (const m of room.members.values()) {
+            if (!m.online) continue;
+            online++;
+            if (!m.ready) return false;
+        }
+        return online > 0;
+    }
+
+    /** 取消等待/待开播状态并释放定时器；不改播放时间线（调用方决定随后是暂停还是起播）。 */
+    _cancelWaiting(room) {
+        if (!room) return;
+        this._clearWaitTimer(room);
+        this._clearStartTimer(room);
+        room.waiting = false;
+        room.waitStartedAt = 0;
+        room.waitDeadlineAt = 0;
+        room.playAt = 0;
+        for (const m of room.members.values()) m.ready = false;
+    }
+
+    _scheduleWaitTimeout(room) {
+        this._clearWaitTimer(room);
+        const timeout = Math.max(100, Number(this.waitReadyTimeoutMs) || DEFAULTS.waitReadyTimeoutMs);
+        const timer = setTimeout(() => this._handleWaitTimeout(room.id), timeout);
+        if (typeof timer.unref === 'function') timer.unref();
+        this._waitTimers.set(room.id, timer);
+    }
+
+    /** 进入等待：冻结在 0 秒且暂停，等待在线成员逐个 ready 或超时。 */
+    _beginWaiting(room, now) {
+        if (!room || !room.video) return false;
+        this._cancelWaiting(room);
+        room.waiting = true;
+        room.waitStartedAt = now;
+        room.waitDeadlineAt = now + Math.max(100, Number(this.waitReadyTimeoutMs) || DEFAULTS.waitReadyTimeoutMs);
+        room.playAt = 0;
+        room.paused = true;
+        room.position = 0;
+        room.ended = false;
+        room.serverTime = now;
+        for (const m of room.members.values()) m.ready = false;
+        this._scheduleWaitTimeout(room);
+        return true;
+    }
+
+    /**
+     * 结束等待/提前开始：约定未来 playAt 并保持暂停，到点由服务端定时器切为播放。
+     * 这样旧客户端也能在 playAt 收到 paused:false 后正常起播，而不是提前播放或永久卡住。
+     */
+    _armWaitStart(room, now, forced) {
+        if (!room || !room.video) return false;
+        this._clearWaitTimer(room);
+        this._clearStartTimer(room);
+        const lead = forced ? this.forceStartLeadMs : this.startLeadMs;
+        let playAt = now + Math.max(0, Number(lead) || 0);
+        // 已经约定过更早的 playAt 时，「立即开始」只能提前/保持，不能把开播时间往后推。
+        const existingPlayAt = Number(room.playAt) || 0;
+        if (forced && existingPlayAt > 0 && existingPlayAt < playAt) playAt = existingPlayAt;
+        room.waiting = false;
+        room.waitStartedAt = 0;
+        room.waitDeadlineAt = 0;
+        room.playAt = playAt;
+        room.paused = true;
+        room.position = 0;
+        room.ended = false;
+        room.serverTime = now;
+        for (const m of room.members.values()) m.ready = false;
+        const timer = setTimeout(() => this._releaseWaitStart(room.id, playAt), Math.max(0, playAt - now));
+        if (typeof timer.unref === 'function') timer.unref();
+        this._startTimers.set(room.id, timer);
+        return true;
+    }
+
+    /** playAt 到点：真正放行播放；position=0、serverTime=playAt，客户端按同一锚点起播。 */
+    _releaseWaitStart(roomId, playAt) {
+        const room = this.rooms.get(roomId);
+        if (!room) return;
+        if (Number(room.playAt) !== Number(playAt)) return;
+        this._startTimers.delete(roomId);
+        const now = Date.now();
+        room.playAt = 0;
+        room.waiting = false;
+        room.waitStartedAt = 0;
+        room.waitDeadlineAt = 0;
+        room.paused = false;
+        room.position = 0;
+        room.ended = false;
+        room.serverTime = Number(playAt) || now;
+        room.version += 1;
+        room.updatedAt = now;
+        this._broadcastState(room);
+        this._markDirty();
+    }
+
+    _handleWaitTimeout(roomId) {
+        const room = this.rooms.get(roomId);
+        if (!room || !room.waiting) return;
+        this._waitTimers.delete(roomId);
+        const now = Date.now();
+        if (this._onlineCount(room) > 0) {
+            this._armWaitStart(room, now, false);
+        } else {
+            // 所有人都离线时不制造“无人开播”的假起播，只退出等待并保持暂停。
+            this._cancelWaiting(room);
+        }
+        room.version += 1;
+        room.updatedAt = now;
+        this._broadcastMembers(room);
+        this._broadcastState(room);
+        this._markDirty();
+    }
+
+    _maybeArmWaiting(room, now) {
+        if (!room || !room.waiting) return false;
+        if (!this._allOnlineReady(room)) return false;
+        if (!this._armWaitStart(room, now, false)) return false;
+        room.version += 1;
+        room.updatedAt = now;
+        this._markDirty();
+        return true;
+    }
+
+    /** 上报/清理某个成员的 ready；返回是否改动了房间状态。 */
+    _setMemberReady(room, member, ready, now) {
+        if (!room || !member) return false;
+        if (!room.waiting) {
+            // 开播后晚到的 ready 不参与等待，也不留下陈旧标记。
+            if (member.ready) {
+                member.ready = false;
+                return true;
+            }
+            return false;
+        }
+        const next = ready === true;
+        if (member.ready === next) return false;
+        member.ready = next;
+        if (next && this._allOnlineReady(room)) {
+            this._armWaitStart(room, now, false);
+            room.version += 1;
+            room.updatedAt = now;
+        }
+        this._markDirty();
+        return true;
+    }
+
     /** 把房主转给指定在线成员（或最早加入的在线成员）；生成新 hostToken 并只发给新 host 的 SSE 连接 */
     _transferHost(room, targetMemberId) {
+        if (room.waiting || room.playAt > 0) this._cancelWaiting(room);
         const candidates = Array.from(room.members.values())
             .filter((m) => m.id !== room.host)
             .sort((a, b) => (Number(b.online) - Number(a.online)) || (a.joinedAt - b.joinedAt));
@@ -596,11 +825,20 @@ class WatchSyncServer {
         return next;
     }
 
-    /** 房间已无人时清空视频/播放状态，避免残留视频继续被加载播放或随快照保存 */
+    /** 房间已无人时清空视频/播放列表/自动连播/片尾状态，避免残留状态继续被加载或随快照保存 */
     _clearRoomVideo(room) {
-        if (!room || !room.video) return false;
+        if (!room) return false;
+        const hasPlaylist = Array.isArray(room.playlist) && room.playlist.length > 0;
+        const hasWait = !!(room.waiting || room.playAt > 0 || room.waitForReady);
+        const hasViewerAdd = room.allowViewerPlaylistAdd === true;
+        if (!room.video && !hasPlaylist && !room.autoNext && !room.ended && !hasWait && !hasViewerAdd) return false;
+        this._cancelWaiting(room);
+        room.waitForReady = false;
         room.video = null;
         room.playlist = [];
+        room.autoNext = false;
+        room.allowViewerPlaylistAdd = false;
+        room.ended = false;
         room.paused = true;
         room.position = 0;
         room.rate = 1;
@@ -626,6 +864,8 @@ class WatchSyncServer {
         if (room.members.size === 0) {
             room.emptySince = Date.now();
             if (this._clearRoomVideo(room)) this._markDirty();
+        } else {
+            this._maybeArmWaiting(room, Date.now());
         }
         return true;
     }
@@ -713,6 +953,8 @@ class WatchSyncServer {
             if (sub === 'state' && req.method === 'POST') return this._handleState(req, res, room);
             if (sub === 'chat' && req.method === 'POST') return this._handleChat(req, res, room);
             if (sub === 'heartbeat' && req.method === 'POST') return this._handleHeartbeat(req, res, room);
+            if (sub === 'ready' && req.method === 'POST') return this._handleReady(req, res, room);
+            if (sub === 'playlist' && req.method === 'POST') return this._handlePlaylistAppend(req, res, room);
             return sendJson(res, 404, { ok: false, error: '未知接口' });
         }
 
@@ -793,11 +1035,23 @@ class WatchSyncServer {
         if (room) {
             for (const m of room.members.values()) if (m.online) online++;
         }
+        const hasVideo = !!(room && room.video);
+        const paused = !!(room && room.paused);
+        const ended = !!(room && room.ended);
+        const waiting = !!(room && room.waiting);
+        const waitForReady = !!(room && room.waitForReady);
+        const playAt = Number(room && room.playAt) || 0;
         return sendJson(res, 200, {
             ok: true,
             roomId: id,
             exists: !!room,
-            hasVideo: !!(room && room.video),
+            hasVideo,
+            paused,
+            ended,
+            waiting,
+            waitForReady,
+            playAt,
+            playing: hasVideo && !paused && !ended,
             title: room ? room.title : '',
             online
         });
@@ -819,6 +1073,7 @@ class WatchSyncServer {
                 old.name = cleanName(body.name, old.name);
                 old.lastSeen = now;
                 old.online = false;
+                old.ready = false;
                 this._broadcastMembers(room);
                 if (room.host === old.id) this._sendRole(old, room);
                 return sendJson(res, 200, {
@@ -877,9 +1132,37 @@ class WatchSyncServer {
         const m = room.members.get(String(body.memberId || ''));
         if (!m) return sendJson(res, 404, { ok: false, error: '成员不存在' });
         if (body.key && !tokenMatches(m.key, body.key)) return sendJson(res, 403, { ok: false, error: '成员凭据无效' });
-        m.lastSeen = Date.now();
-        if (body.ready !== undefined) m.ready = !!body.ready;
+        const now = Date.now();
+        m.lastSeen = now;
+        if (body.ready !== undefined) {
+            if (!tokenMatches(m.key, body.key)) return sendJson(res, 403, { ok: false, error: '成员凭据无效' });
+            const staleWait = body.waitStartedAt !== undefined && body.waitStartedAt !== null
+                && Number(body.waitStartedAt) !== Number(room.waitStartedAt);
+            if (!staleWait && this._setMemberReady(room, m, body.ready === true, now)) {
+                this._broadcastMembers(room);
+                this._broadcastState(room);
+            }
+        }
         return sendJson(res, 200, { ok: true, time: m.lastSeen });
+    }
+
+    /** 等待开播期间成员上报开头缓冲就绪；全员就绪后由服务端约定未来 playAt。 */
+    async _handleReady(req, res, room) {
+        const body = await readJsonBody(req, MAX_CHAT_BYTES);
+        const m = room.members.get(String(body.memberId || ''));
+        if (!m) return sendJson(res, 404, { ok: false, error: '成员不存在' });
+        if (!tokenMatches(m.key, body.key)) return sendJson(res, 403, { ok: false, error: '成员凭据无效' });
+        const now = Date.now();
+        m.lastSeen = now;
+        // waitStartedAt 是当前等待轮次的幂等标识：旧轮次迟到的 ready 不能污染新一轮等待。
+        const staleWait = body.waitStartedAt !== undefined && body.waitStartedAt !== null
+            && Number(body.waitStartedAt) !== Number(room.waitStartedAt);
+        if (staleWait) return sendJson(res, 200, { ok: true, stale: true, state: publicState(room) });
+        if (this._setMemberReady(room, m, body.ready !== false, now)) {
+            this._broadcastMembers(room);
+            this._broadcastState(room);
+        }
+        return sendJson(res, 200, { ok: true, state: publicState(room) });
     }
 
     async _handleChat(req, res, room) {
@@ -917,37 +1200,91 @@ class WatchSyncServer {
         const isHostToken = tokenMatches(room.hostToken, token);
         const isEveryone = room.controlPolicy === 'everyone'
             && !!member && tokenMatches(member.key, body.key);
+        // 播放列表与自动连播仅房主可管理；即使 everyone 策略也在修改任何字段前拒绝
+        if ((body.playlist !== undefined || body.autoNext !== undefined) && !isHostToken) {
+            return sendJson(res, 403, { ok: false, error: '只有房主可以管理播放列表和自动连播' });
+        }
+        // “允许观众加视频进播放列表”同样只归房主控制；everyone 控制策略也不得修改它。
+        if (body.allowViewerPlaylistAdd !== undefined && !isHostToken) {
+            return sendJson(res, 403, { ok: false, error: '只有房主可以设置是否允许观众添加视频到播放列表' });
+        }
         if (!isHostToken && !isEveryone) {
             return sendJson(res, 403, { ok: false, error: '只有房主可以控制播放（或房间控制策略为所有人）' });
         }
+        const hasVideoField = 'video' in body;
+        let nextVideo = null;
+        if (hasVideoField) {
+            nextVideo = sanitizeVideo(body.video);
+            if (body.video != null && !nextVideo) return sendJson(res, 400, { ok: false, error: '视频信息无效（仅支持 http/https 直链或 B 站 BV 号）' });
+        }
+        let transferTarget = null;
+        if (body.transferHostTo !== undefined) {
+            // 转让房主永远只认当前房主令牌；即使 controlPolicy 是 everyone 也绝不能静默忽略。
+            if (!isHostToken) return sendJson(res, 403, { ok: false, error: '只有房主可以转让房主' });
+            transferTarget = room.members.get(String(body.transferHostTo || ''));
+            if (!transferTarget) return sendJson(res, 400, { ok: false, error: '目标成员不存在' });
+            if (transferTarget.id === room.host) return sendJson(res, 400, { ok: false, error: '目标已是当前房主' });
+            if (!transferTarget.online) return sendJson(res, 400, { ok: false, error: '目标成员不在线，无法转让房主' });
+        }
         const now = Date.now();
         let changed = false;
+        const terminalEnd = body.ended === true && !(hasVideoField && body.video != null);
+        const timelineTouched = hasVideoField
+            || body.paused !== undefined
+            || body.position !== undefined
+            || body.rate !== undefined
+            || body.ended !== undefined;
+        const timelineProvided = body.paused !== undefined
+            || body.position !== undefined
+            || body.rate !== undefined
+            || body.ended === true;
+        const waitWasActive = !!(room.waiting || room.playAt > 0);
+        let enterWait = false;
+        let waitSettingOff = false;
 
         if (body.title !== undefined) {
             room.title = cleanTitle(body.title);
             changed = true;
         }
-        if ('video' in body) {
-            const nextVideo = sanitizeVideo(body.video);
-            if (body.video != null && !nextVideo) return sendJson(res, 400, { ok: false, error: '视频信息无效（仅支持 http/https 直链或 B 站 BV 号）' });
+        if (body.waitForReady !== undefined) {
+            room.waitForReady = !!body.waitForReady;
+            if (!room.waitForReady) waitSettingOff = true;
+            changed = true;
+        }
+        if (hasVideoField) {
             room.video = nextVideo;
             if (body.position === undefined) room.position = 0;
+            room.ended = false;
+            // 新视频是一次新的开播：旧的等待/待开播状态与 ready 全部作废。
+            if (room.waiting || room.playAt > 0) this._cancelWaiting(room);
+            enterWait = !!(room.waitForReady && nextVideo);
             changed = true;
         }
         if (body.paused !== undefined) {
             room.paused = !!body.paused;
+            if (!terminalEnd) room.ended = false;
             changed = true;
         }
         if (body.position !== undefined) {
             room.position = clampPosition(body.position);
+            if (!terminalEnd) room.ended = false;
             changed = true;
         }
         if (body.rate !== undefined) {
             room.rate = clampRate(body.rate);
+            if (!terminalEnd) room.ended = false;
             changed = true;
         }
         if (body.playlist !== undefined) {
             room.playlist = sanitizePlaylist(body.playlist);
+            changed = true;
+        }
+        if (body.autoNext !== undefined) {
+            room.autoNext = !!body.autoNext;
+            changed = true;
+        }
+        if (body.allowViewerPlaylistAdd !== undefined) {
+            room.allowViewerPlaylistAdd = !!body.allowViewerPlaylistAdd;
             changed = true;
         }
         if (body.controlPolicy !== undefined && isHostToken) {
@@ -957,23 +1294,86 @@ class WatchSyncServer {
                 changed = true;
             }
         }
-        if (body.transferHostTo !== undefined && isHostToken) {
-            const target = room.members.get(String(body.transferHostTo || ''));
-            if (!target) return sendJson(res, 400, { ok: false, error: '目标成员不存在' });
-            if (target.id !== room.host) {
-                this._transferHost(room, target.id);
-                changed = true;
-            }
+        if (transferTarget && transferTarget.id !== room.host) {
+            this._transferHost(room, transferTarget.id);
+            changed = true;
+        }
+        if (terminalEnd) {
+            room.ended = true;
+            room.paused = true;
+            room.position = 0;
+            changed = true;
+        } else if (body.ended === false && room.ended) {
+            room.ended = false;
+            changed = true;
+        }
+        // 等待/待开播期间收到明确的播放、暂停、拖动、结束指令（旧客户端或强制操作）：
+        // 放弃等待并照常应用该指令，避免旧客户端被新字段卡住。
+        if (!enterWait && waitWasActive && timelineProvided) this._cancelWaiting(room);
+        // 房主在等待期间关闭“新视频等待”：不再空等，转入普通开播提前量。
+        if (waitSettingOff && room.waiting) {
+            this._armWaitStart(room, now, false);
+            changed = true;
+        }
+        if (enterWait) {
+            this._beginWaiting(room, now);
+            changed = true;
+        }
+        if (body.forceStart === true && (room.waiting || room.playAt > 0)) {
+            this._armWaitStart(room, now, true);
+            changed = true;
         }
         if (!changed) {
             return sendJson(res, 200, { ok: true, state: publicState(room) });
         }
         if (member) member.lastSeen = now;
+        // 播放列表/标题/策略/房主等元数据变更不改播放时间线；先把仍在播放的房间进度推进到当前时刻，
+        // 否则重置 serverTime 而 position 不动会让所有客户端下一次硬对齐跳回很久以前的位置。
+        if (!timelineTouched && !room.paused && !room.ended && !room.waiting && !(room.playAt > 0)) {
+            const elapsed = Math.max(0, now - room.serverTime);
+            room.position = clampPosition(room.position + elapsed / 1000 * room.rate);
+        }
         room.version += 1;
         room.serverTime = now;
         room.updatedAt = now;
         this._broadcastState(room);
         this._broadcastMembers(room);
+        return sendJson(res, 200, { ok: true, state: publicState(room) });
+    }
+
+    /**
+     * 追加一项视频到播放列表末尾：所有有效成员均可调用，但非房主必须由房主开启
+     * allowViewerPlaylistAdd。此接口只追加、不接收完整列表/顺序，且不修改播放时间线。
+     */
+    async _handlePlaylistAppend(req, res, room) {
+        const body = await readJsonBody(req);
+        const member = room.members.get(String(body.memberId || ''));
+        if (!member) return sendJson(res, 404, { ok: false, error: '成员不存在' });
+        if (!tokenMatches(member.key, body.key)) return sendJson(res, 403, { ok: false, error: '成员凭据无效' });
+        const isHost = member.id === room.host;
+        if (!isHost && !room.allowViewerPlaylistAdd) {
+            return sendJson(res, 403, { ok: false, error: '房主未允许观众添加视频到播放列表' });
+        }
+        const video = sanitizeVideo(body.video);
+        if (!video) return sendJson(res, 400, { ok: false, error: '视频信息无效（仅支持 http/https 直链或 B 站 BV 号）' });
+        if (room.playlist.length >= MAX_PLAYLIST) {
+            return sendJson(res, 409, { ok: false, error: `播放列表已达上限（${MAX_PLAYLIST} 项）` });
+        }
+        if (room.playlist.some((item) => samePlaylistVideo(item, video))) {
+            return sendJson(res, 409, { ok: false, error: '播放列表中已存在同源同分P的视频' });
+        }
+        room.playlist.push(video);
+        const now = Date.now();
+        member.lastSeen = now;
+        // 只改播放列表元数据：播放中的房间先把进度推进到当前时刻，避免下一次状态应用回跳。
+        if (!room.paused && !room.ended && !room.waiting && !(room.playAt > 0)) {
+            const elapsed = Math.max(0, now - room.serverTime);
+            room.position = clampPosition(room.position + elapsed / 1000 * room.rate);
+        }
+        room.version += 1;
+        room.serverTime = now;
+        room.updatedAt = now;
+        this._broadcastState(room);
         return sendJson(res, 200, { ok: true, state: publicState(room) });
     }
 
@@ -1004,6 +1404,7 @@ class WatchSyncServer {
         sseSend(res, 'chat-log', { messages: room.chat.slice(-MAX_CHAT_LOG) });
         this._sendRole(member, room);
         this._broadcastMembers(room);
+        this._broadcastState(room);
 
         // 心跳：注释保活（防 Cloudflare/反代 100s 空闲断连）+ 时间同步事件
         const ping = setInterval(() => {
@@ -1026,8 +1427,11 @@ class WatchSyncServer {
             if (n > 0) this._streamIpCounts.set(ip, n); else this._streamIpCounts.delete(ip);
             if (member.conns.size === 0) {
                 member.online = false;
+                member.ready = false;
                 member.lastSeen = Date.now();
+                this._maybeArmWaiting(room, member.lastSeen);
                 this._broadcastMembers(room);
+                this._broadcastState(room);
             }
         };
         req.on('close', cleanup);
@@ -1053,11 +1457,14 @@ class WatchSyncServer {
                     if (wasHost) this._transferHost(room);
                 }
             }
+            if (this._maybeArmWaiting(room, now)) changed = true;
             if (room.members.size === 0) {
                 if (!room.emptySince) room.emptySince = now;
                 const cleared = this._clearRoomVideo(room);
                 if (cleared) { changed = true; this._markDirty(); }
                 if (now - room.emptySince > this.emptyRoomTtlMs) {
+                    this._clearWaitTimer(room);
+                    this._clearStartTimer(room);
                     this.rooms.delete(id);
                     this._log(`回收空房间 ${id}`);
                     this._markDirty();
@@ -1083,7 +1490,12 @@ class WatchSyncServer {
             if (room.members.size === 0) continue;
             rooms.push({
                 ...room,
-                members: Array.from(room.members.values()).map(({ conns, ...rest }) => ({ ...rest, online: false })),
+                // 等待/ready/未来开播点都是瞬态；快照只保留“以后新视频等待”的偏好。
+                waiting: false,
+                waitStartedAt: 0,
+                waitDeadlineAt: 0,
+                playAt: 0,
+                members: Array.from(room.members.values()).map(({ conns, ...rest }) => ({ ...rest, online: false, ready: false })),
                 _conns: undefined
             });
         }
@@ -1122,6 +1534,15 @@ class WatchSyncServer {
                 controlPolicy: r.controlPolicy === 'everyone' ? 'everyone' : 'host',
                 version: Math.max(1, Math.floor(Number(r.version) || 1)),
                 playlist: sanitizePlaylist(r.playlist),
+                autoNext: !!r.autoNext,
+                allowViewerPlaylistAdd: !!r.allowViewerPlaylistAdd,
+                ended: !!r.ended,
+                waitForReady: !!r.waitForReady,
+                // 旧快照没有等待字段；即使新快照写入了瞬态字段，重启后也从暂停态重新开始，避免无人推进的等待。
+                waiting: false,
+                playAt: 0,
+                waitStartedAt: 0,
+                waitDeadlineAt: 0,
                 members: new Map(),
                 chat: Array.isArray(r.chat) ? r.chat.slice(-MAX_CHAT_LOG) : [],
                 chatSeq: Math.floor(Number(r.chatSeq) || 0),

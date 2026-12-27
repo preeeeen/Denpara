@@ -61,6 +61,20 @@ function isTransientHttpStatus(status) {
     return s === 408 || s === 425 || s === 429 || (s >= 500 && s <= 599);
 }
 
+/** 解析 Retry-After（秒数或 HTTP 日期）为毫秒；缺失/非法返回 0 */
+function parseRetryAfterMs(value, now = Date.now()) {
+    if (value === undefined || value === null) return 0;
+    const s = String(value).trim();
+    if (!s) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+        const ms = Number(s) * 1000;
+        return Number.isFinite(ms) && ms > 0 ? Math.ceil(ms) : 0;
+    }
+    const at = Date.parse(s);
+    if (!Number.isFinite(at)) return 0;
+    return Math.max(0, at - now);
+}
+
 // 房间状态读取 / 房主管理动作遇到瞬时故障（Cloudflare 520 等）时的有限退避间隔（毫秒）
 const ROOM_TRANSIENT_RETRY_DELAYS_MS = [1500, 3000, 5000];
 
@@ -120,6 +134,8 @@ class DrrrClient {
         this._lastSaveAt = 0;
         this._selfEchoes = [];   // 最近收到的“自己发出的 talk”回显（用于送达确认）
         this.onRoomMetaChanged = typeof opts.onRoomMetaChanged === 'function' ? opts.onRoomMetaChanged : null; // 房名/简介等修改成功后立即通知运行时
+        this.roomWelcomeMessage = '';    // 当前房间的房主打招呼（仅房主可从房间状态读取）
+        this.roomWelcomeLoaded = false;  // 是否已从服务器读到当前房间的打招呼设置
     }
 
     _sessionIdentity() {
@@ -540,6 +556,7 @@ class DrrrClient {
         if (res.status !== 200) {
             const err = new DrrrError(`room HTTP ${res.status}`, 'ROOM_HTTP');
             err.status = res.status;
+            err.retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
             throw err;
         }
         let data;
@@ -562,8 +579,8 @@ class DrrrClient {
     _isTransientRoomError(e) {
         if (!e) return false;
         if (isTransientNetworkError(e)) return true;
-        if (e.code === 'ROOM_HTML') return true;
-        if (e.code === 'ROOM_HTTP') {
+        if (e.code === 'ROOM_HTML' || e.code === 'ROOM_STATE_HTML') return true;
+        if (e.code === 'ROOM_HTTP' || e.code === 'ROOM_STATE_HTTP') {
             const status = Number(e.status || ((String(e.message || '').match(/HTTP\s+(\d{3})/i) || [])[1]));
             return isTransientHttpStatus(status);
         }
@@ -590,6 +607,54 @@ class DrrrClient {
             }
         }
         if (lastErr && lastErr.code === 'ROOM_HTML' && !keepRoomOnHtml) this.room = null;
+        throw lastErr;
+    }
+
+    /**
+     * 官方房间状态（GET /json.php）：除房间/成员外还带房主的 welcome_message
+     * 以及新成员的一次性 welcome {id, content}；这些字段不在 /room?api=json 里。
+     * 不覆盖 this.room，调用方按需应用欢迎语字段。
+     */
+    async roomState(flush = false, { timeoutMs = 15000 } = {}) {
+        const extraHeaders = { 'X-Requested-With': 'XMLHttpRequest', Referer: `${BASE}/room/` };
+        if (flush) extraHeaders['Cache-Control'] = 'no-store';
+        const res = await this._fetch(`${BASE}/json.php`, { extraHeaders, timeoutMs });
+        this.jar.absorb(res);
+        const text = await this._text(res);
+        if (res.status !== 200) {
+            const err = new DrrrError(`room state HTTP ${res.status}`, 'ROOM_STATE_HTTP');
+            err.status = res.status;
+            throw err;
+        }
+        let data;
+        try { data = JSON.parse(text); } catch {
+            throw new DrrrError('room state 返回非 JSON', 'ROOM_STATE_HTML', text.slice(0, 120));
+        }
+        if (!data || typeof data !== 'object' || data.error) {
+            throw new DrrrError(`room state 错误：${String((data && data.error) || '空响应').slice(0, 120)}`, 'ROOM_STATE_ERROR');
+        }
+        if (data.profile) {
+            this.profile = data.profile;
+            this.sessionValid = true;
+            this.saveSession();
+        }
+        return data;
+    }
+
+    /** 带有限退避的 roomState（用于写入后回读确认；普通轮询每次只取一次，失败下一轮再试） */
+    async _roomStateRetry(flush = false, { timeoutMs = 15000, retryDelaysMs = ROOM_TRANSIENT_RETRY_DELAYS_MS } = {}) {
+        const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+        let lastErr = null;
+        for (let attempt = 0; attempt <= delays.length; attempt++) {
+            try {
+                return await this.roomState(flush, { timeoutMs });
+            } catch (e) {
+                lastErr = e;
+                if (!this._isTransientRoomError(e) || attempt >= delays.length) break;
+                const waitMs = Math.max(0, Number(delays[attempt]) || 0);
+                if (waitMs > 0) await this._sleep(waitMs);
+            }
+        }
         throw lastErr;
     }
 
@@ -979,6 +1044,15 @@ class DrrrClient {
             if (native && native.kind !== 'roll' && native.kind !== 'share') {
                 return { confirmed: true, accepted: true, attempts: attempt, requestId, native: native.kind };
             }
+            // 普通发言成功时 DRRR 返回 2xx 空响应（或 JSON 回执）；非空纯文本 / JSON error 是服务器的拒绝文案
+            // （例如带附件但正文为空 → “Message is empty!”）。不能当成功反复重发并把“只有本地乐观气泡”留给用户。
+            const serverError = (data && typeof data === 'object' && typeof data.error === 'string') ? data.error.trim() : '';
+            if (!native && (feedback || serverError)) {
+                if (await this._waitForSent(params, before, 800)) {
+                    return { confirmed: true, attempts: attempt, requestId, feedback: feedback || serverError };
+                }
+                throw new DrrrError(`发言被服务器拒绝：${String(feedback || serverError).slice(0, 160)}`, 'SEND_REJECTED');
+            }
 
             // 2xx：服务器接受了；等房间回显确认真的上了墙
             accepted = true;
@@ -1077,13 +1151,13 @@ class DrrrClient {
     }
 
     /**
-     * 房主修改房间设置（房名 / 简介 / 人数上限 / 原版房间选项）。
+     * 房主修改房间设置（房名 / 简介 / 人数上限 / 原版房间选项 / 原生打招呼）。
      * 每项成功后立即更新内存里的 room 并通知运行时，面板/同房间账号无需等下一轮轮询。
      * 遇到 Cloudflare 520 等瞬时故障：读取房间状态有限退避重试；写入后回读确认是否已生效，
      * 已生效按成功处理（不重复改、不误报失败），未生效才重试（设置均为幂等赋值）。
      * @returns {Promise<{changed: string[], replies: string[], patch: object}>}
      */
-    async updateRoom({ name, description, limit, djMode, knockLimit, historyMarker } = {}) {
+    async updateRoom({ name, description, limit, djMode, knockLimit, historyMarker, welcomeMessage } = {}) {
         await this.ensureSession();
         const st = await this._roomJSONRetry();
         if (!st.room) throw new DrrrError('不在任何房间里', 'NOT_IN_ROOM');
@@ -1104,7 +1178,12 @@ class DrrrClient {
         if (djMode !== undefined) ops.push({ field: 'dj_mode', value: djMode ? 'true' : 'false', verify: 'option' });
         if (knockLimit !== undefined) ops.push({ field: 'knock_limit', value: knockLimit ? 'true' : 'false', verify: 'option' });
         if (historyMarker) ops.push({ field: 'history_marker', value: '1', verify: 'option' });
-        if (!ops.length) throw new DrrrError('没有要修改的内容（name/description/limit/djMode/knockLimit/historyMarker 至少填一个）', 'EMPTY_UPDATE');
+        if (welcomeMessage !== undefined && welcomeMessage !== null) {
+            const welcome = String(welcomeMessage).trim();
+            if (welcome.length > 140) throw new DrrrError('房主打招呼不能超过 140 个字符', 'BAD_ROOM_WELCOME');
+            ops.push({ field: 'welcome_message', value: welcome, verify: 'welcome' });
+        }
+        if (!ops.length) throw new DrrrError('没有要修改的内容（name/description/limit/djMode/knockLimit/historyMarker/welcomeMessage 至少填一个）', 'EMPTY_UPDATE');
 
         const changed = [], replies = [];
         const patch = {};
@@ -1117,6 +1196,11 @@ class DrrrClient {
                 if (p.limit !== undefined) room.limit = p.limit;
                 if (p.djMode !== undefined) { room.djMode = p.djMode; room.dj_mode = p.djMode; }
                 if (p.knockLimit !== undefined) { room.knockLimit = p.knockLimit; room.knock_limit = p.knockLimit; room.knockLimited = p.knockLimit; }
+                if (p.welcomeMessage !== undefined) room.welcomeMessage = p.welcomeMessage;
+            }
+            if (p.welcomeMessage !== undefined) {
+                this.roomWelcomeMessage = p.welcomeMessage;
+                this.roomWelcomeLoaded = true;
             }
             if (this.onRoomMetaChanged) { try { this.onRoomMetaChanged({ ...p }); } catch { /* 通知失败不影响已确认的修改 */ } }
         };
@@ -1181,6 +1265,8 @@ class DrrrClient {
                 // 200 但正文不是预期文案 → 可能在告知失败原因（如 Room name is too long / 非房主）
                 const accepted = op.verify === 'text'
                     ? /modified|changed/i.test(text)
+                    : op.verify === 'welcome'
+                    ? /(?:welcome\s+message\s+is\s+(?:saved|modified|changed|not\s+modified)|欢迎语(?:已保存|已修改|已更改|未更改))/i.test(text)
                     : !/not\s+(the\s+)?host|only\s+host|error|fail|invalid|denied|forbidden|not\s+allowed|无权|不能|失败|错误|不是房主|仅房主/i.test(text);
                 if (!accepted) {
                     throw new DrrrError(`服务器未接受（${field}）：${text.slice(0, 100)}`, 'ROOM_UPDATE_REJECTED');
@@ -1194,6 +1280,7 @@ class DrrrClient {
             else if (field === 'room_limit') applyPatch({ limit: Number(value) });
             else if (field === 'dj_mode') applyPatch({ djMode: value === 'true' });
             else if (field === 'knock_limit') applyPatch({ knockLimit: value === 'true' });
+            else if (field === 'welcome_message') applyPatch({ welcomeMessage: value });
             // 只在两项之间等待；最后一项成功后立即返回，避免白白多等 5 秒
             if (oi < ops.length - 1) await this._sleep(5000);   // 连改多项时留足间隔，避免 "Slow down"
         }
@@ -1206,6 +1293,12 @@ class DrrrClient {
      */
     async _roomUpdateApplied(field, value) {
         if (field === 'history_marker') return false;
+        if (field === 'welcome_message') {
+            try {
+                const st = await this._roomStateRetry(true);
+                return !!(st && typeof st.welcome_message === 'string' && st.welcome_message === String(value));
+            } catch { return false; }
+        }
         let room = null;
         try {
             const st = await this._roomJSONRetry(true, { keepRoomOnHtml: true });
@@ -1295,4 +1388,4 @@ class DrrrClient {
     get currentRoom() { return this.room; }
 }
 
-module.exports = { DrrrClient, DrrrError, CookieJar, BASE, DEVICE_UAS, DEVICE_LABELS, normalizeDevice };
+module.exports = { DrrrClient, DrrrError, CookieJar, BASE, DEVICE_UAS, DEVICE_LABELS, normalizeDevice, parseRetryAfterMs };

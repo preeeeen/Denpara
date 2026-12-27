@@ -5,6 +5,7 @@
 
 const { debouncedSaver } = require('./store');
 const { BanEnforcer, isUserId, isWhitelisted } = require('./banlist');
+const { RoomActions } = require('./room-actions');
 const { normalizeAttachmentUrl, findMentionIds, parseDrrrCommand } = require('./talk');
 const { callProvider } = require('./providers');
 const personal = require('./personal');
@@ -118,15 +119,25 @@ class AIBrain {
         this.music = opts.music || null;
         // 黑名单（由 index.js 注入；无界面，靠 /封禁 与面板名单维护）
         this.banlist = opts.banlist || null;
+        // 状态刷新回调（面板 SSE）
+        this.requestStateRefresh = opts.requestStateRefresh || (() => { });
+        // 房间管理动作唯一执行层；生产由 AccountRuntime 注入，单独构造 AIBrain 时提供兼容默认实例
+        this.roomActions = opts.roomActions || new RoomActions({
+            client: this.client,
+            banlist: this.banlist,
+            isWhitelisted: (user) => this.isWhitelisted(user),
+            getChatLogs: () => this.chatLogs || [],
+            log: (line) => this.logLine(line),
+            requestStateRefresh: this.requestStateRefresh
+        });
         this.banEnforcer = this.banlist
             ? new BanEnforcer({
                 client: this.client, list: this.banlist,
                 whitelist: this.whitelist,
-                log: (line) => this.logLine(line)
+                log: (line) => this.logLine(line),
+                roomActions: this.roomActions
             })
             : null;
-        // 状态刷新回调（面板 SSE）
-        this.requestStateRefresh = opts.requestStateRefresh || (() => { });
     }
 
     get cfg() { return this.config.ai || (this.config.ai = {}); }
@@ -479,16 +490,26 @@ class AIBrain {
                 return;
             }
             case 'room-name':
-                logDone();
                 mute(['new-description', 'room-profile']);
-                await this.client.updateRoom({ name: out });
-                this.requestStateRefresh?.();
+                {
+                    const r = await this.roomActions.updateRoom({ name: out }, { source: 'event' });
+                    if (!r.ok) {
+                        this.logLine(`⚠️ 自定义事件「${name}」→ 修改房名（${ctx.eventKey}）失败：${String(r.error || '').slice(0, 120)}`);
+                        return;
+                    }
+                }
+                logDone();
                 return;
             case 'room-desc':
-                logDone();
                 mute(['new-description', 'room-profile']);
-                await this.client.updateRoom({ description: out });
-                this.requestStateRefresh?.();
+                {
+                    const r = await this.roomActions.updateRoom({ description: out }, { source: 'event' });
+                    if (!r.ok) {
+                        this.logLine(`⚠️ 自定义事件「${name}」→ 修改房间简介（${ctx.eventKey}）失败：${String(r.error || '').slice(0, 120)}`);
+                        return;
+                    }
+                }
+                logDone();
                 return;
             case 'room-limit': {
                 if (!/^\d+$/.test(out)) {
@@ -500,10 +521,15 @@ class AIBrain {
                     this.logLine(`⚠️ 自定义事件「${name}」→ 修改人数上限：${out.slice(0, 20)} 不是 2~50 的整数，跳过`);
                     return;
                 }
-                logDone();
                 mute(['new-description', 'room-profile']);
-                await this.client.updateRoom({ limit: n });
-                this.requestStateRefresh?.();
+                {
+                    const r = await this.roomActions.updateRoom({ limit: n }, { source: 'event' });
+                    if (!r.ok) {
+                        this.logLine(`⚠️ 自定义事件「${name}」→ 修改人数上限（${ctx.eventKey}）失败：${String(r.error || '').slice(0, 120)}`);
+                        return;
+                    }
+                }
+                logDone();
                 return;
             }
             case 'kick':
@@ -511,35 +537,28 @@ class AIBrain {
             case 'unban':
             case 'handover': {
                 const target = out;
-                if (rule.action === 'kick' || rule.action === 'ban') {
-                    // 保护白名单原有语义不能被自定义事件绕过：按房间成员解析身份后检查
-                    const users = (this.client && this.client.room && Array.isArray(this.client.room.users)) ? this.client.room.users : [];
-                    const low = target.toLowerCase();
-                    const targetUser = users.find(u => u && (
-                        (u.name && String(u.name).trim() === target)
-                        || (u.id && String(u.id).toLowerCase() === low)
-                    )) || null;
-                    const who = targetUser || { name: target };
-                    if (this.isWhitelisted(who)) {
-                        this.logLine(`🛡 自定义事件「${name}」→ ${rule.action}：${target.slice(0, 40)} 在白名单内，跳过`);
-                        return;
-                    }
-                }
-                logDone();
                 if (rule.action === 'kick') {
                     mute(['kick']);
-                    await this.client.kick(target);
                 } else if (rule.action === 'ban') {
                     mute(['ban']);
-                    await this.client.ban(target);
                 } else if (rule.action === 'unban') {
                     mute(['unban']);
-                    await this.client.unban(target);
                 } else {
                     mute(['new-host']);
-                    await this.client.handover(target);
                 }
-                this.requestStateRefresh?.();
+                const r = rule.action === 'kick' ? await this.roomActions.kickMember(target, { source: 'event' })
+                    : rule.action === 'ban' ? await this.roomActions.banRoomMember(target, { source: 'event' })
+                        : rule.action === 'unban' ? await this.roomActions.unbanRoomMember(target, { source: 'event' })
+                            : await this.roomActions.transferHost(target, { source: 'event' });
+                if (!r.ok) {
+                    if (r.code === 'WHITELISTED') {
+                        this.logLine(`🛡 自定义事件「${name}」→ ${rule.action}：${target.slice(0, 40)} 在白名单内，跳过`);
+                    } else {
+                        this.logLine(`⚠️ 自定义事件「${name}」→ ${action.label}（${ctx.eventKey}）失败：${String(r.error || '').slice(0, 120)}`);
+                    }
+                    return;
+                }
+                logDone();
                 return;
             }
             default:
@@ -627,15 +646,14 @@ class AIBrain {
             await this._sendCommandFailure('host-handover', talk, '你已经是房主啦');
             return true;
         }
-        try {
-            await this.client.handover(from.id);
+        const r = await this.roomActions.transferHost(from.id, { source: 'command' });
+        if (r.ok) {
             this.logLine(`👑 房主已移交给 ${from.name}`);
             await this._sendCommandResult('host-handover', talk, `👑 房主已移交给 ${from.name}`);
-        } catch (e) {
-            this.logLine(`⚠️ 房主移交失败: ${e.message}`);
-            await this._sendCommandFailure('host-handover', talk, `房主移交失败：${String(e.message).slice(0, 80)}`);
+        } else {
+            this.logLine(`⚠️ 房主移交失败: ${r.error}`);
+            await this._sendCommandFailure('host-handover', talk, `房主移交失败：${String(r.error || '').slice(0, 80)}`);
         }
-        this.requestStateRefresh();
         return true;
     }
 
@@ -649,25 +667,24 @@ class AIBrain {
             return true;
         }
         val = String(val || '').trim();
-        try {
-            if (!val) {
-                const cur = kind === '房名' ? room.name
-                    : kind === '简介' ? (room.description || '（空）')
-                        : String(room.limit);
-                await this.sendMeAsBot(`当前${kind}：${cur}`).catch(() => { });
-                return true;
-            }
-            const patch = kind === '房名' ? { name: val }
-                : kind === '简介' ? { description: val }
-                    : { limit: val };
-            const r = await this.client.updateRoom(patch);
-            this.logLine(`🛠️ 房间设置已修改（${kind}）: ${r.replies.join(' | ')}`);
-            await this._sendCommandResult(cmdId, talk, `✅ ${kind}已修改：${val.slice(0, 40)}`);
-        } catch (e) {
-            this.logLine(`⚠️ 房间设置修改失败（${kind}）: ${e.message}`);
-            await this._sendCommandFailure(cmdId, talk, `${kind}修改失败：${String(e.message).slice(0, 80)}`);
+        if (!val) {
+            const cur = kind === '房名' ? room.name
+                : kind === '简介' ? (room.description || '（空）')
+                    : String(room.limit);
+            await this.sendMeAsBot(`当前${kind}：${cur}`).catch(() => { });
+            return true;
         }
-        this.requestStateRefresh();
+        const patch = kind === '房名' ? { name: val }
+            : kind === '简介' ? { description: val }
+                : { limit: val };
+        const r = await this.roomActions.updateRoom(patch, { source: 'command' });
+        if (r.ok) {
+            this.logLine(`🛠️ 房间设置已修改（${kind}）: ${(r.replies || []).join(' | ')}`);
+            await this._sendCommandResult(cmdId, talk, `✅ ${kind}已修改：${val.slice(0, 40)}`);
+        } else {
+            this.logLine(`⚠️ 房间设置修改失败（${kind}）: ${r.error}`);
+            await this._sendCommandFailure(cmdId, talk, `${kind}修改失败：${String(r.error || '').slice(0, 80)}`);
+        }
         return true;
     }
 
@@ -688,7 +705,7 @@ class AIBrain {
             tryRemove(who.id);
             tryRemove(who.name);
 
-            const isHost = this.banEnforcer ? this.banEnforcer.isHost() : false;
+            const isHost = this.roomActions ? this.roomActions.isHost() : false;
             const room = this.client.room;
             const hasBannedField = !!(room && (Array.isArray(room.banned) || Array.isArray(room.bans)));
             const banned = this._roomBanned(room);
@@ -709,12 +726,12 @@ class AIBrain {
                 msg = removed ? `✅ 已从本地名单移除：${who.name}（房间封禁列表里没有这个人）` : `ℹ️ ${who.name} 不在本地名单，也不在房间封禁列表里`;
                 customOk = removed;
             } else {
-                try {
-                    await this.client.unbanUser(who.id, who.name);
+                const r = await this.roomActions.unbanRoomMember({ id: who.id, name: who.name }, { source: 'command' });
+                if (r.ok) {
                     msg = `✅ 已解封 ${who.name}（本地名单 + 房间封禁）`;
                     customOk = true;
-                } catch (e) {
-                    msg = `✅ 已从本地名单移除；房间解封失败：${String(e.message).slice(0, 50)}`;
+                } else {
+                    msg = `✅ 已从本地名单移除；房间解封失败：${String(r.error || '').slice(0, 50)}`;
                 }
             }
 
@@ -725,33 +742,48 @@ class AIBrain {
             return true;
         }
 
-        // 封禁：先入名单（持久化），人若在房间里且我是房主则立刻封
-        const r = this.banlist.add(raw);
-        const target = this.banEnforcer ? this.banEnforcer.findUser(raw) : null;
-        if (target && target.id) this.banlist.remember(target.id, target.name);
+        // 封禁：先入名单（持久化），人若在房间里且我是房主则立刻封。
+        // 人已经离房时，从聊天记录/本地记录里找回已知 ID，与名字一起写入名单；
+        // 有显式 32 位 ID 时直接按 ID 记，对方改名重进也能命中。
+        const target = this.roomActions ? this.roomActions.findRoomUser(raw) : null;
         if (target && this.isWhitelisted(target)) {
             // 白名单内的人：不加入黑名单、不封禁
-            this.banlist.remove(raw);
             await this._sendCommandFailure('ban', talk, `🛡 ${target.name || raw} 在白名单内，不能封禁`);
             return true;
         }
-        const isHost = this.banEnforcer ? this.banEnforcer.isHost() : false;
+        const rawIsId = isUserId(raw);
+        const who = this._resolveIdentity(raw);
+        const identity = target
+            ? { id: target.id || '', name: target.name || '' }
+            : { id: who.id || '', name: rawIsId ? (who.name || '') : raw };
+        const add = this.banlist.addUser(identity);
+        const isHost = this.roomActions ? this.roomActions.isHost() : false;
         let msg;
         let customOk = false;
-        if (!r.ok && !target) {
-            msg = `ℹ️ ${raw} 已在黑名单里`;
+        if (!add.ok) {
+            msg = `⚠️ 加入黑名单失败：${add.reason || '内容为空'}`;
         } else if (target && isHost) {
-            const ok = await this.banEnforcer.banUser(target, '主人指令');
-            msg = ok ? `⛔ 已封禁 ${target.name}` : '⚠️ 已加入黑名单，但封禁失败（详见日志）';
-            customOk = !!ok;
+            const r = await this.roomActions.banRoomMember(target, { source: 'command' });
+            if (r.ok) {
+                msg = `⛔ 已封禁 ${target.name}`;
+                this.logLine(`⛔ 已封禁黑名单用户：${target.name || target.id}（主人指令）`);
+                customOk = true;
+            } else {
+                msg = '⚠️ 已加入黑名单，但封禁失败（详见日志）';
+                this.logLine(`❌ 封禁 ${target.name || target.id} 失败：${r.error || '未知错误'}`);
+            }
         } else if (target) {
-            msg = `📋 已加入黑名单：${raw}（我当前不是房主，暂时封不了）`;
-            customOk = !!r.ok;
-        } else {
+            msg = add.added > 0
+                ? `📋 已加入黑名单：${raw}（我当前不是房主，暂时封不了）`
+                : `ℹ️ ${raw} 已在黑名单里（我当前不是房主）`;
+            customOk = add.added > 0;
+        } else if (add.added > 0) {
             msg = `📋 已加入黑名单：${raw}（不在房间，进房即封）`;
-            customOk = !!r.ok;
+            customOk = true;
+        } else {
+            msg = `ℹ️ ${raw} 已在黑名单里`;
         }
-        this.logLine(`📋 黑名单${r.ok ? '加入' : '已存在'}：${raw}${target ? '（目标在房间）' : ''}`);
+        this.logLine(`📋 黑名单${add.added > 0 ? '加入' : '已存在'}：${raw}${target ? '（目标在房间）' : (identity.id ? '（已记录ID）' : '')}`);
         if (customOk) await this._sendCommandResult('ban', talk, msg);
         else await this._sendCommandFailure('ban', talk, msg);
         this.requestStateRefresh();
@@ -774,15 +806,10 @@ class AIBrain {
 
     /** 房间封禁列表（DRRR 的 room.banned / room.bans，字段缺失时返回 []） */
     _roomBanned(room) {
-        const r = room || this.client.room;
-        const raw = r && (r.banned || r.bans);
-        let arr = [];
-        if (Array.isArray(raw)) arr = raw;
-        else if (raw && typeof raw === 'object') arr = Object.values(raw);
-        return arr.map(x => typeof x === 'string'
-            ? { id: x, name: '' }
-            : { id: String((x && x.id) || ''), name: String((x && x.name) || '') })
-            .filter(x => x.id);
+        if (this.roomActions && typeof this.roomActions.roomBanned === 'function') {
+            return this.roomActions.roomBanned(room);
+        }
+        return [];
     }
 
     /**
@@ -791,36 +818,11 @@ class AIBrain {
      * 人已经退房时，靠后两者仍能找到 ID / 名字
      */
     _resolveIdentity(value) {
+        if (this.roomActions && typeof this.roomActions.resolveIdentity === 'function') {
+            return this.roomActions.resolveIdentity(value);
+        }
         const raw = String(value || '').trim();
-        if (!raw) return { id: '', name: '' };
-        const byId = isUserId(raw);
-        const key = raw.toLowerCase();
-        const match = (x) => byId
-            ? String((x && x.id) || '').toLowerCase() === key
-            : String((x && x.name) || '').toLowerCase() === key;
-
-        const u = ((this.client.room && this.client.room.users) || []).find(match);
-        if (u && u.id) return { id: u.id, name: u.name || '', from: '房间成员' };
-
-        const b = this._roomBanned().find(match);
-        if (b && b.id) return { id: b.id, name: b.name || '', from: '房间封禁列表' };
-
-        if (byId) {
-            const n = this.banlist.findNameById(raw);
-            if (n) return { id: raw.toLowerCase(), name: n, from: '本地记录' };
-        } else {
-            const id = this.banlist.findIdByName(raw);
-            if (id) return { id, name: raw, from: '本地记录' };
-        }
-
-        for (let i = this.chatLogs.length - 1; i >= 0; i--) {
-            const f = this.chatLogs[i] && this.chatLogs[i].from;
-            if (!f || !f.id) continue;
-            if (byId ? String(f.id).toLowerCase() === key : String(f.name || '').toLowerCase() === key) {
-                return { id: f.id, name: f.name || '', from: '聊天记录' };
-            }
-        }
-        return byId ? { id: raw.toLowerCase(), name: '' } : { id: '', name: raw };
+        return isUserId(raw) ? { id: raw.toLowerCase(), name: '', from: '' } : { id: '', name: raw, from: '' };
     }
 
     /** /查ID <名字>：查 32 位用户 ID（人退房后也能从记录里查到） */
@@ -1321,11 +1323,14 @@ class AIBrain {
         const action = st.violations[name] > 2 ? 'ban' : 'kick';
         this.logLine(`🚨 正在尝试${action === 'ban' ? '封禁' : '踢出'} ${name}...`);
         (async () => {
-            try {
-                await this.client[action](id || name);
+            const target = { id: id || '', name };
+            const r = action === 'ban'
+                ? await this.roomActions.banRoomMember(target, { source: 'guard' })
+                : await this.roomActions.kickMember(target, { source: 'guard' });
+            if (r.ok) {
                 this.logLine(`✅ 已${action === 'ban' ? '封禁' : '踢出'} ${name}`);
-            } catch (e) {
-                this.logLine(`❌ ${action} 失败: ${e.message}`);
+            } else {
+                this.logLine(`❌ ${action} 失败: ${r.error || '未知错误'}`);
             }
         })();
     }
@@ -1938,6 +1943,15 @@ class AIBrain {
         return Date.now() + Math.max(30000, intervalMs + (Math.random() * 2 - 1) * jitterMs);
     }
 
+    /** 定时播报样式；旧配置缺 hourlyStyle 时沿用原 meMode 语义 */
+    _resolveHourlyStyle() {
+        const raw = String(this.cfg.hourlyStyle || '').trim().toLowerCase();
+        if (raw === 'normal' || raw === 'quiet' || raw === 'action') return raw;
+        const defaultMe = this.cfg.type !== 'chat';
+        const meOn = this.cfg.meMode === undefined ? defaultMe : !!this.cfg.meMode;
+        return meOn ? 'quiet' : 'normal';
+    }
+
     checkHourlyBroadcast() {
         if (!this.cfg.toggles || !this.cfg.toggles.hourly) {
             this._schedNextAt = 0;
@@ -1964,10 +1978,22 @@ class AIBrain {
         const tpl = list[Math.floor(Math.random() * list.length)];
         this._lastHourlyMessage = tpl;
         const text = this._renderSchedule(tpl);
-        if (text) this.sendAsBot(text).catch(e => this.logLine(`❌ 定时播报失败: ${e.message}`));
+        if (!text) return;
+        const style = this._resolveHourlyStyle();
+        if (style === 'action') {
+            const actionText = /^\/me(?:\s|$)/i.test(text) ? text : '/me ' + text;
+            this.sendAsBot(actionText).catch(e => this.logLine(`❌ 定时播报失败: ${e.message}`));
+        } else {
+            this.sendAsBot(text, { forceQuiet: style === 'quiet' }).catch(e => this.logLine(`❌ 定时播报失败: ${e.message}`));
+        }
     }
 
     // ---------- 日结 / 日记 ----------
+    /** AI 日记自动生成开关（config.ai.toggles.diary；缺省开启，保持旧行为） */
+    get diaryEnabled() {
+        return !(this.cfg && this.cfg.toggles && this.cfg.toggles.diary === false);
+    }
+
     /** 每天写日记的时间（config.ai.diaryTime，默认 23:57） */
     get diaryTime() {
         const raw = String((this.cfg && this.cfg.diaryTime) || '23:57').trim();
@@ -2041,6 +2067,7 @@ class AIBrain {
     async triggerDailySummary(opts = {}) {
         const day = opts.dateStr || nowDate();
         const label = opts.label || '';
+        if (opts.scheduled && !this.diaryEnabled) { this.logLine('📔 自动 AI 日记已关闭，跳过日结'); return false; }
         if (!this.aiEnabled) { this.logLine("🔇 AI 未开启，跳过日结"); return false; }
         if (!this._activeAis().length) return false;
         if (opts.scheduled && this._mem.lastDiaryDate === day) {
@@ -2123,6 +2150,7 @@ ${logText}`;
      */
     async checkMissingDiaries({ reason = '', lookbackDays = 7, maxPerRun = 2 } = {}) {
         if (this._diaryBackfillBusy) return { written: 0, busy: true };
+        if (!this.diaryEnabled) return { written: 0, disabled: true };
         if (!this.aiEnabled || !this._activeAis().length) return { written: 0 };
         this._diaryBackfillBusy = true;
         try {
@@ -2151,6 +2179,7 @@ ${logText}`;
 
     /** 固定时段（02:07 / 08:07 / 14:07 / 20:07）检查漏写日记；启动 3 分钟后也查一次 */
     checkMissingDiariesIfDue() {
+        if (!this.diaryEnabled) return;
         if (!this.aiEnabled || !this._activeAis().length) return;
         if (!this._startupDiaryInit) {
             this._startupDiaryInit = true;
@@ -2171,6 +2200,7 @@ ${logText}`;
 
     /** 每分钟检查：到点（默认 23:57）写当日总结与日记（当天已有也会用全天记录重写一份） */
     checkDailySummary() {
+        if (!this.diaryEnabled) return;
         const t = this.diaryTime;
         const now = new Date();
         if (now.getHours() !== t.hour || now.getMinutes() !== t.minute) return;

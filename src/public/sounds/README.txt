@@ -9,4 +9,4 @@ knock-mid.wav   敲门（短间隔）
 knock-end.wav   敲门（结束）
 
 前端播放逻辑见 src/public/app.js 的 playTalkSound()，
-开关：config.json → client.soundEffects（配置抽屉「音效（全局）」）。
+开关：config.json → client.soundEffects（配置抽屉「全局设置 → 音效」）。

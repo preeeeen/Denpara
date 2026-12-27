@@ -1,25 +1,50 @@
 #!/usr/bin/env node
 // 扫描 Denpara 源码，生成 docs/dev/SYMBOL_MAP.md 的符号索引（无依赖）。
 // 既识别普通顶层声明，也识别 UMD/IIFE 包装模块内同一缩进层的函数、箭头函数和 prototype 方法。
-// 用法：node docs/dev/tools/refresh-symbol-map.js --root . --out docs/dev/SYMBOL_MAP.md
+// 用法：
+//   node docs/dev/tools/refresh-symbol-map.js --root . --out docs/dev/SYMBOL_MAP.md
+//   node docs/dev/tools/refresh-symbol-map.js --root . --symbol <符号名> [--json]
+//   node docs/dev/tools/refresh-symbol-map.js --root . --file <相对路径> [--json]
+//   node docs/dev/tools/refresh-symbol-map.js --root . --check
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
 function parseArgs(argv) {
-    const out = {};
+    const out = { symbols: [], files: [] };
     for (let i = 0; i < argv.length; i++) {
-        if (argv[i] === '--root') out.root = argv[++i];
-        else if (argv[i] === '--out') out.out = argv[++i];
-        else if (argv[i] === '--help' || argv[i] === '-h') out.help = true;
+        const a = argv[i];
+        if (a === '--root') out.root = argv[++i];
+        else if (a === '--out') out.out = argv[++i];
+        else if (a === '--symbol') out.symbols.push(argv[++i]);
+        else if (a === '--file') out.files.push(argv[++i]);
+        else if (a === '--check') out.check = true;
+        else if (a === '--json') out.json = true;
+        else if (a === '--help' || a === '-h') out.help = true;
     }
     return out;
 }
 const args = parseArgs(process.argv.slice(2));
+function usage() {
+    console.log([
+        'Usage:',
+        '  node refresh-symbol-map.js [--root <denpara-root>] [--out <SYMBOL_MAP.md>]',
+        '  node refresh-symbol-map.js [--root <denpara-root>] --symbol <name> [--json]',
+        '  node refresh-symbol-map.js [--root <denpara-root>] --file <rel-path> [--json]',
+        '  node refresh-symbol-map.js [--root <denpara-root>] --check [--out <SYMBOL_MAP.md>]',
+        '',
+        '默认生成 SYMBOL_MAP.md；--symbol/--file 只查询不写文件；--check 检查索引是否过期（过期退出码 1）。'
+    ].join('\n'));
+}
 if (args.help) {
-    console.log('Usage: node refresh-symbol-map.js [--root <denpara-root>] [--out <SYMBOL_MAP.md>]');
+    usage();
     process.exit(0);
 }
+if ((args.symbols.length || args.files.length) && args.check) {
+    console.error('--check 不能与 --symbol/--file 同时使用');
+    process.exit(2);
+}
+
 function looksLikeDenparaRoot(dir) {
     try {
         const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -58,10 +83,13 @@ const descriptions = {
     'src/presence.js': 'PresenceDeduper 成员在场去重辅助',
     'src/colors.js': '名字颜色映射与持久化',
     'src/hanconv.js': '简繁转换',
+    'src/imagehost.js': '图床适配：默认 Denpara 专用上传接口/自建接口、配置规范化与 URL 校验',
     'src/server.js': 'PanelServer：HTTP 静态资源/API/SSE/配置保存/更新路由',
+    'src/skins.js': '皮肤包扫描/校验/静态资源解析（内置 src/skins + 用户 data/skins 文件夹或 zip）',
     'src/lanshare.js': '局域网分享网关：独立内网端口 / 可选密码与会话 / 白名单反向代理与脱敏',
     'src/watch-sync-server.js': '一起看视频独立同步服务：房间元数据/成员/SSE/聊天/时间接口与 DRRR 房间自动绑定（零依赖 CLI）',
     'src/watch.js': '一起看视频本地桥接：data/watch.json 配置/同步服务转发/本机媒体代理/B 站解析',
+    'src/watch-search-sources.js': '一起看搜索源配置与适配：内置 bilibili 分类搜索 + 苹果 CMS 直链源',
     'src/updater.js': '在线更新：GitHub 分支版本检查 / ZIP 解压 / 敏感信息复制 / 程序替换',
     'src/personal.js': '个人化后端默认值（不要写死私人值）',
     'src/public/personal.js': '个人化前端文案（不要写死私人值）',
@@ -134,55 +162,145 @@ function prototypeMethods(lines) {
     return [...groups.entries()].map(([name, members]) => ({ name, members }));
 }
 
-let md = '# Denpara 符号索引（自动生成）\n\n';
-md += '> 由 `tools/refresh-symbol-map.js` 扫描当前源码生成，**不要手改**；修改代码后重新运行工具即可。\n';
-md += '> 行号只用于快速定位；文件变化后优先按符号名搜索。项目内命令：`node docs/dev/tools/refresh-symbol-map.js --root . --out docs/dev/SYMBOL_MAP.md`。\n\n';
-md += '## 文件概览\n\n| 文件 | 行数 | 职责 |\n|---|---:|---|\n';
-for (const rel of files) {
-    const n = linesOf(rel).length;
-    md += `| \`${rel}\` | ${n} | ${escapeMd(descriptions[rel] || '')} |\n`;
-}
-
-for (const rel of files) {
-    if (!rel.endsWith('.js')) continue;
+function routeRows(rel) {
+    const rows = [];
+    if (rel !== 'src/server.js') return rows;
     const lines = linesOf(rel);
-    const classes = classSpans(lines);
-    const funcs = topFunctions(lines).filter(f => !classes.some(c => f.line > c.line && f.line < (c.end || 1e9)));
-    const protos = prototypeMethods(lines);
-    if (!classes.length && !funcs.length && !protos.length) continue;
-    md += `\n## ${rel}\n\n`;
-    for (const c of classes) {
-        md += `- **class \`${c.name}\`** — L${c.line}\n`;
-        if (c.members.length) {
-            md += '\n  ' + c.members.map(m => `\`${m.name}\` L${m.line}`).join(' · ') + '\n\n';
+    for (let i = 0; i < lines.length; i++) {
+        const t = lines[i].trim();
+        if (/^(?:if \()?.*\bp === '\/api\/[^']+'/.test(t) || /^if \(.*p\.startsWith\('\/api\/[^']+'\)/.test(t)) {
+            const expr = t.replace(/^if\s*\(/, '').replace(/\)\s*\{?\s*$/, '').replace(/^\{/, '').trim();
+            const m = t.match(/'(\/api\/[^']+)'/);
+            rows.push({ line: i + 1, expr, route: m ? m[1] : expr });
         }
     }
-    if (funcs.length) {
-        md += '- 顶层函数/箭头函数：' + funcs.map(f => `\`${f.name}\` L${f.line}`).join(' · ') + '\n';
-    }
-    for (const p of protos) {
-        md += `- **\`${p.name}.prototype\` 方法**：` + p.members.map(m => `\`${m.name}\` L${m.line}`).join(' · ') + '\n';
-    }
+    return rows;
 }
 
-// server 路由
-md += '\n## HTTP 路由（src/server.js）\n\n| 行 | 条件/路由 |\n|---:|---|\n';
-const serverLines = linesOf('src/server.js');
-for (let i = 0; i < serverLines.length; i++) {
-    const t = serverLines[i].trim();
-    if (/^(?:if \()?.*\bp === '\/api\/[^']+'/.test(t) || /^if \(.*p\.startsWith\('\/api\/[^']+'\)/.test(t)) {
-        const expr = t.replace(/^if\s*\(/, '').replace(/\)\s*\{?\s*$/, '').replace(/^\{/, '').trim();
-        md += `| ${i + 1} | \`${escapeMd(expr)}\` |\n`;
+function loadModel() {
+    const model = [];
+    for (const rel of files) {
+        const lines = linesOf(rel);
+        const classes = classSpans(lines);
+        const funcs = topFunctions(lines).filter(f => !classes.some(c => f.line > c.line && f.line < (c.end || 1e9)));
+        const protos = prototypeMethods(lines);
+        model.push({ rel, lines, lineCount: lines.length, classes, funcs, protos, routes: routeRows(rel) });
     }
+    return model;
+}
+const model = loadModel();
+
+function buildMarkdown() {
+    let md = '# Denpara 符号索引（自动生成）\n\n';
+    md += '> 由 `tools/refresh-symbol-map.js` 扫描当前源码生成，**不要手改**；修改代码后重新运行工具即可。\n';
+    md += '> 行号只用于快速定位；文件变化后优先按符号名搜索。项目内命令：`node docs/dev/tools/refresh-symbol-map.js --root . --out docs/dev/SYMBOL_MAP.md`。\n';
+    md += '> 查询（不要整读本文件）：`--symbol <名>` 或 `--file <相对路径>`，可加 `--json`；生成后用 `--check` 确认索引未过期。\n\n';
+    md += '## 文件概览\n\n| 文件 | 行数 | 职责 |\n|---|---:|---|\n';
+    for (const m of model) {
+        md += `| \`${m.rel}\` | ${m.lineCount} | ${escapeMd(descriptions[m.rel] || '')} |\n`;
+    }
+    for (const m of model) {
+        if (!m.rel.endsWith('.js')) continue;
+        if (!m.classes.length && !m.funcs.length && !m.protos.length) continue;
+        md += `\n## ${m.rel}\n\n`;
+        for (const c of m.classes) {
+            md += `- **class \`${c.name}\`** — L${c.line}\n`;
+            if (c.members.length) {
+                md += '\n  ' + c.members.map(mm => `\`${mm.name}\` L${mm.line}`).join(' · ') + '\n\n';
+            }
+        }
+        if (m.funcs.length) {
+            md += '- 顶层函数/箭头函数：' + m.funcs.map(f => `\`${f.name}\` L${f.line}`).join(' · ') + '\n';
+        }
+        for (const p of m.protos) {
+            md += `- **\`${p.name}.prototype\` 方法**：` + p.members.map(mm => `\`${mm.name}\` L${mm.line}`).join(' · ') + '\n';
+        }
+    }
+    // server 路由
+    const server = model.find(m => m.rel === 'src/server.js');
+    md += '\n## HTTP 路由（src/server.js）\n\n| 行 | 条件/路由 |\n|---:|---|\n';
+    for (const r of server ? server.routes : []) md += `| ${r.line} | \`${escapeMd(r.expr)}\` |\n`;
+    // 前端关键函数已包含在 topFunctions 输出；补一段状态/localStorage 键
+    const app = read('src/public/app.js');
+    md += '\n## 前端关键键与常量（src/public/app.js）\n\n';
+    md += '- localStorage 键：' + [...new Set([...app.matchAll(/const\s+([A-Z_]+_KEY)\s*=\s*'([^']+)'/g)].map(x => `\`${x[1]}\` = \`${x[2]}\``))].join('；') + '\n';
+    const sBlock = app.slice(app.indexOf('const S = {'), app.indexOf('};', app.indexOf('const S = {')) + 2);
+    md += '- 全局状态 `S` 字段：' + [...new Set([...sBlock.matchAll(/^    ([a-zA-Z_]+):/gm)].map(x => '`' + x[1] + '`'))].join('、') + '\n';
+    return md;
 }
 
-// 前端关键函数已包含在 topFunctions 输出；补一段状态/localStorage 键
-const app = read('src/public/app.js');
-md += '\n## 前端关键键与常量（src/public/app.js）\n\n';
-md += '- localStorage 键：' + [...new Set([...app.matchAll(/const\s+([A-Z_]+_KEY)\s*=\s*'([^']+)'/g)].map(m => `\`${m[1]}\` = \`${m[2]}\``))].join('；') + '\n';
-const sBlock = app.slice(app.indexOf('const S = {'), app.indexOf('};', app.indexOf('const S = {')) + 2);
-md += '- 全局状态 `S` 字段：' + [...new Set([...sBlock.matchAll(/^    ([a-zA-Z_]+):/gm)].map(m => '`' + m[1] + '`'))].join('、') + '\n';
+function normalizeRel(input) {
+    let rel = String(input).trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (model.some(m => m.rel === rel)) return rel;
+    for (const prefix of ['src/', 'src/public/', 'docs/dev/']) {
+        if (model.some(m => m.rel === prefix + rel)) return prefix + rel;
+    }
+    return rel;
+}
+
+if (args.files.length || args.symbols.length) {
+    let entries = [];
+    for (const m of model) {
+        for (const c of m.classes) entries.push({ file: m.rel, name: c.name, line: c.line, kind: 'class', memberCount: c.members.length });
+        for (const f of m.funcs) entries.push({ file: m.rel, name: f.name, line: f.line, kind: 'function' });
+        for (const p of m.protos) for (const mm of p.members) entries.push({ file: m.rel, name: `${p.name}.${mm.name}`, line: mm.line, kind: 'method' });
+        for (const c of m.classes) for (const mm of c.members) entries.push({ file: m.rel, name: `${c.name}.${mm.name}`, line: mm.line, kind: 'method' });
+        for (const r of m.routes) entries.push({ file: m.rel, name: r.route, line: r.line, kind: 'route', route: r.route, expr: r.expr });
+    }
+    if (args.files.length) {
+        const wanted = new Set(args.files.map(normalizeRel));
+        const missing = [...wanted].filter(rel => !model.some(m => m.rel === rel));
+        if (missing.length) {
+            console.error('未找到文件：' + missing.join('、'));
+            process.exit(1);
+        }
+        entries = entries.filter(e => wanted.has(e.file));
+    }
+    if (args.symbols.length) {
+        const queries = args.symbols.filter(Boolean);
+        const picked = [];
+        for (const q of queries) {
+            const lower = q.toLowerCase();
+            const hits = entries.filter(e => e.name.toLowerCase().includes(lower) || (e.kind === 'route' && String(e.expr).toLowerCase().includes(lower)));
+            // 精确匹配类名时展开该类成员，便于按类名一次性定位。
+            const exactClass = entries.find(e => e.kind === 'class' && e.name.toLowerCase() === lower);
+            if (exactClass) {
+                for (const e of entries) if (e.file === exactClass.file && e.name.startsWith(exactClass.name + '.')) hits.push(e);
+            }
+            for (const h of hits) if (!picked.some(p => p.file === h.file && p.kind === h.kind && p.name === h.name && p.line === h.line)) picked.push(h);
+        }
+        picked.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+        entries = picked;
+        if (!entries.length) {
+            if (args.json) console.log('[]');
+            else console.error('未找到符号：' + queries.join('、'));
+            process.exitCode = 1;
+        }
+    } else {
+        entries.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+    }
+    if (args.json) {
+        console.log(JSON.stringify(entries, null, 2));
+    } else {
+        for (const e of entries) {
+            const label = e.kind === 'route' ? `route ${e.expr}` : `${e.kind}${e.memberCount != null ? `, ${e.memberCount} members` : ''}`;
+            console.log(`${e.file}:${e.line}  ${e.name}  (${label})`);
+        }
+    }
+    process.exit(process.exitCode || 0);
+}
+
+const md = buildMarkdown();
+if (args.check) {
+    const existing = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : null;
+    if (existing === md) {
+        console.log(`SYMBOL_MAP 已是最新：${outFile}`);
+        process.exit(0);
+    }
+    console.error(`SYMBOL_MAP 已过期（${existing == null ? '文件不存在' : '内容与源码不一致'}）：${outFile}\n请运行：node docs/dev/tools/refresh-symbol-map.js --root . --out docs/dev/SYMBOL_MAP.md`);
+    process.exit(1);
+}
 
 fs.mkdirSync(path.dirname(outFile), { recursive: true });
 fs.writeFileSync(outFile, md, 'utf8');
-console.log(`已生成 ${outFile}（${files.length} 个文件，${md.length} 字符）`);
+console.log(`已生成 ${outFile}（${model.length} 个文件，${md.length} 字符）`);

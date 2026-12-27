@@ -21,6 +21,16 @@ function normalizeAccountMode(mode) {
     return ['online', 'half', 'full', 'offline'].includes(mode) ? mode : 'online';
 }
 
+/** 全局房间轮询间隔（毫秒）：默认 12 秒，5 秒～1 小时；设置时可自由调大，但不能低于 5 秒 */
+const DEFAULT_POLL_INTERVAL_MS = 12000;
+const POLL_INTERVAL_MIN_MS = 5000;
+const POLL_INTERVAL_MAX_MS = 3600000;
+function normalizePollIntervalMs(value, fallback = DEFAULT_POLL_INTERVAL_MS) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.min(POLL_INTERVAL_MAX_MS, Math.max(POLL_INTERVAL_MIN_MS, Math.round(n)));
+}
+
 function defaultAccountInfo() {
     return { name: '', tripcode: '', icon: 'kanra', language: 'zh-CN', device: 'desktop' };
 }
@@ -63,6 +73,16 @@ function normalizeComposeMode(value, legacyMeMode = false) {
 function nextComposeMode(value, legacyMeMode = false) {
     const cur = normalizeComposeMode(value, legacyMeMode);
     return COMPOSE_MODES[(COMPOSE_MODES.indexOf(cur) + 1) % COMPOSE_MODES.length];
+}
+
+// 定时播报样式：普通大字 / 轻言轻语（loudness=3） / /me 动作消息。
+// 旧配置没有 hourlyStyle 时按旧 meMode 的语义迁移（bot 默认轻言轻语，chat 默认普通）。
+const HOURLY_STYLES = ['normal', 'quiet', 'action'];
+function normalizeHourlyStyle(value, fallback = 'normal') {
+    const v = String(value == null ? '' : value).trim().toLowerCase();
+    if (HOURLY_STYLES.includes(v)) return v;
+    const fb = String(fallback == null ? '' : fallback).trim().toLowerCase();
+    return HOURLY_STYLES.includes(fb) ? fb : 'normal';
 }
 
 /** 规范化背景设置：兼容旧版 {mode:'default'|'color'|'text'}，新版权限为 colorOn / textOn 叠加 */
@@ -116,11 +136,12 @@ function defaultBotAI() {
             farewell: '有个叫 "{name}" 的人离开了。请结合当前心情，简短地吐槽一句或道个别，字数30字以内。',
             interject: '大家正在聊天，还没人理你。请根据聊天上下文，主动插一句话吐槽或搭话。字数20字以内。'
         },
-        toggles: { welcome: false, leave: false, hourly: false, interject: false, guard: true },
+        toggles: { welcome: false, leave: false, hourly: false, interject: false, guard: true, diary: true },
         bannedWords: '傻逼,垃圾,操你妈,狗东西,fuck',
         hourlyIntervalMin: 30,
         hourlyMode: 'fixed',       // fixed = 本地 0 点起整点网格；interval = 从现在起算
         hourlyJitterMin: 2,        // 仅 interval 模式生效
+        hourlyStyle: 'quiet',      // 定时播报样式：normal / quiet / action；旧配置缺省时跟 meMode 迁移
         hourlyMessages: [personal.DEFAULT_HOURLY_PROMPT], // 播报内容池：每行一条，随机抽取一条发送
         interjectChance: 10,
         interjectAdaptive: true,   // 自适应回复：按最近真人消息活跃度调整主动插嘴概率
@@ -147,6 +168,7 @@ function defaultChatAI() {
         hourlyIntervalMin: 30,
         hourlyMode: 'fixed',
         hourlyJitterMin: 2,
+        hourlyStyle: 'normal',
         hourlyMessages: [personal.DEFAULT_HOURLY_PROMPT]
     };
 }
@@ -241,9 +263,18 @@ function defaultRootConfig() {
     return {
         version: 2,
         client: {
-            pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true,
+            pollIntervalMs: DEFAULT_POLL_INTERVAL_MS, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true,
+            // 全局网络代理：默认直连；mode = off / system（跟随系统代理）/ manual（手动，url 如 http://127.0.0.1:7890）
+            proxy: { mode: 'off', url: '' },
             // 局域网分享：默认关闭；开启后在独立内网端口反代面板，访客只读白名单+脱敏；credential 只存 scrypt 哈希
-            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null }
+            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null },
+            // 图床（全局共用）：默认关闭；开启后粘贴/拖拽/选图自动上传，直链填进 URL 栏。
+            // 默认地址是 Denpara 专用接口（2o7，公开免密钥），开启即可用，不需要再填任何东西。
+            imageHost: {
+                enabled: false, type: 'denpara', uploadOnPaste: true, maxBytes: 10 * 1024 * 1024, timeoutMs: 30000,
+                custom: { url: 'https://img.2o7.space/api/denpara/v1/upload', method: 'multipart', fileField: 'file', extraFields: {}, headers: {}, respUrlPath: 'url', allowPrivate: false },
+                urlTemplate: { value: '', format: '', field: 'format' }
+            }
         },
         accounts: []
     };
@@ -319,6 +350,10 @@ function normalizeAccountConfig(raw) {
         acc.ai.commandWhitelist = BotCommands.sanitizeCommandWhitelist(acc.ai.commandWhitelist);
         // 自定义事件（仅 bot；声明式安全子集）：加载旧配置时宽容清洗
         acc.ai.customEvents = BotEvents.sanitizeCustomEvents(acc.ai.customEvents);
+        // AI 日记自动生成开关：缺省开启（保持旧版到点自动日结/日记的行为）
+        acc.ai.toggles = acc.ai.toggles && typeof acc.ai.toggles === 'object' && !Array.isArray(acc.ai.toggles)
+            ? acc.ai.toggles : {};
+        acc.ai.toggles.diary = acc.ai.toggles.diary !== false;
     }
     acc.ai.hourlyMode = acc.ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
     acc.ai.hourlyJitterMin = Math.max(0, Math.min(10080, Number(acc.ai.hourlyJitterMin ?? 2) || 0));
@@ -326,6 +361,9 @@ function normalizeAccountConfig(raw) {
     const rawAi = src.ai && typeof src.ai === 'object' ? src.ai : {};
     const rawHadPool = Array.isArray(rawAi.hourlyMessages);
     acc.ai.composeMode = normalizeComposeMode(rawAi.composeMode, acc.ai.meMode === true);
+    // 定时播报样式兼容旧 meMode：bot 旧语义是 meMode !== false 时为轻言轻语，chat 仅 === true 时才是。
+    const legacyQuiet = type === 'bot' ? (acc.ai.meMode !== false) : (acc.ai.meMode === true);
+    acc.ai.hourlyStyle = normalizeHourlyStyle(rawAi.hourlyStyle, legacyQuiet ? 'quiet' : 'normal');
     const legacyHourly = acc.ai.prompts && typeof acc.ai.prompts === 'object'
         ? String(acc.ai.prompts.hourly || '').trim() : '';
     acc.ai.hourlyMessages = normalizeStringList(acc.ai.hourlyMessages);
@@ -381,7 +419,7 @@ function normalizeAccountConfig(raw) {
         delete acc.ai.commandFailureReplies; // 自定义失败回复仅 bot 账号
         delete acc.ai.commandWhitelist; // 指令白名单仅 bot 账号
         delete acc.ai.customEvents;    // 自定义事件仅 bot 账号
-        acc.ai.meMode = acc.ai.meMode === true;   // 聊天账号也保留轻言轻语开关（默认关闭）
+        acc.ai.meMode = acc.ai.meMode === true;   // 旧字段兼容：聊天账号已无独立开关，定时播报改用 hourlyStyle
         delete acc.ai.autoSend;
         delete acc.ai.prompts;
         acc.ai.toggles = { hourly: !!(acc.ai.toggles && acc.ai.toggles.hourly) };
@@ -409,5 +447,6 @@ module.exports = {
     defaultBotAI, defaultChatAI, defaultBotAccount, defaultChatAccount,
     defaultRootConfig, deepMerge, normalizeAccountConfig, normalizeBackground, normalizeHex,
     normalizeAvatarPalette, isAvatarPaletteId, normalizeAiList, normalizeAiEntry, normalizeStringList,
-    COMPOSE_MODES, normalizeComposeMode, nextComposeMode
+    COMPOSE_MODES, normalizeComposeMode, nextComposeMode, HOURLY_STYLES, normalizeHourlyStyle,
+    DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_MIN_MS, POLL_INTERVAL_MAX_MS, normalizePollIntervalMs
 };

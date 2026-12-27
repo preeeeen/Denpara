@@ -64,22 +64,22 @@
 | `say` | 公聊发言 | text | `await this.sendAsBot(out)`：普通公开消息，遵守 `ai.meMode` 与原有记录/面板；由 sendAsBot 处理长度/原生格式等原有语义 |
 | `me` | /me 小字通知 | text | `await this.sendMeAsBot(out)` |
 | `dm` | 私聊发送者 | text | 需 `talk.from.id`，缺 id 记日志跳过；`await this.sendAsBot(out,{to:from.id,toName:from.name})`（仅发给发送者，同时记录到面板；不额外强制 quiet，沿用 sendAsBot 的 ai.meMode 规则） |
-| `room-name` | 修改房名 | text | `await this.client.updateRoom({name:out})`，成功后 `requestStateRefresh` |
-| `room-desc` | 修改房间简介 | text | `await this.client.updateRoom({description:out})`，成功后 `requestStateRefresh` |
-| `room-limit` | 修改人数上限 | text | 渲染后必须为 `2..50` 整数（否则日志跳过）；`await this.client.updateRoom({limit:n})`，成功后 `requestStateRefresh` |
-| `kick` | 踢出成员 | target | 解析目标名/ID；`await this.client.kick(target)` |
-| `ban` | 封禁成员 | target | 解析目标；若能在 `client.room.users` 按 id/名字找到目标且 `this.isWhitelisted(targetUser)`，跳过并记日志（不绕过保护白名单）；否则 `await this.client.ban(target)` |
-| `unban` | 解封成员 | target | `await this.client.unban(target)` |
-| `handover` | 转让房主 | target | `await this.client.handover(target)` |
+| `room-name` | 修改房名 | text | `await this.roomActions.updateRoom({name:out},{source:'event'})`（见 [`room-actions.md`](room-actions.md)）；失败记日志并跳过 |
+| `room-desc` | 修改房间简介 | text | `await this.roomActions.updateRoom({description:out},{source:'event'})` |
+| `room-limit` | 修改人数上限 | text | 渲染后先检查 `2..50` 整数（否则日志跳过）；`await this.roomActions.updateRoom({limit:n},{source:'event'})` |
+| `kick` | 踢出成员 | target | `await this.roomActions.kickMember(target,{source:'event'})`；白名单/管理员/自己保护与身份解析在执行层 |
+| `ban` | 封禁成员 | target | `await this.roomActions.banRoomMember(target,{source:'event'})`；白名单/管理员/自己保护、冷却与身份解析在执行层，不写本地黑名单 |
+| `unban` | 解封成员 | target | `await this.roomActions.unbanRoomMember(target,{source:'event'})`（解析 id+name 后调 `unbanUser`） |
+| `handover` | 转让房主 | target | `await this.roomActions.transferHost(target,{source:'event'})` |
 
 - 仅支持以上声明式安全子集；无任意函数/字符串脚本执行，不做音乐队列/狼人杀/DJ 等动作。
-- 所有动作经现有 `sendAsBot`/`sendMeAsBot`/`DrrrClient` 方法，复用发送限流/幂等、房间自动同步（updateRoom/handover 完成后本地即时同步）与记录逻辑，不直接拼 HTTP 请求。
+- `say/me/dm` 经现有 `sendAsBot`/`sendMeAsBot`；房间/管理动作经 `RoomActions`（内部再调 `DrrrClient`），复用发送限流/幂等、房间自动同步（updateRoom/handover 完成后本地即时同步）与记录逻辑，不直接拼 HTTP 请求。
 - 日志只写简短动作/规则摘要，不打印 token，不把整段私聊正文写入 AI 日志（错误信息最多截短）。
 
 ## 运行引擎与生命周期（`AIBrain`）
 - `_runCustomEvents(talk, eventKey, room)`：总 `customEvents.enabled===true` 且有规则才继续；构建 sender/target/text/room/captures 上下文；**按存储顺序遍历所有规则，不是首个即停**；仅运行 `rule.enabled===true` 且匹配的；单规则匹配/渲染/动作异常 try/catch + `logLine('⚠️ 自定义事件…')`，继续其它规则，不向 `handleTalk` 抛出。
 - `handleTalk` 接入点：完成接收记录、`opts.recordOnly` 提前返回、系统/me 校验之后，在主人指令/音乐/安保/AI 处理之前。`opts.history` 的调用也跳过事件；因此历史重放/`recordOnly`/half 静默模式**不会触发**（含自身系统事件 `recordOnly+history` 记录路径）。即使 `ai.enabled=false`、`autoSend=false`、守卫/欢迎关闭，事件仍按自己总开关执行；bot 自己发言由 `isSelf` 提前 return/`eventKeyForTalk` 排除，不会触发自身规则。事件执行不替代后续正常指令/音乐/AI 流程（除非动作本身引发其它独立行为），动作失败不影响后续模块处理。
-- 指令白名单不筛选事件规则；保护白名单只在 `ban` 动作前做豁免检查，不阻止其它事件动作。
+- 指令白名单不筛选事件规则；保护白名单只在踢/封动作前由 `RoomActions` 做豁免检查（管理员/自己同理），不阻止其它事件动作。
 - 防循环：执行可能由服务器回传同类事件的动作用 `this._customEventMutedUntil` 做事件级短期抑制（约 4 秒）：`kick→kick`、`ban→ban`、`unban→unban`、`handover→new-host`、`updateRoom→new-description/room-profile`。执行前设置、`_runCustomEvents` 开头检查当前 eventKey 在抑制期内则直接跳过（只抑制自定义事件，不影响聊天记录、其他模块）。`say/me/dm` 输出自身消息由 `isSelf` 跳过，无需额外抑制。
 
 ## 面板 UI（bot「Bot 配置」）

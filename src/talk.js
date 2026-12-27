@@ -213,6 +213,28 @@ function musicEventText(type, ctx) {
     return '';
 }
 
+/** room-profile 可能出现嵌套 profile/room 或平铺字段；合并为同一份房间资料用于展示 */
+function roomProfileFields(t) {
+    if (!t || typeof t !== 'object') return null;
+    if (t.profile && typeof t.profile === 'object') return { ...t, ...t.profile };
+    if (t.room && typeof t.room === 'object') return { ...t, ...t.room };
+    return t;
+}
+
+/** room-profile 的可读摘要（房名/简介/人数上限/房主；无字段时返回空串） */
+function roomProfileSummary(p) {
+    if (!p || typeof p !== 'object') return '';
+    const parts = [];
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    if (name) parts.push(`房名「${name}」`);
+    const desc = p.description !== undefined && p.description !== null ? String(p.description).trim() : '';
+    if (desc) parts.push(`简介：${desc}`);
+    if (p.limit !== undefined && p.limit !== null && Number.isFinite(Number(p.limit))) parts.push(`人数上限 ${Number(p.limit)}`);
+    const host = p.host && typeof p.host === 'object' ? nameOf(p.host) : '';
+    if (host) parts.push(`房主 ${host}`);
+    return parts.join('；');
+}
+
 /** 事件/系统/分享模板 → 中文可读文本（不用于普通聊天的 message） */
 function localizeEventText(raw, ctx = {}) {
     const s = String(raw == null ? '' : raw).trim();
@@ -294,8 +316,17 @@ function buildDisplayMessage(input = {}) {
     const url = normalizeAttachmentUrl(input.url);
     const music = input.music || null;
     const playlist = input.playlist || null;
+    const desc = String(input.description || '').trim();
 
     if (input.systemMe) return '';
+
+    // DRRR 原生房主打招呼：room_state.welcome {id, content} 没有发送者，按系统提示展示；
+    // 已本地化的聊天记录再次格式化时不重复加前缀。
+    if (type === 'welcome') {
+        const content = String(input.content !== undefined && input.content !== null ? input.content : text).trim();
+        if (!content) return '';
+        return content.startsWith('👋 房主打招呼：') ? content : '👋 房主打招呼：' + content;
+    }
 
     if (type === 'message' || type === 'me') {
         let base = text;
@@ -310,6 +341,29 @@ function buildDisplayMessage(input = {}) {
             playlistName: input.playlistName
         });
         if (special) return special;
+    }
+
+    // 房间修改事件：服务器有时只给空正文/占位类型（room-profile 甚至没有发送者），
+    // 统一生成可读文案，保证房主自己也能在聊天记录里读到修改内容。
+    const localized = localizeEventText(text, {
+        type, from,
+        target: input.target,
+        description: input.description,
+        music, playlist,
+        musicLabel: input.musicLabel,
+        playlistName: input.playlistName
+    });
+    if (type === 'new-description') {
+        if (localized && !/^(?:new-description|\[new-description\])$/i.test(localized.trim())) return localized;
+        const name = nameOf(from);
+        const who = !name || name === '系统' || name === '?' ? '有人' : (mentionOf(name) || name);
+        return `📝 ${who} 修改了房间主题${desc ? '：' + desc : ''}`;
+    }
+    if (type === 'room-profile') {
+        const summary = roomProfileSummary(input.profile);
+        if (summary) return `📝 房间资料已更新：${summary}`;
+        if (localized && !/^(?:room-profile|\[room-profile\])$/i.test(localized.trim())) return localized;
+        return '📝 房间资料已更新';
     }
 
     return localizeEventText(text, {
@@ -381,6 +435,7 @@ function normalizeTalk(t, myId) {
     const playlist = t.playlist || null;
     const target = targetNameFromTalk(t, type, from);
     const description = descriptionFromTalk(t);
+    const profile = type === 'room-profile' ? roomProfileFields(t) : null;
     // 保留服务器给的完整目标用户（roll 被掷中者 / kick·ban·unban 被操作者 / 私聊对象）。
     // 之前这里只留了名字字符串，导致踢人、/roll 等事件无法在历史里查看到对方的 Tripcode。
     const toUser = normalizeUserRef(t.to);
@@ -392,9 +447,9 @@ function normalizeTalk(t, myId) {
         display = text;
         if (url && !display.includes(url)) display = display ? display + ' ' + url : url;
     } else {
-        display = buildDisplayMessage({ type, from, text, target, description, music, playlist });
+        display = buildDisplayMessage({ type, from, text, content: rawContent, target, description, music, playlist, profile });
         if (!display && rawMessage) {
-            display = buildDisplayMessage({ type, from, text: rawMessage, target, description, music, playlist });
+            display = buildDisplayMessage({ type, from, text: rawMessage, content: rawContent, target, description, music, playlist, profile });
         }
     }
 
@@ -465,6 +520,7 @@ function formatLogMessage(l) {
         description: l.description || '',
         music: l.music || null,
         playlist: l.playlist || null,
+        profile: l.type === 'room-profile' ? roomProfileFields(l) : null,
         url: l.url || ''
     });
 }
@@ -483,5 +539,7 @@ module.exports = {
     trimUrlTail,
     isImageUrl,
     extractImageUrl,
-    buildDisplayMessage
+    buildDisplayMessage,
+    roomProfileFields,
+    roomProfileSummary
 };

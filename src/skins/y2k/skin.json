@@ -1,0 +1,11 @@
+{
+  "id": "y2k",
+  "name": "Y2K 千禧未来",
+  "desc": "金属铬 · 电光蓝 · 像素星与果冻键",
+  "colors": ["#00BFFF", "#FF4FCB", "#A6FF00"],
+  "bg": "#111827",
+  "css": "skin.css",
+  "order": 4,
+  "author": "Denpara",
+  "version": "1.0.0"
+}

@@ -81,7 +81,7 @@
 ## 主人指令回复执行（`src/ai.js`）
 - `_commandReplyText(commandId, talk)`：仅 `BotCommands.isReplyable(commandId)` 为真且当前 `ai.commandReplies[commandId]` 为字符串时，trim 模板并渲染 `{user}`；不可回复/未配置/空白返回 `''`。
 - `_sendCommandResult(commandId, talk, fallbackText)`：有非空渲染模板时用 `sendAsBot(custom)` 发送（不传 `forceQuiet`，由 `sendAsBot` 按 `ai.meMode` 决定 quiet/non-quiet；不使用 `sendMeAsBot`），否则 `sendMeAsBot(fallbackText)`；两者互斥，不会既发原回执又发模板；模板渲染后为空回退原回执。
-- 成功可替换点：`_handoverHost` 实际移交成功；`_roomSetting` 有参数且修改成功；`_handleBanCommand` 实际本地名单增删/房间封禁成功；`_execDevCommand` 8 条开关执行成功。失败/无权限/非房主/查询/无变化不再固定回原提示，而由各指令的失败回复开关决定（见上节）；`ban-list` 原查询回执不变，`lookup-id` 仅失败分支受控。`sendAsBot` 默认语义未改。
+- 成功可替换点：`_handoverHost` 实际移交成功；`_roomSetting` 有参数且修改成功；`_handleBanCommand` 实际本地名单增删/房间封禁成功；`_execDevCommand` 8 条开关执行成功。上述实际房间动作（改房名/简介/人数、移交房主、房间封禁/解封）统一委托 `roomActions`（`RoomActions`，见 [`room-actions.md`](room-actions.md)），AIBrain 只保留解析、权限、回执与日志逻辑。失败/无权限/非房主/查询/无变化不再固定回原提示，而由各指令的失败回复开关决定（见上节）；`ban-list` 原查询回执不变，`lookup-id` 仅失败分支受控。`sendAsBot` 默认语义未改。`/封禁` 对人已不在房间的情况会从聊天记录/本地记录解析已知 ID，<code>BanList.addUser</code> 同时写入名字与 ID，仍不直接调用房间封禁接口。
 
 ## 点歌指令自动回复执行（`src/music.js`）
 - `MusicManager._commandReplyText(commandId, talk)` 与 `_sendCustomCommandReply(commandId, talk)`：读取共享回复表，同样的 trim/`{user}` 渲染；有非空自定义模板时发**普通公开消息**。`accounts.js` 构造时注入 `this.music._sendAsBot = (text) => this.ai.sendAsBot(text)`，因此遵守 `ai.meMode`（quiet 跟随）；未注入的测试/独立实例按 `ai.meMode !== false` 直接 `client.sendMessage(custom,{quiet})`。失败只记日志，不改变业务动作结果。默认 6 条模板全为 `''`。

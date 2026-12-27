@@ -1,5 +1,22 @@
 # 功能卡：房间资料即时同步（房名 / 简介 / 人数等）
 
+## 2026-12-27 房主原生打招呼（`welcome_message` / `welcome`）
+
+- **官方协议（实测）**：新版 DRRR 的房主设置页新增欢迎语。`GET /json.php`（带会话、房间内）对房主返回 `welcome_message` 字符串（默认 `""`），对外来成员返回 `welcome:{id,content}`（即使多次轮询仍会带同一对象，官方前端按持久化的 seen id 只展示一次）；`/room?api=json` 的 `room` 对象不含这两个字段。写入为 `POST /room/?ajax=1&api=json`，表单字段 `welcome_message=<文本>`；实测空字符串返回「欢迎语已保存。」并关闭问候，相同内容返回「欢迎语未更改。」，非房主返回「无房主权限。」，超过 140 字符返回 200 文案拒绝而客户端已先做长度拦截。`/json.php` 偶发 Cloudflare 520，读取必须可失败重试。
+- **`src/drrr.js`**：
+  - 新增 `DrrrClient.roomState(flush,{timeoutMs})`：GET `/json.php`，带 `X-Requested-With`、`Referer`，`flush` 时 `Cache-Control:no-store`；不覆盖 `this.room`，仅返回房间状态；错误码 `ROOM_STATE_HTTP`（附 `status`）、`ROOM_STATE_HTML`、`ROOM_STATE_ERROR`。新增 `_roomStateRetry` 对瞬时错误按 `ROOM_TRANSIENT_RETRY_DELAYS_MS`（1.5/3/5s）有限退避，用于写入后回读。
+  - 构造函数新增 `roomWelcomeMessage=''`、`roomWelcomeLoaded=false`；`_isTransientRoomError` 同样识别 `ROOM_STATE_*`。
+  - `updateRoom` 签名新增 `welcomeMessage`：`undefined/null` 不修改，其他值 `String().trim()`，>140 抛 `BAD_ROOM_WELCOME`；向 `ops` 加 `welcome_message`，成功文案只接受官方保存/修改/未更改（中英文）文案；HTTP 网络异常/5xx 时 `_roomUpdateApplied('welcome_message', value)` 用 `_roomStateRetry` 回读比对，已生效不重复 POST，否则沿用原有限重试；成功后 `applyPatch({welcomeMessage:value})` 写 `this.roomWelcomeMessage`、`roomWelcomeLoaded=true`、`this.room.welcomeMessage` 并经 `onRoomMetaChanged` 即时同步。
+- **校验/API 链路**：`RoomActions._normalizeRoomPatch` 校验 `welcomeMessage` 必须是字符串、trim 后≤140（`BAD_ROOM_WELCOME`），允许空串并传 `{welcomeMessage:''}` 表示关闭；`_appliedRoomFields` 增加 `welcome_message`。`POST /api/room {action:'update',welcomeMessage}` → `rt.roomActions.updateRoom`；成功/失败响应结构与其它房间字段一致。
+- **`src/accounts.js` 读取与展示**：
+  - `_alignWelcomeRoom(room)` 按 `colorRoomId(room)` 清缓存：房间变化时清空 `client.roomWelcomeMessage/roomWelcomeLoaded`、已读标记与失败退避，同房间重进保留值但重置 `_welcomeStateRoomKey`；`_afterEnterRoom` 调它、重置退避并强制本次进房重新读取，`pollOnce` 拿到房间后再次对齐。
+  - `pollOnce` 末尾 `await _syncRoomWelcome(room)`（失败不影响主轮询/状态；日志 30s 最多一次）。**每个房间每次进房、每种身份只读一次** `/json.php`（10s 超时）：已读键为 `房间键|host` / `房间键|member`，成功读取后记入 `_welcomeStateRoomKey`，之后普通轮询不再请求；重进同一房间、换房或房主/成员身份变化（如转让房主）才再读一次。房主读到 `welcome_message` 更新 `client.roomWelcomeMessage/roomWelcomeLoaded` 与 `room.welcomeMessage`，值/loaded 有变化时 `pushState()`；非房主捕获 `welcome:{id,content}`。读取失败不置 loaded、不改旧值，按 `WELCOME_RETRY_BASE_MS=30000` 起指数退避重试（上限 `WELCOME_RETRY_MAX_MS=300000`，记录于 `_welcomeRetryKey/_welcomeRetryCount/_welcomeRetryAt`），成功/重进房/换房/身份变化时 `_resetWelcomeRetry()` 清零。`_syncRoomWelcome` 返回 `{ok:true,welcomeMessage,welcomeLoaded}` 或 `{ok:false,code,error}`（`NOT_ACTIVE/NOT_IN_ROOM/RETRY_WAIT/WELCOME_FETCH_FAILED/STALE`），`pollOnce` 忽略返回值。
+  - **按需刷新**：`AccountRuntime.refreshRoomWelcome()` 仅当前在房且是房主的账号可调用（不在线 `NOT_ACTIVE`、不在房 `NOT_IN_ROOM`、非房主 `NOT_HOST`，均不发请求）；内部 `_syncRoomWelcome(room,{force:true})` 忽略已读与退避强制读一次，返回 `{ok:true,welcomeMessage,welcomeLoaded}` 或 `{ok:false,code,error}`（读取失败 `WELCOME_FETCH_FAILED`；读取期间 `_roomMetaRev` 变化/换房 `STALE`，不覆盖本地新值）。`POST /api/room {action:'refreshWelcome',accountId}` → `rt.refreshRoomWelcome()`：成功 200 `{ok:true,welcomeMessage,welcomeLoaded}`，失败 400 `{ok:false,code,error}`。前端只在房主点击展开 `#btnHostGreeting` 时调用（`refreshHostWelcomeOnOpen`，`S.welcomeRefreshSeq` 只应用最新一次响应）；不再为了同步官方网页修改而每轮读 `/json.php`，网页端外部修改在下次展开面板时同步，Denpara 内保存仍由 `updateRoom` 即时写回本地。
+  - 用 `revAtStart = _roomMetaRev` 防竞态：读取期间若本地已确认新的房间资料/问候修改，丢弃本次 `roomState` 的旧值。`snapshot().room` 追加 `welcomeMessage`、`welcomeLoaded`（兼容新增字段，不改 config/data）。
+  - `_emitRoomWelcome(welcome,room)`：`content` trim 后非空才生成 `{id,type:'welcome',content,message:'Welcome message from the room: {1}',time}` 交给 `processTalk`；若进房历史门控尚未结束则先交 `_bufferLiveTalk`，等 `_finalizeRoomHistory` 写入 `self-join` 后随缓存消息放出（问候排在“自己加入了房间”之后）。`id` 为空时以内容生成稳定兜底 id；同一 id 由 `seenTalkIds`/门控 `pendingIds`/`_emitRoomWelcome` 预检查去重，避免每次轮询或同房重进重复显示。`src/talk.js` 的 `buildDisplayMessage` 对 `welcome` 输出「👋 房主打招呼：<content>」（已带前缀不重复加，空内容返回空串），`normalizeTalk` 传入 `content`；前端 `SYSTEM_TYPES` 加 `welcome` 按系统行显示。
+- **验证（2026-12-27）**：`node --check` 六个改动源码文件通过；仓库外临时 `node` 单测 11/11：`RoomActions` 校验/trim/空串/140 边界/非字符串/非房主/失败 partial；`DrrrClient.updateRoom` 表单、保存/未更改/拒绝、空串清除、5xx 回读已生效不重发与未生效重试、`BAD_ROOM_WELCOME`；`roomState` 字段/错误分类/退避；`_syncRoomWelcome` 房主加载/同步/清除/失败不覆盖/换房清理/竞态丢弃、非房主展示一次与 id 去重；`normalizeTalk/formatLogMessage` 文案不双前缀；`PanelServer /api/room` 转发 `welcomeMessage` 与 400 错误透传。临时 jsdom 真前端交互 7/7：输入栏位置/留空/仅房主/未加载禁用、已有值读取、草稿不被 SSE 覆盖、切房重置、trim 保存/防连点、空串关闭、失败保留草稿重试、Ctrl+Enter、收到 greeting 的系统行渲染。真实临时游客协议验证：房主 `updateRoom({welcomeMessage:'临时验收欢迎语'})` 成功并 `roomState` 读到；清空成功并回读为 `""`；临时房已离房关闭。新成员 `welcome {id,content}` 的字段结构由同一次协议探针确认（最终客户端读取时官方 `/json.php` 连续 520，未完成最终端到端），需用户重启客户端并 `Ctrl+F5` 后用真实房主/新成员实测。
+- **2026-12-27 后续（房主改为进房只读一次 + 展开面板按需刷新）**：`node --check src/accounts.js src/server.js src/public/app.js` 通过；仓库外临时 `node` 测试 **20 项通过**：后端 13 项（房主/非房主进房只读一次、后续轮询不再请求、重进/换房/身份变化重读、失败不覆盖且 30s/60s 指数退避、竞态丢弃、`refreshRoomWelcome` 强制刷新/错误码/退避中强制/STALE）、`PanelServer` 路由 1 项（`refreshWelcome` 200/400/404 透传）、前端逻辑 6 项（展开请求体、未编辑回填输入框、草稿不被覆盖、切账号/换房丢弃、连续触发只应用最新、失败提示与 `STALE` 静默）。未读取/修改真实 `config.json`/`data/`，未重启运行中的客户端；需用户自行重启客户端并 `Ctrl+F5` 刷新面板后生效。
+
 ## 2026-12-23 任务 5 补修：Cloudflare 520 导致改房间信息 / 踢人 / 转让房主失败
 
 ### 根因
@@ -47,7 +64,7 @@
 ## 问题背景（2026-12-22 修复）
 房主修改房名/简介后曾「同步很慢」：
 1. `DrrrClient.updateRoom` 只返回 `{changed,replies}`，没有写回本地 `this.room`；`AccountRuntime.snapshot()` 仍发旧值。
-2. 前端 `saveHostSettings` 乐观改 `S.state.room`，随后 1500ms/5000ms `refreshState()` 拿 `/api/state` 旧快照把值盖回旧值；要等下一轮轮询（`pollIntervalMs` 最小 5000ms）。
+2. 前端 `saveHostSettings` 乐观改 `S.state.room`，随后 1500ms/5000ms `refreshState()` 拿 `/api/state` 旧快照把值盖回旧值；要等下一轮轮询（`pollIntervalMs` 最小 5000ms，当前默认 12000ms）。
 3. `processTalk` 对 `new-description`/`room-profile` 事件只当普通 talk，未应用新资料；同进程同房间其他账号也只能等各自轮询。
 4. 多项一起改时，`updateRoom` 在最后一项后仍等待 5s 才返回。
 
@@ -77,9 +94,9 @@
 - **AI 主人指令** `/房名 /简介 /人数` 走同一 `client.updateRoom`，自动回调/即时推送；`requestStateRefresh` 保留为原有刷新。
 
 ## API / 返回
-- `DrrrClient.updateRoom` 返回 `{changed:string[], replies:string[], patch:object}`（新增 `patch`）。`changed` 字段名 `room_name/room_description/room_limit/dj_mode/knock_limit/history_marker`；`patch` 可含 `name/description/limit/djMode/knockLimit`。
-- `POST /api/room {action:'update', accountId?, name?, description?, limit?, djMode?, knockLimit?, historyMarker?}` → `{ok:true, ...r}`（含 changed/replies/patch）。
-- 前端 `saveHostSettings(kind, rawValue)`：`name/limit/description/dj/knock/history-marker`；保存中 `S.hostSaving` 防并发；`uiConfirm`/inline edit 语义保持。成功后乐观写 `S.state.room` 并渲染（`renderTopRoom/renderRoomInfo/renderHostOptions`），`setTimeout(refreshState,1500/5000)` 保留。
+- `DrrrClient.updateRoom` 返回 `{changed:string[], replies:string[], patch:object}`（新增 `patch`）。`changed` 字段名 `room_name/room_description/room_limit/dj_mode/knock_limit/history_marker/welcome_message`；`patch` 可含 `name/description/limit/djMode/knockLimit/welcomeMessage`。
+- `POST /api/room {action:'update', accountId?, name?, description?, limit?, djMode?, knockLimit?, historyMarker?, welcomeMessage?}` → `rt.roomActions.updateRoom`（统一执行层，见 [`room-actions.md`](room-actions.md)）；成功 `{ok:true, ...r}`（含 changed/replies/patch），失败 400 `{ok:false, code, error, changed?, partial?}`。
+- 前端 `saveHostSettings(kind, rawValue)`：`name/limit/description/welcome/dj/knock/history-marker`；保存中 `S.hostSaving` 防并发；`uiConfirm`/inline edit 语义保持。成功后乐观写 `S.state.room` 并渲染（`renderTopRoom/renderRoomInfo/renderHostOptions`，后者同步 `renderHostGreeting`），`setTimeout(refreshState,1500/5000)` 保留。
 - 前端 SSE：`/api/stream?account=<id>` 的 `state` 事件由 `onState` 处理，立即看到房名/简介/人数；`talk` 事件由后端 `processTalk` 发出（`new-description` 仍显示为系统消息，`room-profile` 按现有流程）。
 
 ## 要保留的校验 / 语义
@@ -90,6 +107,18 @@
 - 不同房间账号不受影响（按 `colorRoomId(rt.client.room)` 比对）；`register` 的 `activeRoomName/chatIndex.rooms[key].name` 同步更新。
 - `_roomMetaRev` 只增；`_lastRoomMetaPatch` 保留最近本地 patch；不要在正常轮询无冲突时用它覆盖服务器。
 - SSE 推送在 `onRoomMetaChanged` 中同步触发，可能早于 HTTP `/api/room` 响应到达前端；前端应幂等处理（onState 直接覆盖、响应再写相同值）。
+
+## 2026-12-26 房间管理动作统一执行层
+- 新增 [`room-actions.md`](room-actions.md)：`AccountRuntime.roomActions`（`src/room-actions.js` 的 `RoomActions`）成为房间动作唯一执行入口。面板 `/api/room update`、房间预设 apply、`/api/mod`、AI 主人指令、Bot 自定义事件、脏话安保、黑名单扫描/进房封锁均调用它。
+- `RoomActions.updateRoom` 只做字段校验/归一化和结果包装，真正的会话、房主权威预检、限速退避、5xx 回读确认与即时房间资料同步仍由 `DrrrClient.updateRoom` 负责；两者不重复实现重试。
+- 新增字段校验在方法入口完成：房名 trim 非空≤20、简介 trim≤1000、人数整数 2–50、DJ/限制敲门为布尔、历史标记 true；`EMPTY_UPDATE`、`NOT_HOST`、`NOT_IN_ROOM` 等稳定错误码返回给入口，`room-metadata-sync` 原有的 520/回读语义保持不变。
+- `DrrrClient.updateRoom` 返回的 `changed/replies/patch` 原样进入 RoomActions 结果；多项中途失败时补 `changed`（已匹配当前房间字段）+ `partial:true`。`onRoomMetaChanged` → `applyRoomMetaChange` 的即时同步链路未改。
+
+## 2026-12-26 房主自己的房间修改记录读不到
+- **现象**：房主在 Denpara 修改房间名/简介/房间资料后，同房间其他本地账号的聊天记录能看到修改事件，但房主自己的聊天记录/查看器里没有自己的修改信息；重新进房载入历史时也看不到。
+- **根因**：`new-description`/`room-profile` 原本没有列进 `SELF_VISIBLE_EVENT_TYPES`，`processTalk` 在 `if (talk.self)` 里当普通自身回显丢弃（房间状态已在 `_roomMetaPatchFromTalk` 更新，所以侧栏房名/简介正常，但聊天记录没有事件）；`_loadRoomHistory` 对 `talk.self` 一律跳过且 `HISTORY_SKIP_TYPES` 把 `room-profile` 当噪音；`room-profile` 原始正文常为空或 `[room-profile]`，无发送者时没有可读修改内容。
+- **修复**：`accounts.js` 将 `new-description`/`room-profile` 加入 `SELF_VISIBLE_EVENT_TYPES`，自己的房间修改事件走既有 `recordOnly+history` 路径写入自己的聊天记录并推送面板，不触发 AI/指令/音乐/自定义事件；新增 `HISTORY_SELF_VISIBLE_TYPES` 允许自己的这两类事件进入 `_loadRoomHistory`（其他自身普通消息仍跳过），并从 `HISTORY_SKIP_TYPES` 移除 `room-profile`；`talk.js` 新增 `roomProfileFields/roomProfileSummary`，`buildDisplayMessage/normalizeTalk` 为 `new-description` 空正文与 `room-profile`（嵌套 profile/平铺字段/旧占位）生成可读中文摘要；前端 `SYSTEM_TYPES` 加入 `room-profile`，无发送者的房间资料事件按系统行显示。`/api/*`、SSE 字段、配置与记录格式不变。
+- **验证（临时目录/假房间，未连真实 DRRR、未用真实 `config.json`/`data/`）**：`node --check src/talk.js src/accounts.js src/public/app.js` 通过；临时 Node 假数据测试通过：模板/空正文 `new-description`、嵌套/平铺/占位 `room-profile`、已本地化文案稳定；`AccountRuntime.processTalk` 自己的 `new-description`/`room-profile` 推送 talk、写入 `self:true` 聊天记录并同步房间资料；`_loadRoomHistory` 保留自己的房间修改历史与其他账号的房间修改事件，自己的普通历史消息仍跳过。需用户自行重启客户端并 `Ctrl+F5` 刷新面板后生效。
 
 ## 相关测试点（历史测试已清理，可按同样场景重写）
 - `DrrrClient.updateRoom`：stub `_fetch/_text/roomJSON/ensureSession`，改房名/简介/清空简介各 1 次 POST 后本地 `room` 立即变、回调收到 patch；多项只等待一次；非房主拒绝且不改。

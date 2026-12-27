@@ -9,8 +9,6 @@ const { loadJSON, saveJSON } = require('./store');
 const ID_RE = /^[a-f0-9]{32}$/i;
 // DRRR 官方管理员（不可踢/封）
 const DRRR_ADMINS = ['L/CaT//Hsk', '8MN05FVq2M', 'UNZ/.jERuU'];
-// 同一个人两次封禁尝试的最小间隔（失败也不狂刷接口）
-const BAN_COOLDOWN_MS = 30000;
 
 function isUserId(v) {
     return ID_RE.test(String(v == null ? '' : v).trim());
@@ -132,6 +130,64 @@ class BanList {
         };
     }
 
+    /**
+     * 把一名用户加入黑名单：名字与已知的 32 位 ID 可以一起写入。
+     * 名字用于展示/按名字兜底，ID 用于对方改名重进后仍能命中。
+     * @param {{id?:string, name?:string}} [user]
+     * @returns {{ok:boolean, added:number, idAdded:boolean, nameAdded:boolean, id:string, name:string, reason?:string}}
+     */
+    addUser(user = {}) {
+        const rawId = nameOf(user && user.id);
+        const name = nameOf(user && user.name);
+        const id = rawId ? rawId.toLowerCase() : '';
+        if (rawId && !isUserId(rawId)) {
+            return { ok: false, added: 0, idAdded: false, nameAdded: false, id: rawId, name, reason: '用户 ID 需为 32 位十六进制' };
+        }
+        if (!id && !name) {
+            return { ok: false, added: 0, idAdded: false, nameAdded: false, id, name, reason: '内容为空' };
+        }
+        let nameAdded = false, idAdded = false;
+        if (name) nameAdded = this.add(name).ok;
+        if (id) idAdded = this.add(id).ok;
+        if (id && name) this.remember(id, name);
+        return {
+            ok: true,
+            added: (nameAdded ? 1 : 0) + (idAdded ? 1 : 0),
+            idAdded,
+            nameAdded,
+            id,
+            name
+        };
+    }
+
+    /**
+     * 把一名用户移出黑名单：名字与已知 32 位 ID 可以一起移除。
+     * @param {{id?:string, name?:string}} [user]
+     * @returns {{ok:boolean, removed:number, idRemoved:boolean, nameRemoved:boolean, id:string, name:string, reason?:string}}
+     */
+    removeUser(user = {}) {
+        const rawId = nameOf(user && user.id);
+        const name = nameOf(user && user.name);
+        const id = rawId ? rawId.toLowerCase() : '';
+        if (rawId && !isUserId(rawId)) {
+            return { ok: false, removed: 0, idRemoved: false, nameRemoved: false, id: rawId, name, reason: '用户 ID 需为 32 位十六进制' };
+        }
+        if (!id && !name) {
+            return { ok: false, removed: 0, idRemoved: false, nameRemoved: false, id, name, reason: '内容为空' };
+        }
+        let nameRemoved = false, idRemoved = false;
+        if (name) nameRemoved = this.remove(name).ok;
+        if (id) idRemoved = this.remove(id).ok;
+        return {
+            ok: true,
+            removed: (nameRemoved ? 1 : 0) + (idRemoved ? 1 : 0),
+            idRemoved,
+            nameRemoved,
+            id,
+            name
+        };
+    }
+
     /** 从名单移除（名字或 32 位 ID） */
     remove(value) {
         const v = nameOf(value);
@@ -228,15 +284,16 @@ class BanEnforcer {
      * @param {BanList} opts.list
      * @param {(line:string)=>void} [opts.log]
      * @param {Array<{name:string, tripcode?:string}>} [opts.whitelist]
+     * @param {import('./room-actions').RoomActions} [opts.roomActions] 房间管理动作唯一执行层
      */
     constructor(opts = {}) {
         this.client = opts.client;
         this.list = opts.list;
         this.log = typeof opts.log === 'function' ? opts.log : () => { };
         this.whitelist = Array.isArray(opts.whitelist) ? opts.whitelist : [];
+        this.roomActions = opts.roomActions || null;
         this._busy = false;
         this._pending = false;
-        this._cooldown = new Map();   // 用户 id/名字 → 上次封禁尝试时间
     }
 
     /** 用户是否在白名单内 */
@@ -316,26 +373,21 @@ class BanEnforcer {
         const name = nameOf(user.name);
         const key = id || nameKey(name);
         if (!key) return false;
-
-        if (this.isWhitelisted(user)) {
-            this.log(`🛡 跳过封禁：${name || id} 在白名单内`);
-            return false;
-        }
-
-        const last = this._cooldown.get(key) || 0;
-        if (Date.now() - last < BAN_COOLDOWN_MS) return false;
-        this._cooldown.set(key, Date.now());
-
+        if (!this.roomActions) return false;
         const label = name || id;
-        try {
-            await this.client.ban(id || name);
-            if (id && name) this.list.remember(id, name);
+        const r = await this.roomActions.banRoomMember(userOrId, {
+            source: 'enforcer',
+            reason: reason || ''
+        });
+        if (r && r.ok) {
             this.log(`⛔ 已封禁黑名单用户：${label}${reason ? `（${reason}）` : ''}`);
             return true;
-        } catch (e) {
-            this.log(`❌ 封禁 ${label} 失败：${e.message}`);
-            return false;
         }
+        if (r && r.code === 'WHITELISTED') this.log(`🛡 跳过封禁：${label} 在白名单内`);
+        else if (r && r.code === 'ADMIN_PROTECTED') this.log(`🛡 跳过封禁：${label} 是官方管理员`);
+        else if (r && r.code === 'COOLDOWN') return false;
+        else this.log(`❌ 封禁 ${label} 失败：${(r && r.error) || '未知错误'}`);
+        return false;
     }
 }
 

@@ -1,0 +1,18 @@
+Silver, a font for games
+========================
+
+Author: Poppy Works
+Source: https://poppyworks.itch.io/silver
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+License URL: https://creativecommons.org/licenses/by/4.0/
+
+The file silver.ttf is distributed under the CC BY 4.0 license. The full
+license text is in CC-BY-4.0.txt in this directory.
+
+Attribution:
+"Silver" by Poppy Works — https://poppyworks.itch.io/silver — CC BY 4.0.
+
+Note from the original distribution: the font may be used free of charge for
+personal and commercial projects. If the production budget exceeds total
+expenditure or revenue of US$100,000, or for urgent support, contact
+hello@poppy.works for a direct license.

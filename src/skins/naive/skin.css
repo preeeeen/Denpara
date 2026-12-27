@@ -1,10 +1,10 @@
 /* ============================================================
    Denpara 客户端面板 —— 「稚拙涂鸦 / Naive Folk」皮肤（theme id: naive）
    设计语言：质朴民间艺术 / 原始插画（Naive Folk Art）＋ 儿童画 ＋ 波普配色
-   · 独立皮肤文件，只在 :root[data-theme="naive"] 作用域内生效
+   · 独立皮肤包，只在 :root[data-theme="naive"] 作用域内生效
    · 手绘线条素材来自 dddoodle（CC BY 4.0, https://fffuel.co/dddoodle/），
-     已复制到 /public/skin-naive/*.svg，只作为遮罩/贴纸装饰，不依赖网络
-   · 想要移除时：删本文件 + skin-naive/ 目录 + index.html 的 <link> + app.js 的 THEMES 一行
+     已复制到 skin-naive/*.svg，只作为遮罩/贴纸装饰，不依赖网络
+   · 皮肤包位置：src/skins/naive/（skin.json + skin.css + skin-naive/）；移除时移出整个文件夹即可
    ============================================================ */
 
 /* ---------- 设计令牌：奶油纸 + 墨线 + 蜡笔色 ---------- */
@@ -93,11 +93,11 @@
     z-index: 0;
     pointer-events: none;
     background-color: rgba(232, 84, 63, .13);
-    -webkit-mask-image: url("/public/skin-naive/sun.svg"), url("/public/skin-naive/cloud.svg");
+    -webkit-mask-image: url("skin-naive/sun.svg"), url("skin-naive/cloud.svg");
     -webkit-mask-repeat: no-repeat, no-repeat;
     -webkit-mask-position: right -70px top -80px, left -80px bottom -70px;
     -webkit-mask-size: 360px 360px, 340px 300px;
-    mask-image: url("/public/skin-naive/sun.svg"), url("/public/skin-naive/cloud.svg");
+    mask-image: url("skin-naive/sun.svg"), url("skin-naive/cloud.svg");
     mask-repeat: no-repeat, no-repeat;
     mask-position: right -70px top -80px, left -80px bottom -70px;
     mask-size: 360px 360px, 340px 300px;
@@ -752,7 +752,7 @@
     color: var(--nv-red-deep);
     font-weight: 800;
     padding-bottom: 5px;
-    background-image: url("/public/skin-naive/wavy.svg");
+    background-image: url("skin-naive/wavy.svg");
     background-repeat: repeat-x;
     background-position: left bottom;
     background-size: 58px 7px;
@@ -1055,7 +1055,7 @@
 :root[data-theme="naive"] .theme-card[data-theme-id="naive"] .theme-swatch {
     background-color: #fff3d9 !important;
     background-image:
-        url("/public/skin-naive/sun.svg"),
+        url("skin-naive/sun.svg"),
         repeating-linear-gradient(45deg, #ffcf3f 0 8px, #ff9a3c 8px 16px, #e8543f 16px 24px, #3f7fd8 24px 32px) !important;
     background-repeat: no-repeat, repeat !important;
     background-position: center, 0 0 !important;
@@ -1106,10 +1106,10 @@
     margin-left: 5px;
     vertical-align: -2px;
     background-color: currentColor;
-    -webkit-mask-image: url("/public/skin-naive/star-clean.svg");
+    -webkit-mask-image: url("skin-naive/star-clean.svg");
     -webkit-mask-repeat: no-repeat;
     -webkit-mask-size: contain;
-    mask-image: url("/public/skin-naive/star-clean.svg");
+    mask-image: url("skin-naive/star-clean.svg");
     mask-repeat: no-repeat;
     mask-size: contain;
 }

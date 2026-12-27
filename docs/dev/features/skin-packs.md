@@ -49,7 +49,13 @@
 
 ## 坑与维护
 - 不要把皮肤包 id 再写回 `CORE_THEMES` 或 `index.html`；新增基础配色主题才改 `CORE_THEMES` 和 `style.css`。
+- 皮肤 CSS 以 `:root[data-theme="<id>"]` 限定后权重高于基础样式，给 `.composer textarea` 等输入控件写 `font-size` 会压过 `style.css` 末尾移动端 ≥16px 规则；皮肤须在自己的 `@media (max-width: 760px), (max-width: 960px) and (pointer: coarse)` 中补回 `font-size: clamp(16px, calc(var(--ui-font-size) + .5px + var(--ui-font-boost)), 20px)`，否则 iOS Safari 聚焦弹出软键盘时会自动放大整页（VA-11 已补，其他皮肤未重写字号的无需处理）。
 - CSS 内素材必须相对包根；移动包后旧绝对 `/public/...` 引用会 404。
 - `data/skins/` 随 `data/` 全量被在线更新复制（`updater.copySensitiveInfo`），无需另加迁移规则；`.unpacked/` 缓存也在 `data/` 内。
 - `src/skins/` 随源码发布/更新（`denpara-release.mjs` 的 `PACKAGED_DIRS` 含 `src`）。
 - 不要把 `skin.json` 当资源对外开放（扩展名白名单已拒绝）；也不要放宽 CSP/扩展名白名单。
+
+## 前端主题/皮肤 UI（原 frontend-panel 迁入）
+
+- VA-11 视觉层（只改 `src/skins/va11/skin.css` 与素材，不改 DOM id/JS）：`src/skins/va11/skin.json` + `skin.css` + `skin-va11/` 素材。注意 VA-11 皮肤把 `.talk.system` / `.talk.date-sep` / `.talk.room-sep` / `.talk.self-join` / `.talk.history-loading` 的 `--va-side` 固定为 `0px`，这些居中行不随右侧房间栏开合平移；普通消息、顶栏、同步听栏、输入区与 `#btnChatNew` 仍保留 `main.side-open` 的房间栏避让。
+- 外观/主题/字体：`CORE_THEMES`（6 套基础配色：aurora/ocean/forest/sunset/amber/dawn；样式在 `style.css`）、`S.skins`/`S.skinErrors`/`S.skinsLoading`、`allThemes`/`themeById`/`savedThemeId`/`applyTheme`/`syncThemePicker`/`renderThemePicker`、`renderSkinPackHint`、`ensureSkinStylesheets`、`refreshSkins`（GET `/api/skins`；启动和打开 `#appearanceMask` 时刷新，动态插入/更新/移除 `link[data-skin-style]`，当前主题失效时回退并写回默认）、`bindAppearance`、`loadImportedFonts`（`data/fonts/index.json` + IndexedDB `drrr-ai-fonts` 旧迁移）、`SYSTEM_FONTS`/`DEFAULT_FONT`；localStorage 键见常量 `*_KEY`。皮肤包完整契约见 [`skin-packs.md`](skin-packs.md)。

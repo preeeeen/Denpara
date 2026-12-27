@@ -1,19 +1,19 @@
 # 功能卡：AI 记忆 / 日结 / 日记 / 侧写 / 摘要
 
 ## 职责边界
-- 负责 `AIBrain` 内的对话记忆（`_mem`：`history`、`mood`、`interactionCounts`、`profiles`、`summary`、`lastDiaryDate`）、对话压缩摘要、人物侧写更新、`dailyLogs`（日总结）、`aiDiaries`（AI 日记）、日结定时与漏写补写。
+- 负责 `AIBrain` 内的对话记忆（`_mem`：`history`、`mood`、`interactionCounts`、`profiles`、`summary`、`lastDiaryDate`）、对话压缩摘要、人物侧写更新、`dailyLogs`（日总结）、`aiDiaries`（AI 日记）、日结定时与漏写补写；自动生成受 `ai.toggles.diary`（`get diaryEnabled()`，默认 `true`）控制。
 - **不负责**：AI 触发/回复主流程、Prompt 模型选择/发送消息、聊天记录采集/分房存储（`chatLogs` 属于账号运行时但由 AI 读写）、前端视图渲染（只是调用 `/api/view` 显示）。
 
 ## 文件与入口（当前都在 `src/ai.js` 的 `AIBrain`）
 - 记忆状态与保存：`constructor`（`_mem`、`this.memorySaver = debouncedSaver('memory.json', 5000, dataDir)`、`this.dailyLogs`、`this.aiDiaries`）、`markExtraDirty()`、`startSavers()`、`stopSavers()`、`saveMemoryNow()`、`clearMemory()`。
 - 记忆写入/摘要：`pushChatLog`、`_triggerBackgroundUpdates(senderName)`（每 30 秒心情、每 3 次互动更新侧写）、`_summarizeIfNeeded()`（`history > 16` 压缩前 10 条进 `summary`，`_summaryLock` 防重入）。
-- 日期/文本工具：`get diaryTime`、`_isSpaceBroadcast`、`_collapseSpaceBroadcasts`、`hasDiary(dateStr)`、`_replaceDated(list,dateStr,text)`、`_chatLogDates()`、`_buildDayTranscript(dayLogs,maxChars)`。
+- 日期/文本工具：`get diaryTime`、`get diaryEnabled()`、`_isSpaceBroadcast`、`_collapseSpaceBroadcasts`、`hasDiary(dateStr)`、`_replaceDated(list,dateStr,text)`、`_chatLogDates()`、`_buildDayTranscript(dayLogs,maxChars)`。
 - 定时/补写：`triggerDailySummary(opts)`、`checkMissingDiaries({reason,lookbackDays=7,maxPerRun=2})`、`checkMissingDiariesIfDue()`、`checkDailySummary()`。
-- 调用方：`src/accounts.js` 在 bot 的 `pollOnce` 中调用 `checkHourlyBroadcast`、`checkDailySummary`、`checkMissingDiariesIfDue`；`src/server.js /api/ai` 的 `summary`/`diaryCheck` 手动入口；`/api/view` 读 `profiles/daily/diaries`；`app.js` 的 `btnSummary`/`btnProfiles`/`btnDaily`/`btnDiaries`/`showView`、配置项 `cfg-diary-time`。
+- 调用方：`src/accounts.js` 由本地 5 秒定时器 `_checkScheduledTasks()` 调用 `checkDailySummary`、`checkMissingDiariesIfDue`（bot 账号，online 且在房；与房间轮询解耦，定时播报同路径）；`src/server.js /api/ai` 的 `summary`/`diaryCheck` 手动入口；`/api/view` 读 `profiles/daily/diaries`；`app.js` 的 `btnSummary`/`btnProfiles`/`btnDaily`/`btnDiaries`/`showView`/`openDiaryModal`、配置项 `cfg-diary-time` 与日记弹窗开关 `#diaryAutoToggle`（写 `ai.toggles.diary`）。
 
 ## 配置（均在 `accounts[].ai` / `config.ai`，旧字段 `apiKey/apiBase/model/options` 仍兼容）
-- `diaryTime`（HH:MM 默认 `23:57`）、`diaryMaxChars`（默认 24000，最小 2000）、`persona`、`ais[]`（模型/多 AI）、`enabled`、`autoSend` 等由 `config.js` 规范化和 `server.js _applySave` 保存。
-- `prompts.*` / `toggles.*` / 白名单由 AI 配置 → 行为 与 名单模块保存；`diaryTime` 随主「保存 AI 配置」保存并包含在 AI 预设中；预设不包含脏话安保/违禁词/定时播报。
+- `diaryTime`（HH:MM 默认 `23:57`）、`toggles.diary`（自动生成日记，默认 `true`；`false` 时关闭定时日结/日记与漏写补写，手动 `summary` 仍可用）、`diaryMaxChars`（默认 24000，最小 2000）、`persona`、`ais[]`（模型/多 AI）、`enabled`、`autoSend` 等由 `config.js` 规范化和 `server.js _applySave` 保存。
+- `prompts.*` / `toggles.*` / 白名单由 AI 配置 → 行为 与 名单模块保存；`diaryTime` 与 `toggles.diary` 随主「保存 AI 配置」保存并包含在 AI 预设中；预设不包含脏话安保/违禁词/定时播报。
 
 ## 数据与持久化
 - `data/accounts/<id>/memory.json`：`history`、`mood`、`interactionCounts`、`profiles`、`summary`、`lastDiaryDate`；**防抖 5 秒**（`memorySaver`），`stopSavers()`/`saveMemoryNow()` 强制 flush。
@@ -24,8 +24,8 @@
 ## 必须保持的语义 / 不变量
 - `triggerDailySummary(opts)`：`dateStr` 默认今天；`scheduled && lastDiaryDate===day` 跳过；`!force && hasDiary(day)` 跳过；无当天聊天记录跳过。先生成总结+侧写（`[总结]`/`[侧写]` 解析），再生成第一人称日记（150–200 字）。只有 `opts.scheduled` 才写 `lastDiaryDate`，避免手动/补写顶掉当天定时；`opts.withProfiles !== false` 才覆盖侧写；补写调用 `force:true, withProfiles:false`。
 - 同日替换：`_replaceDated` 用前缀 `--- 日期 ---` 找到旧条替换，否则追加；超过 60 条截取最后 60。
-- 漏写：只查最近 `lookbackDays`（默认 7）天中 `chatLogs` 有记录但不是今天且 `hasDiary` 为 false 的日期，每次最多补 `maxPerRun` 天；`checkMissingDiaries` 用 `_diaryBackfillBusy` 防重入。
-- 定时：`checkMissingDiariesIfDue` 启动约 3 分钟后检查一次，之后每天 02:07/08:07/14:07/20:07（每小时间隔防重复）；`checkDailySummary` 在每分钟轮询里匹配 `diaryTime`，10 分钟节流，定时触发后 15 秒再检查漏写。
+- 漏写：只查最近 `lookbackDays`（默认 7）天中 `chatLogs` 有记录但不是今天且 `hasDiary` 为 false 的日期，每次最多补 `maxPerRun` 天；`checkMissingDiaries` 用 `_diaryBackfillBusy` 防重入；`toggles.diary === false` 时直接返回 `{written:0,disabled:true}`，不读取/写入日记。
+- 定时：`checkMissingDiariesIfDue` 启动约 3 分钟后检查一次，之后每天 02:07/08:07/14:07/20:07（每小时间隔防重复）；`checkDailySummary` 由本地 5 秒定时器（`AccountRuntime._checkScheduledTasks`）匹配 `diaryTime`，10 分钟节流，定时触发后 15 秒再检查漏写。两者不再等 `pollOnce` 成功才运行；`toggles.diary === false` 时两者在入口直接跳过，`triggerDailySummary({scheduled:true})` 也拒绝执行，已有 `dailyLogs`/`aiDiaries` 不删除。
 - 背景更新：`_triggerBackgroundUpdates` 只有 `_activeAis().length` 时工作；AI 关闭时不要触发网络请求。
 - 错误只记日志不抛出系统异常；`_chatOnce` 返回文本失败时由上层 catch 并 `logLine`。旧 `dailyLogs`/`aiDiaries` 字符串格式必须保持可读。
 
