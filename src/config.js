@@ -8,6 +8,7 @@ const personal = require('./personal');
 const { isAvatarPaletteId } = require('./public/avatar-palettes.js');
 const BotCommands = require('./public/bot-commands.js');
 const BotEvents = require('./public/bot-events.js');
+const Members = require('./members.js');
 
 /** 头像配色预设 id（空 = 默认配色「深海」；非法值归一化为空） */
 function normalizeAvatarPalette(v) {
@@ -19,6 +20,16 @@ function normalizeAvatarPalette(v) {
 function normalizeAccountMode(mode) {
     if (mode === 'standby') return 'half';
     return ['online', 'half', 'full', 'offline'].includes(mode) ? mode : 'online';
+}
+
+/** 兼容保留的旧“房间轮询间隔”（毫秒）：默认 12 秒，5 秒～1 小时；仍保存/回传，但不再驱动周期房间请求 */
+const DEFAULT_POLL_INTERVAL_MS = 12000;
+const POLL_INTERVAL_MIN_MS = 5000;
+const POLL_INTERVAL_MAX_MS = 3600000;
+function normalizePollIntervalMs(value, fallback = DEFAULT_POLL_INTERVAL_MS) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.min(POLL_INTERVAL_MAX_MS, Math.max(POLL_INTERVAL_MIN_MS, Math.round(n)));
 }
 
 function defaultAccountInfo() {
@@ -65,6 +76,16 @@ function nextComposeMode(value, legacyMeMode = false) {
     return COMPOSE_MODES[(COMPOSE_MODES.indexOf(cur) + 1) % COMPOSE_MODES.length];
 }
 
+// 定时播报样式：普通大字 / 轻言轻语（loudness=3） / /me 动作消息。
+// 旧配置没有 hourlyStyle 时按旧 meMode 的语义迁移（bot 默认轻言轻语，chat 默认普通）。
+const HOURLY_STYLES = ['normal', 'quiet', 'action'];
+function normalizeHourlyStyle(value, fallback = 'normal') {
+    const v = String(value == null ? '' : value).trim().toLowerCase();
+    if (HOURLY_STYLES.includes(v)) return v;
+    const fb = String(fallback == null ? '' : fallback).trim().toLowerCase();
+    return HOURLY_STYLES.includes(fb) ? fb : 'normal';
+}
+
 /** 规范化背景设置：兼容旧版 {mode:'default'|'color'|'text'}，新版权限为 colorOn / textOn 叠加 */
 function normalizeBackground(raw, fallback) {
     const src = raw && typeof raw === 'object' ? raw : {};
@@ -98,12 +119,12 @@ function defaultBotAI() {
         options: {},          // 额外请求体参数（例如豆包: { thinking: { type: 'disabled' } }）
         // 多 AI 列表；旧配置没有 ais 时会从上面的单模型字段自动合成一项。
         ais: [],
-        masterTripcode: '',   // 主人识别：Tripcode，多个用逗号分隔（示例见 src/personal.js）
         nicknames: [],        // 昵称列表：被点名也会触发回复
         persona: DEFAULT_PERSONA,
         trigger: { mention: true, prefixes: ['/聊'], all: false, probability: 0 },
         mentionOnly: false,
-        replyOnly: false,      // 只回复「保护白名单」内的成员（名单维护在配置 → 名单）
+        replyOnly: false,      // AI 只回复主人与成员表里带「AI 回复」标签的成员
+        musicAuthOnly: false,  // 仅主人与成员表里带「点歌」标签的成员可使用点歌/音乐指令
         cooldownSec: 0,
         globalCooldownSec: 0,
         contextMessages: 10,
@@ -116,11 +137,12 @@ function defaultBotAI() {
             farewell: '有个叫 "{name}" 的人离开了。请结合当前心情，简短地吐槽一句或道个别，字数30字以内。',
             interject: '大家正在聊天，还没人理你。请根据聊天上下文，主动插一句话吐槽或搭话。字数20字以内。'
         },
-        toggles: { welcome: false, leave: false, hourly: false, interject: false, guard: true },
+        toggles: { welcome: false, leave: false, hourly: false, interject: false, guard: true, diary: true },
         bannedWords: '傻逼,垃圾,操你妈,狗东西,fuck',
         hourlyIntervalMin: 30,
         hourlyMode: 'fixed',       // fixed = 本地 0 点起整点网格；interval = 从现在起算
         hourlyJitterMin: 2,        // 仅 interval 模式生效
+        hourlyStyle: 'quiet',      // 定时播报样式：normal / quiet / action；旧配置缺省时跟 meMode 迁移
         hourlyMessages: [personal.DEFAULT_HOURLY_PROMPT], // 播报内容池：每行一条，随机抽取一条发送
         interjectChance: 10,
         interjectAdaptive: true,   // 自适应回复：按最近真人消息活跃度调整主动插嘴概率
@@ -132,8 +154,7 @@ function defaultBotAI() {
         commandAliases: {},      // 自定义触发词：{ [commandId]: ['/custom', ...] }，空 = 使用默认指令
         commandReplies: BotCommands.defaultCommandReplies(), // 自定义指令回复：{ [commandId]: 模板字符串 }，空 = 使用默认回执
         commandFailureReplies: BotCommands.defaultCommandFailureReplies(), // 失败回复：{ [commandId]: {enabled,text} }，默认全关留白
-        commandWhitelist: BotCommands.defaultCommandWhitelist(), // 指令白名单：{ enabled, entries:[{name,tripcode}] }；与原版保护白名单独立
-        customEvents: BotEvents.defaultCustomEvents() // 自定义事件：{ enabled, rules:[...] }；纯 Bot，独立于 AI 引擎/指令白名单/安保
+        customEvents: BotEvents.defaultCustomEvents() // 自定义事件：{ enabled, rules:[...] }；纯 Bot，独立于 AI 引擎/成员权限/安保
     };
 }
 
@@ -147,6 +168,7 @@ function defaultChatAI() {
         hourlyIntervalMin: 30,
         hourlyMode: 'fixed',
         hourlyJitterMin: 2,
+        hourlyStyle: 'normal',
         hourlyMessages: [personal.DEFAULT_HOURLY_PROMPT]
     };
 }
@@ -217,7 +239,7 @@ function defaultBotAccount(id = '') {
         background: defaultBackground(),
         ai: defaultBotAI(),
         music: defaultMusic(),
-        whitelist: []   // 白名单：[{ name, tripcode }]；白名单内的人不会被踢出或封禁
+        members: []   // 统一成员权限：[{ name, tripcode, tags: ['master'|'protect'|'music'|'aiReply'] }]
     };
 }
 
@@ -241,9 +263,18 @@ function defaultRootConfig() {
     return {
         version: 2,
         client: {
-            pollIntervalMs: 2000, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true,
+            pollIntervalMs: DEFAULT_POLL_INTERVAL_MS, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true, useDenparaAvatar: false,
+            // 全局网络代理：默认直连；mode = off / system（跟随系统代理）/ manual（手动，url 如 http://127.0.0.1:7890）
+            proxy: { mode: 'off', url: '' },
             // 局域网分享：默认关闭；开启后在独立内网端口反代面板，访客只读白名单+脱敏；credential 只存 scrypt 哈希
-            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null }
+            lanShare: { enabled: false, port: 8787, requirePassword: true, credential: null },
+            // 图床（全局共用）：默认关闭；开启后粘贴/拖拽/选图自动上传，直链填进 URL 栏。
+            // 默认地址是 Denpara 专用接口（2o7，公开免密钥），开启即可用，不需要再填任何东西。
+            imageHost: {
+                enabled: false, type: 'denpara', uploadOnPaste: true, maxBytes: 10 * 1024 * 1024, timeoutMs: 30000,
+                custom: { url: 'https://img.2o7.space/api/denpara/v1/upload', method: 'multipart', fileField: 'file', extraFields: {}, headers: {}, respUrlPath: 'url', allowPrivate: false },
+                urlTemplate: { value: '', format: '', field: 'format' }
+            }
         },
         accounts: []
     };
@@ -274,6 +305,7 @@ function deepMerge(defaults, loaded) {
 /** 规范化账号对象（按类型套用默认值，补齐新字段；保留旧配置其它字段） */
 function normalizeAccountConfig(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
+    const srcAi = src.ai && typeof src.ai === 'object' ? src.ai : {};
     const type = src.type === 'chat' ? 'chat' : 'bot';
     const defaults = type === 'chat' ? defaultChatAccount(src.id || '') : defaultBotAccount(src.id || '');
     const rawBg = src.background && typeof src.background === 'object' ? src.background : null;
@@ -283,6 +315,28 @@ function normalizeAccountConfig(raw) {
     if (!acc.id) acc.id = src.id || '';
     if (!acc.ai || typeof acc.ai !== 'object') acc.ai = {};
     if (type === 'bot') {
+        // 统一成员权限：旧 whitelist / masterTripcode / commandWhitelist / replyTripcodes / replyNames
+        // 只在首次迁移（账号配置里还没有 members）时并入；迁移后旧字段一律不再保存。
+        const hadMembers = Object.prototype.hasOwnProperty.call(src, 'members') && Array.isArray(src.members);
+        if (hadMembers) {
+            acc.members = Members.sanitizeMembers(src.members);
+        } else {
+            acc.members = Members.membersFromLegacy({
+                whitelist: src.whitelist,
+                replyTripcodes: srcAi.replyTripcodes,
+                replyNames: srcAi.replyNames,
+                masterTripcode: srcAi.masterTripcode,
+                commandWhitelist: srcAi.commandWhitelist
+            });
+        }
+        acc.ai.musicAuthOnly = srcAi.musicAuthOnly === true
+            || (!hadMembers && !!(srcAi.commandWhitelist && typeof srcAi.commandWhitelist === 'object' && srcAi.commandWhitelist.enabled === true));
+        delete acc.whitelist;
+        delete acc.ai.masterTripcode;
+        delete acc.ai.commandWhitelist;
+        delete acc.ai.replyTripcodes;
+        delete acc.ai.replyNames;
+        delete acc.ai.guestTripcodes;
         acc.ai.ais = normalizeAiList(acc.ai.ais, {
             type: 'openai',
             baseUrl: acc.ai.apiBase || DEFAULT_API_BASE,
@@ -299,7 +353,6 @@ function normalizeAccountConfig(raw) {
             all: trig.all === true,
             probability: Math.max(0, Math.min(1, Number(trig.probability) || 0))
         };
-        delete acc.ai.guestTripcodes;   // 客人白名单已取消：旧字段统一清理
         acc.ai.mentionOnly = acc.ai.mentionOnly === true;
         acc.ai.replyOnly = acc.ai.replyOnly === true;
         acc.ai.ignoreBots = acc.ai.ignoreBots === true;
@@ -313,12 +366,14 @@ function normalizeAccountConfig(raw) {
         acc.ai.commandAliases = BotCommands.sanitizeCommandAliases(acc.ai.commandAliases);
         // 自定义指令回复：仅可回复指令保留字符串键；显式空字符串保持为空，不填回默认
         acc.ai.commandReplies = BotCommands.sanitizeCommandReplies(acc.ai.commandReplies);
-        // 自定义失败回复：22 条指令逐项开关 + 模板；默认全部关闭留白，加载时宽容清洗
+        // 自定义失败回复：24 条指令逐项开关 + 模板；默认全部关闭留白，加载时宽容清洗
         acc.ai.commandFailureReplies = BotCommands.sanitizeCommandFailureReplies(acc.ai.commandFailureReplies);
-        // Bot 指令白名单（独立于 acc.whitelist 保护白名单）：加载时宽容清洗
-        acc.ai.commandWhitelist = BotCommands.sanitizeCommandWhitelist(acc.ai.commandWhitelist);
         // 自定义事件（仅 bot；声明式安全子集）：加载旧配置时宽容清洗
         acc.ai.customEvents = BotEvents.sanitizeCustomEvents(acc.ai.customEvents);
+        // AI 日记自动生成开关：缺省开启（保持旧版到点自动日结/日记的行为）
+        acc.ai.toggles = acc.ai.toggles && typeof acc.ai.toggles === 'object' && !Array.isArray(acc.ai.toggles)
+            ? acc.ai.toggles : {};
+        acc.ai.toggles.diary = acc.ai.toggles.diary !== false;
     }
     acc.ai.hourlyMode = acc.ai.hourlyMode === 'interval' ? 'interval' : 'fixed';
     acc.ai.hourlyJitterMin = Math.max(0, Math.min(10080, Number(acc.ai.hourlyJitterMin ?? 2) || 0));
@@ -326,25 +381,13 @@ function normalizeAccountConfig(raw) {
     const rawAi = src.ai && typeof src.ai === 'object' ? src.ai : {};
     const rawHadPool = Array.isArray(rawAi.hourlyMessages);
     acc.ai.composeMode = normalizeComposeMode(rawAi.composeMode, acc.ai.meMode === true);
+    // 定时播报样式兼容旧 meMode：bot 旧语义是 meMode !== false 时为轻言轻语，chat 仅 === true 时才是。
+    const legacyQuiet = type === 'bot' ? (acc.ai.meMode !== false) : (acc.ai.meMode === true);
+    acc.ai.hourlyStyle = normalizeHourlyStyle(rawAi.hourlyStyle, legacyQuiet ? 'quiet' : 'normal');
     const legacyHourly = acc.ai.prompts && typeof acc.ai.prompts === 'object'
         ? String(acc.ai.prompts.hourly || '').trim() : '';
     acc.ai.hourlyMessages = normalizeStringList(acc.ai.hourlyMessages);
     if (legacyHourly && (!rawHadPool || !acc.ai.hourlyMessages.length)) acc.ai.hourlyMessages = [legacyHourly];
-    // 旧版「仅回复名单」（replyTripcodes / replyNames）合并进统一白名单
-    const whitelist = Array.isArray(acc.whitelist) ? acc.whitelist
-        .map(e => ({ name: String((e && e.name) || '').trim(), tripcode: String((e && e.tripcode) || '').trim() }))
-        .filter(e => e.name || e.tripcode) : [];
-    if (type === 'bot') {
-        for (const tc of normalizeStringList(acc.ai.replyTripcodes)) whitelist.push({ name: '', tripcode: tc });
-        for (const nm of normalizeStringList(acc.ai.replyNames)) whitelist.push({ name: nm, tripcode: '' });
-    }
-    const seenWhitelist = new Set();
-    acc.whitelist = whitelist.filter(e => {
-        const key = e.name + '\u0000' + e.tripcode;
-        if (seenWhitelist.has(key)) return false;
-        seenWhitelist.add(key);
-        return true;
-    });
     if (!Array.isArray(acc.ai.nicknames)) {
         acc.ai.nicknames = typeof acc.ai.nicknames === 'string'
             ? acc.ai.nicknames.split(/[,，]/).map(s => s.trim()).filter(Boolean)
@@ -380,12 +423,14 @@ function normalizeAccountConfig(raw) {
         delete acc.ai.commandReplies;   // 自定义指令回复仅 bot 账号
         delete acc.ai.commandFailureReplies; // 自定义失败回复仅 bot 账号
         delete acc.ai.commandWhitelist; // 指令白名单仅 bot 账号
+        delete acc.ai.musicAuthOnly;    // 点歌授权开关仅 bot 账号
         delete acc.ai.customEvents;    // 自定义事件仅 bot 账号
-        acc.ai.meMode = acc.ai.meMode === true;   // 聊天账号也保留轻言轻语开关（默认关闭）
+        acc.ai.meMode = acc.ai.meMode === true;   // 旧字段兼容：聊天账号已无独立开关，定时播报改用 hourlyStyle
         delete acc.ai.autoSend;
         delete acc.ai.prompts;
         acc.ai.toggles = { hourly: !!(acc.ai.toggles && acc.ai.toggles.hourly) };
         delete acc.whitelist;   // 白名单仅 bot 账号
+        delete acc.members;     // 成员权限仅 bot 账号
     } else {
         delete acc.ai.replyTripcodes;
         delete acc.ai.replyNames;
@@ -394,7 +439,8 @@ function normalizeAccountConfig(raw) {
             if (!Object.keys(acc.ai.prompts).length) delete acc.ai.prompts;
         }
     }
-    if (!Array.isArray(acc.whitelist)) acc.whitelist = [];
+    if (type === 'bot') acc.members = Members.sanitizeMembers(acc.members);
+    else delete acc.members;
     // 用合并前的原始 background 规范化，避免旧版 {mode:'color'|'text'} 被默认新字段覆盖而失效
     acc.background = normalizeBackground(rawBg, defaultBackground());
     delete acc.avatarColor;   // 旧版自定义底色字段已废弃，统一改为头像配色预设
@@ -409,5 +455,6 @@ module.exports = {
     defaultBotAI, defaultChatAI, defaultBotAccount, defaultChatAccount,
     defaultRootConfig, deepMerge, normalizeAccountConfig, normalizeBackground, normalizeHex,
     normalizeAvatarPalette, isAvatarPaletteId, normalizeAiList, normalizeAiEntry, normalizeStringList,
-    COMPOSE_MODES, normalizeComposeMode, nextComposeMode
+    COMPOSE_MODES, normalizeComposeMode, nextComposeMode, HOURLY_STYLES, normalizeHourlyStyle,
+    DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_MIN_MS, POLL_INTERVAL_MAX_MS, normalizePollIntervalMs
 };

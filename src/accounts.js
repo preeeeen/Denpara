@@ -8,25 +8,41 @@ const fs = require('fs');
 const path = require('path');
 const { DrrrClient } = require('./drrr');
 const { DrrrSocket } = require('./conn');
+const { MusicProvider } = require('./music-provider');
 const { AIBrain } = require('./ai');
 const { MusicManager, fetchSongDetails } = require('./music');
+const Members = require('./members');
 const { normalizeLibraryEntry, librarySongKey, normalizeMusicLibrary, mergeLibraryEntry, libraryArtistText } = require('./music-library');
 const { PresenceDeduper } = require('./presence');
 const { BanList } = require('./banlist');
-const { normalizeTalk, formatLogMessage, rawLogMessage, buildDisplayMessage } = require('./talk');
+const { RoomActions } = require('./room-actions');
+const { normalizeTalk, normalizeUserRef, formatLogMessage, rawLogMessage, buildDisplayMessage } = require('./talk');
 const { NameColors, iconBaseColor } = require('./colors');
+const { imageHostPublicView } = require('./imagehost');
+const { normalizeProxyConfig, publicProxyView } = require('./proxy');
 const personal = require('./personal');
 const { loadJSON, saveJSON, loadJSONFile, saveJSONFile, ensureDir, accountDir, ROOT_DIR, DATA_DIR } = require('./store');
 const {
     defaultRootConfig, defaultBotAccount, defaultChatAccount,
     normalizeAccountConfig, deepMerge,
-    normalizeBackground, normalizeAvatarPalette, isAvatarPaletteId, normalizeComposeMode
+    normalizeBackground, normalizeAvatarPalette, isAvatarPaletteId, normalizeComposeMode, normalizeHourlyStyle,
+    normalizePollIntervalMs, DEFAULT_POLL_INTERVAL_MS
 } = require('./config');
 const BotCommands = require('./public/bot-commands.js');
 const BotEvents = require('./public/bot-events.js');
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const DEBUG_SOCKET = process.env.DRRR_DEBUG_SOCKET === '1';
+const SCHEDULE_CHECK_INTERVAL_MS = 5000;         // 本地定时任务/黑名单兜底扫描，不依赖房间请求
+const WELCOME_RETRY_BASE_MS = 30000;             // 进房读取打招呼失败后的首次重试等待（指数退避）
+const WELCOME_RETRY_MAX_MS = 300000;             // 打招呼读取失败退避上限（5 分钟）
+const WELCOME_RETRY_MAX_ATTEMPTS = 4;            // 进房打招呼读取最多尝试 4 次（含首次；有限、非周期）
+const SOCKET_ROOM_VERIFY_GRACE_MS = 4000;        // 重连后等待 in-room/rewind-done 的窗口，超时才做一次快照校验
+const ROOM_SNAPSHOT_RETRY_DELAYS_MS = [1500, 3000]; // 一次性快照遇到瞬时错误时最多再试两次（有限退避）
+const RUNTIME_DRIVE_RETRY_MAX = 4;               // 启动/自动回房失败后的有限重试次数，不形成周期轮询
+const RUNTIME_DRIVE_RETRY_BASE_MS = 5000;
+const RUNTIME_DRIVE_RETRY_MAX_MS = 60000;
+const NP_LOCAL_HEARTBEAT_MS = 1500;              // 本地 np 新鲜度心跳：只读本地连接状态，不访问 DRRR
 
 const LEGACY_DATA_FILES = ['memory.json', 'chatlogs.json', 'extra.json', 'banlist.json', 'album-resume.json'];
 
@@ -34,22 +50,23 @@ const LEGACY_DATA_FILES = ['memory.json', 'chatlogs.json', 'extra.json', 'banlis
 // 注意：join / leave / timeout / new-host / knock 是可见的房间动态，必须和实时记录一样进入历史；
 // 早期这里把它们一并跳过，导致刚进房时 rewind 历史里看不到任何进出房间记录。
 const HISTORY_SKIP_TYPES = new Set([
-    'user-profile', 'room-profile', 'player', 'alive', 'game_default', 'censor'
+    'user-profile', 'player', 'alive', 'game_default', 'censor'
 ]);
 // AIBrain.handleTalk 会为这些原始 message 可能为空的房间动态补出可读文案，不能在上游按空正文丢弃
 const HISTORY_FALLBACK_TEXT_TYPES = new Set(['join', 'leave', 'timeout', 'new-host']);
-// 自己账号作为 from 的房间动态/管理事件：必须像其他成员的事件一样写入自己的账号聊天并显示系统提示；
+// 自己账号作为 from 的房间动态/管理/队列事件：必须像其他成员的事件一样写入自己的账号聊天并显示系统提示；
 // 只记录/推送，不交给 AI/主人指令/音乐（避免自己欢迎自己、自己对自己说送别或重复执行指令）。
-const SELF_VISIBLE_EVENT_TYPES = new Set(['new-host', 'leave', 'timeout', 'kick', 'ban', 'unban', 'knock']);
+const SELF_VISIBLE_EVENT_TYPES = new Set(['new-host', 'leave', 'timeout', 'kick', 'ban', 'unban', 'knock', 'new-description', 'room-profile', 'playlist-add']);
+// 房主修改房间资料、自己把歌曲加入官方播放列表也是自己的可见事件：自己的聊天记录/查看器里同样要出现。
+// 历史载入时也允许保留自己的这类事件（普通自身进房/发言仍由 self-join/乐观记录代表）。
+const HISTORY_SELF_VISIBLE_TYPES = new Set(['new-description', 'room-profile', 'playlist-add']);
 // 乐观记录（自己发送时本地先写入的 self-* 记录）与服务器回显去重：
 // DRRR 重新登录/重进房间后自己账号的 user id 可能变化，历史里旧 id 的自己的消息会被误当成“别人”重新载入，
 // 与之前保存的乐观记录重复。用 from.id + type + message + 时间窗口匹配，去掉服务器回显副本（保留乐观记录）。
 const OPTIMISTIC_SELF_ID_RE = /^self-(me-)?\d+-/;
 const OPTIMISTIC_ECHO_WINDOW_MS = 120000;   // 服务器回显最多晚于本地乐观记录 2 分钟
 const OPTIMISTIC_ECHO_SKEW_MS = 5000;       // 允许本地/服务器时钟小偏差
-// 房间 np：实时音乐事件提前触发一次刷新时的合并窗口；成功轮询后约每 1.5 秒至多广播一次轻量心跳，
-// 让未查看的账号也能获知“这个 np 刚被后端观察过”的新鲜度，而不必每轮都重推完整账号列表。
-const NP_EVENT_REFRESH_DELAY_MS = 300;
+// 房间 np：换歌 / 换房时立即广播；同 np 的本地新鲜度心跳约每 1.5 秒广播一次，不重推完整账号列表。
 const ROOM_NP_HEARTBEAT_MS = 1500;
 function isOptimisticSelfEntry(l) {
     return !!(l && l.self === true && OPTIMISTIC_SELF_ID_RE.test(String(l.id || '')));
@@ -142,6 +159,25 @@ function npSigOf(np) {
 }
 function npTimeOf(np) {
     return np && typeof np === 'object' ? (Number(np.time) || 0) : 0;
+}
+
+/** 从 in-room 控制负载（数组/对象）提取房间 ID；仅用于校验重连是否还在原房间 */
+function extractInRoomId(data) {
+    const pick = (v) => {
+        if (v == null) return '';
+        if (typeof v === 'string' || typeof v === 'number') return String(v);
+        if (Array.isArray(v)) { for (const x of v) { const r = pick(x); if (r) return r; } return ''; }
+        if (typeof v === 'object') {
+            for (const k of ['roomId', 'room_id', 'room']) {
+                if (v[k] !== undefined) { const r = pick(v[k]); if (r) return r; }
+            }
+            for (const k of ['id', 'rooms']) {
+                if (v[k] !== undefined) { const r = pick(v[k]); if (r) return r; }
+            }
+        }
+        return '';
+    };
+    return pick(data);
 }
 
 /** 收藏/播放历史去重键：只按「歌名+歌手」身份（与前端 musicKeyOf 对应；source/id 不再是身份）。 */
@@ -259,16 +295,30 @@ function mergeHistoryEntriesIntoChatLogs(logs, newEntries, beforeMarkerId = '') 
  * 修复旧版本已落盘的乱序记录（仅内存整理，不改内容）：
  * 1) 每段普通消息按时间戳排序；
  * 2) 旧版补写超时后迟到的历史会被追加在 self-join 之后，将明显早于本次进房标记（>60s）的条目移回标记之前。
+ * 3) 反过来，进房状态确认失败后由一次性快照/rewind 补收的历史若被插进旧 self-join 之前，会明显晚于该标记（>60s），
+ *    将其移到这个标记之后，交给所在时间段按 ts 排序，避免“已记录却埋进旧日期、最新聊天里看不到”。
  *    保留 60s 容差，避免因本地/服务器时钟小偏差误移正常新消息。
  */
 function normalizeChatLogHistoryOrder(logs, toleranceMs = 60000) {
     if (!Array.isArray(logs) || logs.length < 2) return logs;
     sortChatLogSegments(logs);
-    for (let pass = 0; pass < 50; pass++) {
+    for (let pass = 0; pass < 200; pass++) {
         let moved = false;
         for (let i = 0; i < logs.length; i++) {
             if (!logs[i] || logs[i].type !== 'self-join') continue;
             const markerTs = chatLogTs(logs[i]);
+            // 标记之前的普通条目不应明显晚于标记时间：这些是恢复进房时误并进旧时间段的新事件。
+            let p = i - 1;
+            while (p >= 0 && !isSyntheticChatLogEntry(logs[p])) p--;
+            const before = logs.slice(p + 1, i);
+            const late = before.filter(e => chatLogTs(e) > markerTs + toleranceMs);
+            if (late.length) {
+                const stayBefore = before.filter(e => chatLogTs(e) <= markerTs + toleranceMs);
+                logs.splice(p + 1, i - p, ...stayBefore, logs[i], ...late);
+                sortChatLogSegments(logs);
+                moved = true;
+                break;
+            }
             let j = i + 1;
             while (j < logs.length && !isSyntheticChatLogEntry(logs[j])) j++;
             const after = logs.slice(i + 1, j);
@@ -349,7 +399,7 @@ class AccountRuntime {
         this.musicHistory = hisNorm;
         this._lastNpHistoryKey = '';
 
-        // ---------- 轮询/连接状态 ----------
+        // ---------- 兼容轮询字段/连接状态 ----------
         this.pollState = {
             loggedIn: false,
             inRoom: false,
@@ -357,7 +407,8 @@ class AccountRuntime {
             lastPollAt: 0,
             lastError: '',
             failCount: 0,
-            pollIntervalMs: Math.max(Number((this.rootConfig.client || {}).pollIntervalMs) || 2000, 5000),
+            roomIdle: false,                // 已确认不在房且不会自动回房：不再发房间请求
+            pollIntervalMs: normalizePollIntervalMs((this.rootConfig.client || {}).pollIntervalMs),
             panelPort: (this.rootConfig.client || {}).panelPort || 5151,
             mode: this.mode
         };
@@ -389,6 +440,16 @@ class AccountRuntime {
             log: (line) => this._logLine(line)
         });
 
+        // 房间管理动作唯一执行层（updateRoom / kick / ban / unban / handover）
+        this.roomActions = new RoomActions({
+            client: this.client,
+            banlist: this.banlist,
+            isWhitelisted: (user) => !!(this.ai && typeof this.ai.isWhitelisted === 'function' && this.ai.isWhitelisted(user)),
+            getChatLogs: () => (this.ai && this.ai.chatLogs) || [],
+            log: (line) => this._logLine(line),
+            requestStateRefresh: () => this.pushState()
+        });
+
         this.music = new MusicManager({
             client: this.client,
             config: this.cfg,
@@ -396,7 +457,9 @@ class AccountRuntime {
             log: (line) => this._logLine(line),
             emit: (event) => { if (event === 'state') this.pushState(); },
             albumStatePath: path.join(this.dataDir, 'album-resume.json'),
-            onHistory: (song) => this._recordMusicPlay(song)
+            onHistory: (song) => this._recordMusicPlay(song),
+            // 点歌确认等待本账号 WebSocket/快照带来的 np 变化，不再轮询 /room?api=json
+            waitForNpChange: (beforeSig, timeoutMs) => this._waitForNpChange(beforeSig, timeoutMs)
         });
 
         this.ai = new AIBrain({
@@ -412,7 +475,8 @@ class AccountRuntime {
             saveConfig: () => this.manager.saveConfig(),
             requestStateRefresh: () => this.pushState(),
             requestLeave: () => this.nativeLeave(),
-            emit: (event, data) => this.emit(event, data)
+            emit: (event, data) => this.emit(event, data),
+            roomActions: this.roomActions
         });
         this.music.log = (line) => this.ai.logLine(line);
         this.music._sendMe = (text) => this.ai.sendMeAsBot(text);   // FM 通知走 /me 小字并进消息记录
@@ -458,12 +522,28 @@ class AccountRuntime {
             onRewind: (talks) => this.handleSocketRewind(talks),
             onControl: (kind, data) => this.handleSocketControl(kind, data)
         });
+        // 官方音乐 Provider 登录态/RPC：复用当前账号的同一条 Socket，不另开连接。
+        this.musicProvider = new MusicProvider({
+            socket: this.socket,
+            dataDir: this.dataDir,
+            log: (line) => this.ai.logLine(line),
+            onChange: () => {
+                try { this.pushState(); } catch { /* 忽略 */ }
+            }
+        });
+        this.music.provider = this.musicProvider;
 
         // ---------- 基线与去重 ----------
         this.seenTalkIds = new Set();
         this.seenTalkIdsOrder = [];
         this.needTalkBaseline = true;
         this.joinBaselineTime = 0;
+        this._welcomeRoomKey = '';        // 当前打招呼状态所属房间
+        this._welcomeStateRoomKey = '';   // 已成功读取过房间状态（含 welcome_message / welcome）的“房间键|身份”
+        this._welcomeFetchErrorAt = 0;
+        this._welcomeRetryKey = '';       // 读取失败退避所属的“房间键|身份”
+        this._welcomeRetryCount = 0;      // 连续失败次数（成功/重新进房/换房/身份变化时清零）
+        this._welcomeRetryAt = 0;         // 下次允许重试的时间
         this.roomHtmlFailures = 0;
         this.presence = new PresenceDeduper(20000);
         this.lastUsers = null;
@@ -477,25 +557,36 @@ class AccountRuntime {
         this._suppressAutoJoin = false;
         this.lastStateSig = '';
         this.lastNpSig = '';
-        this.npObservedAt = 0;           // 最近一次成功轮询确认当前 np（含空/已结束的旧 np）的时间；失败不刷新
+        this.npObservedAt = 0;           // 当前 np 最近一次被快照/音乐事件确认，或由本地心跳续新的时间
         this.npVersion = 0;              // 本运行时的 np 观察版本：换房或 np 签名变化时递增
         this._lastNpRoomId = '';         // 上次成功观察 np 的房间，用于换房/重进后强制发一次新快照
-        this._npRefreshTimer = null;     // 音乐事件触发的即时刷新定时器（合并短时间内的重复事件）
-        this._roomMetaRev = 0;          // 房间资料（房名/简介/人数等）本地确认版本，用于丢弃并发轮询拿回的旧快照
+        this._scheduleTimer = null;      // 本地定时任务/黑名单扫描定时器
+        this._driveRetryTimer = null;    // 启动/自动回房失败的有限退避重试（非房间轮询）
+        this._roomVerifyTimer = null;    // Socket 重连后等待 in-room/rewind-done 的有限宽限定时器
+        this._welcomeRetryTimer = null;  // 进房问候/房主设置读取失败后的有限退避重试
+        this._roomMetaRev = 0;          // 房间资料（房名/简介/人数等）本地确认版本，用于丢弃并发拿回的旧快照
         this._lastRoomMetaPatch = {};   // 最近一次本地确认/事件带来的房间资料变化
 
-        // ---------- 主循环状态 ----------
+        // ---------- 一次性启动/回房与重连状态（不再有周期房间轮询） ----------
         this.joinAttemptedOnce = false;
         this.lastJoinAttempt = 0;
         this.loginBlockedUntil = 0;
         this._lastConfigWarnAt = 0;
-        this._lastStandbyPollAt = 0;
-        this._wake = null;
-        this._wakePending = false;
         this._loopPromise = null;
+        this._driveInFlight = null;          // 启动/登录/进房/回房的一次性流程（单飞）
+        this._drivePending = false;
+        this._driveRetryCount = 0;           // 当前失败序列已使用的有限重试次数
+        this._snapshotInFlight = null;       // 房间快照单飞：进行中的 Promise
+        this._roomConfirmed = false;         // WebSocket/成功快照已确认仍在房；false 时本地心跳不续新
+        this._roomStateEpoch = 0;            // 清房/进房/换房时递增，用于丢弃在途旧快照
+        this._npWaiters = [];                // 点歌确认等待 np 变化的内存等待者（超时自动清理）
+        this._rewindNpCandidate = null;      // rewind 期间收集到的最新音乐，等 rewind-done 再应用
         this._joinInFlight = null;          // 正在进行的进房（含 PoW）Promise，避免重复请求并发解 PoW
         this._joinInFlightRoomId = '';
         this._loginInFlight = null;         // 正在进行的登录（含 PoW）Promise，避免自动登录与手动进房重复解 PoW
+        this._roomIdle = false;             // 已确认不在房且没有自动回房路径
+        this._everInRoom = false;           // 本运行时是否实际进过房间（区分“一直空房”和“刚变空房”）
+        this._roomProbeDone = false;        // 本会话是否已用一次 roomJSON 探明房间状态
     }
 
     // ---------------- 按房间分文件的聊天记录 ----------------
@@ -868,25 +959,58 @@ class AccountRuntime {
         }
         if (patch.djMode !== undefined) {
             const v = !!patch.djMode;
-            if (!!room.djMode !== v || !!room.dj_mode !== v) { room.djMode = v; room.dj_mode = v; changed = true; }
+            if (room.djMode !== v || room.dj_mode !== v) { room.djMode = v; room.dj_mode = v; changed = true; }
         }
         if (patch.knockLimit !== undefined) {
             const v = !!patch.knockLimit;
-            if (!!room.knockLimit !== v || !!room.knock_limit !== v || !!room.knockLimited !== v) {
+            if (room.knockLimit !== v || room.knock_limit !== v || room.knockLimited !== v) {
                 room.knockLimit = v; room.knock_limit = v; room.knockLimited = v; changed = true;
             }
         }
-        if (patch.host && typeof patch.host === 'object' && patch.host.id && (!room.host || room.host.id !== patch.host.id)) {
-            room.host = { ...(room.host || {}), ...patch.host };
-            changed = true;
+        if (patch.musicRoom !== undefined) {
+            const v = !!patch.musicRoom;
+            if (room.musicRoom !== v) { room.musicRoom = v; changed = true; }
+        }
+        if (patch.musicFullMode !== undefined) {
+            const v = !!patch.musicFullMode;
+            if (room.musicFullMode !== v) { room.musicFullMode = v; changed = true; }
+        }
+        if (patch.theme !== undefined) {
+            const v = String(patch.theme == null ? '' : patch.theme);
+            if (v && room.theme !== v) { room.theme = v; changed = true; }
+        }
+        if (patch.historyMarker !== undefined) {
+            const v = String(patch.historyMarker == null ? '' : patch.historyMarker);
+            if (String(room.history_marker == null ? '' : room.history_marker) !== v) { room.history_marker = v; changed = true; }
+        }
+        if (patch.policy && typeof patch.policy === 'object') {
+            const a = JSON.stringify(room.policy || null);
+            const b = JSON.stringify(patch.policy);
+            if (a !== b) { room.policy = patch.policy; changed = true; }
+        }
+        if (patch.host && typeof patch.host === 'object' && patch.host.id) {
+            const merged = { ...(room.host || {}), ...patch.host };
+            const sig = (h) => h ? [h.id, h.name, h.icon, h.tripcode, h.device, h.room_id || h.roomId || ''].join('|') : '';
+            if (sig(room.host) !== sig(merged)) {
+                room.host = merged;
+                changed = true;
+            }
+        }
+        if (patch.welcomeMessage !== undefined) {
+            const v = String(patch.welcomeMessage == null ? '' : patch.welcomeMessage);
+            if (String(room.welcomeMessage == null ? '' : room.welcomeMessage) !== v) { room.welcomeMessage = v; changed = true; }
+        }
+        if (patch.forbiddenKeyword !== undefined) {
+            const v = String(patch.forbiddenKeyword == null ? '' : patch.forbiddenKeyword);
+            if (String(room.forbiddenKeyword == null ? '' : room.forbiddenKeyword) !== v) { room.forbiddenKeyword = v; changed = true; }
         }
         return changed;
     }
 
     /**
      * 房间资料本地已确认（房主修改成功）或收到 room-profile/new-description 事件：
-     * 立即写回内存并推送 state，面板不必等至少 5 秒的下一轮轮询。
-     * 同时递增版本号，pollOnce 会丢弃/重取可能早于本次修改的并发旧快照。
+     * 立即写回内存并推送 state，面板不必等下一次手动刷新/快照。
+     * 同时递增版本号，在途的一次性快照若早于本次修改会被丢弃/重取。
      */
     _applyRoomMetaPatch(patch, opts = {}) {
         const room = (opts && opts.room) || (this.client && this.client.room);
@@ -901,6 +1025,227 @@ class AccountRuntime {
         return changed;
     }
 
+    /**
+     * 应用一次房间 np 观察：快照、实时 music、rewind-done 或加入房间快照共用。
+     * np 内容变化才递增 npVersion / 记录历史 / 校准同房账号；同曲的重复事件只是续新 npObservedAt。
+     */
+    _applyNpObservation(npNow, { source = 'snapshot', at = Date.now() } = {}) {
+        const room = this.client && this.client.room;
+        if (!room) return { changed: false, roomChanged: false };
+        const rid = String(this.colorRoomId(room) || '');
+        const sig = npSigOf(npNow);
+        const changed = sig !== this.lastNpSig;
+        const roomChanged = !this._lastNpRoomId || this._lastNpRoomId !== rid;
+        if (changed || roomChanged) {
+            this.lastNpSig = sig;
+            this._lastNpRoomId = rid;
+            this.npVersion = (Number(this.npVersion) || 0) + 1;
+            if (changed && npNow && source !== 'local-heartbeat') {
+                try { this._recordNpHistory(npNow); } catch { /* 忽略 */ }
+            }
+            if (changed && this.manager && rid) {
+                try { this.manager.syncRoomNp(rid); } catch { /* 忽略 */ }
+            }
+        }
+        if (npNow && typeof npNow === 'object') {
+            room.np = npNow;
+            if (room.music && typeof room.music === 'object') room.music = npNow;
+        } else if (changed) {
+            room.np = null;
+            if (room.music !== undefined) room.music = null;
+        }
+        this.npObservedAt = Number(at) || Date.now();
+        if (this.music && typeof this.music.observeCurrentNp === 'function') {
+            try { this.music.observeCurrentNp(npNow || null, { source, at: this.npObservedAt }); } catch { /* 忽略队列/FM 镜像异常 */ }
+        }
+        if (changed || roomChanged) {
+            try { this.pushState(); } catch { /* 忽略 */ }
+        }
+        if (this.manager) {
+            try { this.manager.publishRoomNp(rid, { force: changed || roomChanged }); } catch { /* 忽略 */ }
+            if (changed || roomChanged) {
+                try { this.manager.accountsChanged(); } catch { /* 忽略 */ }
+            }
+        }
+        this._resolveNpWaiters(npNow || null);
+        return { changed, roomChanged };
+    }
+
+    /** 收到 user-profile 增量/全量：只维护成员表与在场状态，不进入聊天/AI/未读链路 */
+    _applyUserProfileTalk(raw, room) {
+        const r = room || this.client.room;
+        if (!r || !raw || typeof raw !== 'object') return false;
+        const listOf = (v) => Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []);
+        const norm = (u) => {
+            if (u == null) return null;
+            const ref = normalizeUserRef(u);
+            if (!ref) return null;
+            const out = { ...(typeof u === 'object' ? u : {}), ...ref };
+            if (out.room_id !== undefined) out.room_id = String(out.room_id || '');
+            return out;
+        };
+        const has = (k) => Object.prototype.hasOwnProperty.call(raw, k);
+        const same = (u, v) => {
+            if (!u || !v) return false;
+            const uid = String(u.id || '').trim();
+            const vid = String(v.id || '').trim();
+            if (uid && vid) return uid === vid;
+            const un = String(u.name || '').trim().toLowerCase();
+            const vn = String(v.name || '').trim().toLowerCase();
+            return !!un && un === vn;
+        };
+        if (!Array.isArray(r.users)) r.users = [];
+        let changed = false;
+        // all 必须是“存在该字段”时替换（空数组也是明确的清空结果），不能只用 truthy 判断。
+        if (has('all')) {
+            const rawAll = raw.all;
+            if (Array.isArray(rawAll) || (rawAll && Array.isArray(rawAll.users))) {
+                const arr = (Array.isArray(rawAll) ? rawAll : rawAll.users).map(norm).filter(Boolean);
+                const prevSig = JSON.stringify(r.users.map(u => [u && u.id, u && u.name, u && u.icon, u && u.device]));
+                const nextSig = JSON.stringify(arr.map(u => [u.id, u.name, u.icon, u.device]));
+                if (prevSig !== nextSig) changed = true;
+                r.users = arr;
+            }
+        }
+        const removeList = has('-') ? listOf(raw['-']).map(norm).filter(Boolean) : [];
+        for (const target of removeList) {
+            const idx = r.users.findIndex(u => same(u, target));
+            if (idx >= 0) {
+                r.users.splice(idx, 1);
+                changed = true;
+            }
+        }
+        const upsert = (rawUser) => {
+            const u = norm(rawUser);
+            if (!u) return;
+            this._rememberUser(u);
+            const idx = r.users.findIndex(x => same(x, u));
+            if (idx < 0) {
+                r.users.push(u);
+                changed = true;
+            } else {
+                const prev = r.users[idx];
+                const merged = { ...prev, ...u };
+                // 服务器 user-profile:set 为空图标字段时不要抹掉已有资料
+                for (const k of ['name', 'icon', 'tripcode', 'device']) {
+                    if (!String(u[k] == null ? '' : u[k]).trim() && String(prev[k] == null ? '' : prev[k]).trim()) merged[k] = prev[k];
+                }
+                const sig = (x) => JSON.stringify([x.id, x.name, x.icon, x.tripcode, x.device, x.room_id || '']);
+                if (sig(prev) !== sig(merged)) {
+                    r.users[idx] = merged;
+                    changed = true;
+                }
+                if (merged.id) this._rememberUser(merged);
+            }
+        };
+        for (const key of ['+', 'set']) {
+            if (!has(key)) continue;
+            for (const u of listOf(raw[key])) upsert(u);
+        }
+        if (changed) {
+            r.total = r.users.length;
+            for (const u of r.users) {
+                if (u && u.id) this._rememberUser(u);
+            }
+            try { this.pushState(); } catch { /* 忽略 */ }
+        }
+        return changed;
+    }
+
+    /** 记录 rewind 中最新的音乐（按服务器时间）；等 rewind-done 后再一次性应用，避免旧歌回切 */
+    _collectRewindNpCandidate(talks) {
+        for (const t of (Array.isArray(talks) ? talks : [])) {
+            if (!t) continue;
+            const np = t.type === 'music' && t.music && typeof t.music === 'object'
+                ? t.music
+                : (t.type === 'room-profile' ? ((t.profile && t.profile.np) || t.np) : null);
+            if (!np || typeof np !== 'object') continue;
+            const tm = Number(t.time) || 0;
+            if (!this._rewindNpCandidate || tm >= this._rewindNpCandidate.time) {
+                this._rewindNpCandidate = { time: tm, music: np };
+            }
+        }
+    }
+
+    /** 重连后确认仍在房：恢复状态灯/本地心跳；不影响 np 内容（内容由 rewind-done 候选或快照更新） */
+    _markRoomConfirmed(reason = '') {
+        if (!this._isActive() || !this.client || !this.client.room) return;
+        if (this._roomVerifyTimer) { clearTimeout(this._roomVerifyTimer); this._roomVerifyTimer = null; }
+        if (this._driveRetryTimer) { clearTimeout(this._driveRetryTimer); this._driveRetryTimer = null; }
+        this._roomConfirmed = true;
+        this._driveRetryCount = 0;
+        this.pollState.inRoom = true;
+        this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
+        if (Number(this.npObservedAt) > 0) this.npObservedAt = Date.now();
+        if (reason && DEBUG_SOCKET) this.ai.logLine(`🐞 房间资格已确认（${reason}）`);
+    }
+
+    _clearRoomVerifyTimer() {
+        if (this._roomVerifyTimer) { clearTimeout(this._roomVerifyTimer); this._roomVerifyTimer = null; }
+    }
+
+    /**
+     * 重连后等待服务端事件确认；宽限期到期仍没有 in-room/rewind-done，才做一次快照校验。
+     * 计时器会被后续 connected/in-room/rewind-done/离房事件覆盖或取消，不形成周期任务。
+     */
+    _scheduleRoomVerify(reason = 'reconnect', delayMs = SOCKET_ROOM_VERIFY_GRACE_MS) {
+        if (this.stopped || !this._isActive() || !this.client || !this.client.room) return;
+        this._clearRoomVerifyTimer();
+        const wait = Math.max(0, Number(delayMs) || 0);
+        this._roomVerifyTimer = setTimeout(() => {
+            this._roomVerifyTimer = null;
+            if (this.stopped || !this._isActive() || !this.client.room || this._roomConfirmed) return;
+            if (!this.socket || !this.socket.connected) return;
+            this.refreshRoomSnapshot({ reason: 'reconnect', maxAttempts: 2, retryDelaysMs: ROOM_SNAPSHOT_RETRY_DELAYS_MS })
+                .catch(e => { try { this.ai.logLine(`⚠️ 重连后房间校验异常：${(e && e.message) || e}`); } catch { } });
+        }, wait);
+        if (this._roomVerifyTimer && typeof this._roomVerifyTimer.unref === 'function') this._roomVerifyTimer.unref();
+        if (DEBUG_SOCKET) this.ai.logLine(`🐞 重连校验倒计时 ${wait}ms（${reason}）`);
+    }
+
+    /** 清掉本地房间状态（不自动决定重进/待机）；一次快照或控制事件确认不在房后使用 */
+    _clearLocalRoomState() {
+        this._clearRuntimeTimers();
+        try { if (this.socket && this.socket.running) this.socket.stop(); } catch { /* 忽略 */ }
+        if (this.musicProvider) this.musicProvider.onSocketDisconnected();
+        this.socketStartedRoomId = null;
+        if (this.client) this.client.room = null;
+        this._lastNpRoomId = '';
+        this.npObservedAt = 0;
+        this._roomConfirmed = false;
+        this._rewindNpCandidate = null;
+        this._roomStateEpoch++;
+        this._resolveNpWaiters(null);
+        this.needTalkBaseline = true;
+        this.lastUsers = null;
+        this.presence.clear();
+        if (this.music && typeof this.music.resetRoomQueue === 'function') {
+            try { this.music.resetRoomQueue(); } catch { /* 忽略 */ }
+        }
+        this.pollState.inRoom = false;
+        this.lastStateSig = '';
+    }
+
+    /**
+     * 已确认不在房：能自动回房则触发一次显式重进；否则进入待机。
+     * 不再做 60 秒周期复核；重进失败由 requestStart 的有限退避负责。
+     */
+    _handleRoomAbsent(source = 'snapshot', detail = '') {
+        const willRejoin = this._canAutoJoinNow();
+        const suffix = detail ? `（${String(detail).slice(0, 120)}）` : '';
+        this._clearLocalRoomState();
+        this.pollState.status = 'yellow';
+        if (source === 'socket') {
+            this.ai.logLine(willRejoin ? `🚪 实时连接通知：已离开房间${suffix}，准备重进` : `🚪 实时连接通知：已离开房间${suffix}`);
+        } else if (source === 'snapshot') {
+            this.ai.logLine(willRejoin ? `🚪 房间快照确认不在房${suffix}，准备重进` : `🚪 房间快照确认不在房${suffix}`);
+        }
+        if (willRejoin) this.forceRejoin = true;
+        this._noteRoomAbsent(source);
+        if (willRejoin) this.requestStart('rejoin', { resetRetry: true });
+        return !willRejoin;
+    }
+
     /** 从 room-profile / new-description / new-host 原始 talk 提取房间资料变化（兼容 profile 嵌套或平铺字段） */
     _roomMetaPatchFromTalk(raw) {
         if (!raw || typeof raw !== 'object') return null;
@@ -908,9 +1253,10 @@ class AccountRuntime {
         if (type !== 'room-profile' && type !== 'new-description' && type !== 'new-host') return null;
         const patch = {};
         if (type === 'new-host') {
-            // 系统事件 "{1} is a new host." 的 from 就是新房主；立即更新 room.host，
-            // 侧边栏房主标记 / selfIsHost / 房主设置不再等下一轮轮询。
-            const h = raw.from && typeof raw.from === 'object' ? raw.from : null;
+            // 新版协议把新房主放在 user；旧包/官方文档里也可能在 from，二者兼容。
+            const h = (raw.user && typeof raw.user === 'object' && raw.user.id)
+                ? raw.user
+                : (raw.from && typeof raw.from === 'object' && raw.from.id ? raw.from : null);
             if (!h || !h.id) return null;
             patch.host = {
                 id: String(h.id),
@@ -933,7 +1279,26 @@ class AccountRuntime {
         if (typeof p.name === 'string' && p.name.trim()) patch.name = p.name.trim();
         if (p.description !== undefined) patch.description = String(p.description == null ? '' : p.description);
         if (p.limit !== undefined && Number.isFinite(Number(p.limit))) patch.limit = Number(p.limit);
-        if (p.host && typeof p.host === 'object' && p.host.id) patch.host = p.host;
+        // room-profile 每次都是完整资料：缺省的 djMode/knockLimited 就是默认 false。
+        const dj = p.djMode !== undefined ? p.djMode : p.dj_mode;
+        const kl = p.knockLimited !== undefined ? p.knockLimited : p.knockLimit;
+        patch.djMode = !!dj;
+        patch.knockLimit = !!kl;
+        if (p.musicRoom !== undefined) patch.musicRoom = !!p.musicRoom;
+        if (p.musicFullMode !== undefined) patch.musicFullMode = !!p.musicFullMode;
+        if (typeof p.theme === 'string' && p.theme) patch.theme = p.theme;
+        if (p.history_marker !== undefined) patch.historyMarker = p.history_marker;
+        if (p.policy && typeof p.policy === 'object') patch.policy = { ...p.policy };
+        if (typeof p.host === 'string' && p.host.trim()) {
+            const id = p.host.trim();
+            const users = (this.client && this.client.room && this.client.room.users) || [];
+            const found = users.find(u => u && String(u.id || '') === id) || this._findKnownUser({ id });
+            patch.host = found
+                ? { ...found, id }
+                : { id, name: '', icon: '', tripcode: '', device: '' };
+        } else if (p.host && typeof p.host === 'object' && p.host.id) {
+            patch.host = p.host;
+        }
         return Object.keys(patch).length ? patch : null;
     }
 
@@ -968,7 +1333,7 @@ class AccountRuntime {
         talk.color = color;
     }
 
-    /** 自己通过面板点歌成功：网页端轮询回来的 self 音乐消息会被跳过，这里主动记录并推送到面板 */
+    /** 自己通过面板点歌成功：回显的 self 音乐消息会被跳过，这里主动记录并推送到面板 */
     pushSelfMusicShare(song) {
         if (!song) return;
         const profile = this.client.profile || {};
@@ -1024,7 +1389,7 @@ class AccountRuntime {
     /**
      * 记录一次播放（来自本账号点歌成功，或房间 np 变化）。
      * 只把 name/artist 当身份；source/id 仅网易/QQ 有效 ID 才存为匹配提示，lastUrl 只存本次确认播放到的地址缓存。
-     * 自己点歌成功(_onPlayed)与轮询 np(_recordNpHistory)会先后记录同一首歌；统一键后只保留一条并合并最完整的提示。
+     * 自己点歌成功(_onPlayed)与 np 快照(_recordNpHistory)会先后记录同一首歌；统一键后只保留一条并合并最完整的提示。
      */
     _recordMusicPlay(song) {
         if (!song || typeof song !== 'object') return;
@@ -1194,10 +1559,10 @@ class AccountRuntime {
     // ---------------- 模式切换 ----------------
     /**
      * 四态：
-     *   online  在线：完整轮询 + 实时连接 + AI + 记录 + 音乐/指令
+     *   online  在线：事件驱动房间状态 + 一次性快照 + 实时连接 + AI + 记录 + 音乐/指令
      *   half    半静默：保活且能收发消息、记录并推送到面板；不触发 AI / 音乐 / 指令
-     *   full    全静默：停止轮询与实时连接、不收发消息；不主动退房，等被挤出或踢出
-     *   offline 下线：停止轮询/保活，离开房间
+     *   full    全静默：停止实时连接与收发、不收发消息；不主动退房，等被挤出或踢出
+     *   offline 下线：停止保活，离开房间
      */
     setMode(mode) {
         const m = normalizeMode(mode);
@@ -1213,9 +1578,13 @@ class AccountRuntime {
             this._goFull();
         } else {
             // online / half
-            const label = mode === 'half' ? personal.HALF_MODE_LOG_LABEL : '在线：恢复完整轮询、AI 回复、音乐与记录';
+            const label = mode === 'half' ? personal.HALF_MODE_LOG_LABEL : '在线：恢复实时连接、AI 回复、音乐与记录';
             this.ai.logLine(mode === 'half' ? `🔵 已切换为${label}` : `▶️ 已切换为${label}`);
             if (prev !== 'online' && prev !== 'half') {
+                this._roomIdle = false;
+                this.pollState.roomIdle = false;
+                this._roomProbeDone = false;
+                this._lastRoomCheckAt = 0;
                 this.needTalkBaseline = true;
                 this.joinBaselineTime = this._newestTalkTime(this.client.room);
                 this.lastUsers = null;
@@ -1229,7 +1598,7 @@ class AccountRuntime {
                 if (this.client.room) this.pollState.status = mode === 'online' ? 'green' : 'gray';
             } else if (prev !== mode) {
                 // online ↔ half：继续收发，仅切换 AI / 指令处理
-                this.pollState.status = mode === 'online' ? 'green' : 'gray';
+                this.pollState.status = this._roomIdle ? 'yellow' : (mode === 'online' ? 'green' : 'gray');
                 if (this.client.room && mode === 'online' && !this.socket.running && !this.socketBlocked) this.ensureSocket(this.client.room);
             }
         }
@@ -1238,13 +1607,22 @@ class AccountRuntime {
             this.cfg.mode = mode;
             if (this.manager && typeof this.manager.saveConfig === 'function') this.manager.saveConfig();
         }
-        this._wakeLoop();
+        if (mode === 'online' || mode === 'half') {
+            if (prev === 'offline' || prev === 'full' || !this.client.room) {
+                this.requestStart('mode-change', { resetRetry: true });
+            } else if (mode === 'online' && !this.socket.running && !this.socketBlocked) {
+                this.ensureSocket(this.client.room);
+            }
+        }
         this.pushState();
         return { ok: true, mode };
     }
 
     /** 全静默：停止收发与实时连接，但不主动退房（留在房间里，等被挤出或踢出） */
     _goFull() {
+        this._clearRuntimeTimers();
+        this._roomConfirmed = false;
+        this._resolveNpWaiters(null);
         try { this.socket.stop(); } catch { }
         this.socketStartedRoomId = null;
         this.pollState.status = 'gray';
@@ -1252,10 +1630,14 @@ class AccountRuntime {
         this.needTalkBaseline = true;
         this.lastUsers = null;
         this.presence.clear();
-        this.ai.logLine('🟣 已切换为全静默：停止轮询与收发（不主动退房，等被挤出或踢出）');
+        this.ai.logLine('🟣 已切换为全静默：停止实时连接与收发（不主动退房，等被挤出或踢出）');
     }
 
     _goOffline() {
+        this._clearRuntimeTimers();
+        this._roomConfirmed = false;
+        this._roomStateEpoch++;
+        this._resolveNpWaiters(null);
         try { this.socket.stop(); } catch { }
         this.socketStartedRoomId = null;
         const c = this.client;
@@ -1266,6 +1648,8 @@ class AccountRuntime {
             }).catch(() => { });
         }
         c.room = null;
+        this._roomIdle = false;
+        this.pollState.roomIdle = false;
         this.pollState.inRoom = false;
         this.pollState.status = 'red';
         this.pollState.lastError = '';
@@ -1284,49 +1668,192 @@ class AccountRuntime {
         return newest;
     }
 
+    /** 一次性运行定时器的统一清理（不触碰本地定时任务/音乐库补全计时器） */
+    _clearRuntimeTimers() {
+        if (this._driveRetryTimer) { clearTimeout(this._driveRetryTimer); this._driveRetryTimer = null; }
+        if (this._roomVerifyTimer) { clearTimeout(this._roomVerifyTimer); this._roomVerifyTimer = null; }
+        if (this._welcomeRetryTimer) { clearTimeout(this._welcomeRetryTimer); this._welcomeRetryTimer = null; }
+    }
+
     /**
-     * 实时连接收到音乐变化后，不干等下一轮定时轮询：延迟一小会儿（由管理器按房间合并）再唤醒本账号主循环。
-     * 只提前 pollOnce，不直接拿 socket 的 talk.music 当房间 np，也不绕过正常轮询的错误/限速处理。
+     * 等待 np 签名变化（点歌确认用，纯内存，不访问网络）。
+     * 若当前缓存已经与 beforeSig 不同立即返回；超时返回 null。
      */
-    requestNpRefreshSoon(delayMs = NP_EVENT_REFRESH_DELAY_MS) {
-        if (this.stopped || (this.mode !== 'online' && this.mode !== 'half') || !this.client.room) return false;
-        if (this._npRefreshTimer) return true;
-        this._npRefreshTimer = setTimeout(() => {
-            this._npRefreshTimer = null;
-            if (this.stopped || (this.mode !== 'online' && this.mode !== 'half') || !this.client.room) return;
-            this._wakeLoop();
-        }, Math.max(0, Number(delayMs) || 0));
-        if (this._npRefreshTimer && typeof this._npRefreshTimer.unref === 'function') this._npRefreshTimer.unref();
+    _waitForNpChange(beforeSig, timeoutMs) {
+        // 调用方（MusicManager._confirmPlay）在注册前已检查过当前缓存；这里只等待“下一次观察”，
+        // 不比较签名格式（音乐模块的 _npSig 与账号模块的 npSigOf 字段顺序不同，不能混用）。
+        return new Promise(resolve => {
+            const waiter = { beforeSig: String(beforeSig || ''), resolve, timer: null };
+            waiter.timer = setTimeout(() => {
+                const i = this._npWaiters.indexOf(waiter);
+                if (i >= 0) this._npWaiters.splice(i, 1);
+                resolve(null);
+            }, Math.max(1, Number(timeoutMs) || 1));
+            this._npWaiters.push(waiter);
+        });
+    }
+
+    _resolveNpWaiters(np) {
+        if (!this._npWaiters || !this._npWaiters.length) return;
+        const list = this._npWaiters.splice(0);
+        for (const w of list) {
+            if (w.timer) clearTimeout(w.timer);
+            try { w.resolve(np || null); } catch { /* 忽略 */ }
+        }
+    }
+
+    /**
+     * 本地 np 新鲜度心跳：只在账号仍在房、Socket 在线且房间已确认时推进 npObservedAt。
+     * 它不访问 DRRR，也不改 np/npVersion；断线或待确认期间自动停更，前端 30 秒后会判 stale。
+     */
+    _refreshLocalNpFreshness(now = Date.now()) {
+        if (!this._isActive() || !this.client || !this.client.room) return false;
+        if (!this.socket || !this.socket.connected || !this._roomConfirmed) return false;
+        if (!(Number(this.npObservedAt) > 0)) return false;
+        this.npObservedAt = now;
         return true;
     }
 
-    // ---------------- 可唤醒的等待 ----------------
-    _wakeLoop() {
-        if (this._wake) { const fn = this._wake; this._wake = null; fn(); }
-        else this._wakePending = true;
+    _scheduleDriveRetry(reason, delayMs) {
+        if (this.stopped || !this._isActive() || this._roomIdle) return false;
+        if (this._driveRetryTimer) return true;
+        if (this._driveRetryCount >= RUNTIME_DRIVE_RETRY_MAX) {
+            this.ai.logLine(`⏸ ${reason || '自动恢复'}重试 ${RUNTIME_DRIVE_RETRY_MAX} 次仍失败；停止自动重试，等待手动重登/配置变更或连接事件`);
+            return false;
+        }
+        const attempt = this._driveRetryCount++;
+        const fallback = Math.min(RUNTIME_DRIVE_RETRY_MAX_MS, RUNTIME_DRIVE_RETRY_BASE_MS * Math.pow(2, attempt));
+        const wait = Math.max(1000, Number(delayMs) || fallback);
+        this.ai.logLine(`⏱ ${reason || '自动恢复'}失败，${Math.round(wait / 1000)} 秒后重试一次（${attempt + 1}/${RUNTIME_DRIVE_RETRY_MAX}）`);
+        this._driveRetryTimer = setTimeout(() => {
+            this._driveRetryTimer = null;
+            this.requestStart('retry', { resetRetry: false });
+        }, wait);
+        if (this._driveRetryTimer && typeof this._driveRetryTimer.unref === 'function') this._driveRetryTimer.unref();
+        return true;
     }
 
-    _sleep(ms) {
-        if (this.stopped) return Promise.resolve();
-        if (this._wakePending) { this._wakePending = false; return Promise.resolve(); }
-        return new Promise(resolve => {
-            let done = false;
-            const finish = () => {
-                if (done) return;
-                done = true;
-                clearTimeout(timer);
-                if (this._wake === finish) this._wake = null;
-                resolve();
-            };
-            const timer = setTimeout(finish, Math.max(0, ms));
-            this._wake = finish;
-        });
+    /** 自动回房节流剩余时间；没有可用自动回房路径时返回 null */
+    _autoJoinRetryDelayMs() {
+        if (!this._canAutoJoinNow()) return null;
+        const gap = this.forceRejoin ? 5000 : 60000;
+        const elapsed = Date.now() - (this.lastJoinAttempt || 0);
+        return Math.max(1000, gap - elapsed);
+    }
+
+    /** 本地定时检查：定时播报/日结/日记/黑名单兜底扫描，不依赖房间请求是否成功 */
+    _checkScheduledTasks() {
+        if (this.stopped || this.mode !== 'online' || !this.client || !this.client.room || !this.ai) return;
+        const run = (label, fn) => {
+            try { fn(); } catch (e) {
+                try { this.ai.logLine(`❌ ${label}异常：${(e && e.message) || e}`); } catch { }
+            }
+        };
+        run('定时播报', () => this.ai.checkHourlyBroadcast());
+        run('黑名单扫描', () => this.ai.enforceBanlist(this.client.room));
+        if (this.type === 'bot') {
+            run('日结检查', () => this.ai.checkDailySummary());
+            run('日记检查', () => this.ai.checkMissingDiariesIfDue());
+        }
+    }
+
+    _startScheduleTicker() {
+        if (this._scheduleTimer || this.stopped) return;
+        this._scheduleTimer = setInterval(() => this._checkScheduledTasks(), SCHEDULE_CHECK_INTERVAL_MS);
+        if (this._scheduleTimer && typeof this._scheduleTimer.unref === 'function') this._scheduleTimer.unref();
+    }
+
+    _stopScheduleTicker() {
+        if (this._scheduleTimer) {
+            clearInterval(this._scheduleTimer);
+            this._scheduleTimer = null;
+        }
+    }
+
+    /** 兼容旧设置/API：只保存配置值，不再驱动任何周期房间请求 */
+    setPollIntervalMs(ms) {
+        const next = normalizePollIntervalMs(ms);
+        this.pollState.pollIntervalMs = next;
+        return next;
+    }
+
+    /** 是否是可单独冷却的房间 429（不把网络超时、HTML 错误页和其他 HTTP 状态混进来） */
+    _is429Error(e) {
+        if (!e) return false;
+        const status = Number(e.status || ((String(e.message || '').match(/HTTP\s+(\d{3})/i) || [])[1]));
+        return status === 429 && (e.code === 'ROOM_HTTP' || e.code === 'ROOM_STATE_HTTP' || /(^|\s)room(?:\s+state)?\s+HTTP\s+429\b/i.test(String(e.message || '')));
+    }
+
+    /** 一次合法快照（即使返回不在房）即为成功：清失败计数 */
+    _noteSnapshotSuccess() {
+        this.pollState.failCount = 0;
+        this.pollState.lastError = '';
+        this.roomHtmlFailures = 0;
+    }
+
+    /** 当前配置/状态是否仍会自动回房（与 _ensureInRoom 的 shouldAttempt 条件一致） */
+    _canAutoJoinNow() {
+        if (this._suppressAutoJoin) return false;
+        const roomCfg = (this.cfg && this.cfg.room) || {};
+        const hasTarget = !!(roomCfg.id || roomCfg.name || roomCfg.autoJoinFirstRoom);
+        return hasTarget && (!this.joinAttemptedOnce || roomCfg.autoRejoin !== false);
+    }
+
+    /** 确认不在房且不会自动回房：停止实时连接，保留登录态，等待手动进房/配置变更 */
+    _enterRoomIdle(reason = '') {
+        const wasIdle = this._roomIdle;
+        this._clearRuntimeTimers();
+        this._roomConfirmed = false;
+        this._roomStateEpoch++;
+        this.npObservedAt = 0;
+        this._resolveNpWaiters(null);
+        this._roomIdle = true;
+        this.pollState.roomIdle = true;
+        this.pollState.inRoom = false;
+        this.pollState.status = 'yellow';
+        this.pollState.lastError = '';
+        try { if (this.socket && this.socket.running) this.socket.stop(); } catch { }
+        this.socketStartedRoomId = null;
+        if (!wasIdle) {
+            this.ai.logLine(`💤 不在房间且不会自动进房，保持待机${reason ? '（' + reason + '）' : ''}；手动进房或配置目标房间后恢复`);
+            try { this.pushState(); } catch { }
+        }
+        return true;
+    }
+
+    /** 目标房间/自动回房配置重新可用时退出待机（手动进房经 _afterEnterRoom 直接恢复，无需此日志） */
+    _resumeRoomIdle(reason = '') {
+        if (!this._roomIdle) return false;
+        this._roomIdle = false;
+        this.pollState.roomIdle = false;
+        this._driveRetryCount = 0;
+        // 待机期间不发任何请求，旧会话可能已在服务端过期；退出待机且不在房时强制重新登录
+        if (!this.client.currentRoom && this.client.sessionValid) this.client.sessionValid = false;
+        this.ai.logLine(`▶️ 恢复房间活动${reason ? '（' + reason + '）' : ''}`);
+        return true;
+    }
+
+    /**
+     * 统一处理“已确认当前不在房”。一次性快照或 Socket 控制事件就是权威结论，不再做 60 秒周期复核。
+     * @returns {boolean} 是否已进入待机
+     */
+    _noteRoomAbsent(source = 'snapshot') {
+        if (this._canAutoJoinNow()) {
+            return false;
+        }
+        const reason = source === 'socket' ? '实时连接通知已离房'
+            : source === 'leave' ? '主动离房'
+            : source === 'probe' ? '房间状态探测为空'
+            : source === 'session' ? '登录会话失效'
+            : '房间状态为空';
+        return this._enterRoomIdle(reason);
     }
 
     // ---------------- 启动 / 停止 ----------------
     start() {
         if (this._loopStarted || this.stopped) return;
         this._loopStarted = true;
+        this._startScheduleTicker();
         // 旧版 np 历史可能只有网易 ID 没歌手：启动后闲时按 ID 批量补全一次（失败静默，不阻塞主循环）。
         if (!this._libraryHydrationStarted) {
             const need = [...this.musicFavorites, ...this.musicHistory].some(e => !e.artist && e.source === 'netease' && e.id);
@@ -1339,17 +1866,21 @@ class AccountRuntime {
                 if (this._libraryHydrationTimer.unref) this._libraryHydrationTimer.unref();
             }
         }
-        this._loopPromise = this._runLoop().catch(e => {
-            this._logLine(`❌ 账号主循环异常退出: ${e && e.message || e}`);
+        if (this.manager && typeof this.manager.startNpHeartbeat === 'function') this.manager.startNpHeartbeat();
+        this._loopPromise = this.requestStart('start', { resetRetry: true }).catch(e => {
+            this._logLine(`❌ 账号启动流程异常：${e && e.message || e}`);
         });
     }
 
     stop() {
         this.stopped = true;
+        this._roomConfirmed = false;
+        this._stopScheduleTicker();
+        this._clearRuntimeTimers();
+        this._resolveNpWaiters(null);
         if (this._libraryHydrationTimer) { clearTimeout(this._libraryHydrationTimer); this._libraryHydrationTimer = null; }
-        if (this._npRefreshTimer) { clearTimeout(this._npRefreshTimer); this._npRefreshTimer = null; }
-        this._wakeLoop();
         try { this.socket.stop(); } catch { }
+        if (this.musicProvider) this.musicProvider.onSocketDisconnected();
         try { this.client.saveSession(true); } catch { }
         try { this.ai.stopSavers(); } catch { }
         try { this.colorBook.flush(); } catch { }
@@ -1357,16 +1888,122 @@ class AccountRuntime {
 
     destroy() { this.stop(); }
 
+    /**
+     * 重新登录并进房：清掉会话/房间状态、停掉 Socket，然后走一次性启动流程。
+     * 不启动周期循环；失败由 requestStart 的有限退避重试处理。
+     */
     requestRelogin(reason = '') {
         if (reason) this.ai.logLine(reason);
+        this._clearRuntimeTimers();
+        this._roomConfirmed = false;
+        this._roomStateEpoch++;
+        this.npObservedAt = 0;
+        this._resolveNpWaiters(null);
+        try { if (this.socket && this.socket.running) this.socket.stop(); } catch { }
+        if (this.musicProvider) this.musicProvider.onSocketDisconnected();
+        this.socketStartedRoomId = null;
         this.client.room = null;
         this._lastNpRoomId = '';
         this.client.sessionValid = false;
         this.joinAttemptedOnce = false;
         this.lastJoinAttempt = 0;
         this._suppressAutoJoin = false;
+        this._roomProbeDone = false;
+        this._lastRoomCheckAt = 0;
         this.needTalkBaseline = true;
-        this._wakeLoop();
+        this.lastUsers = null;
+        this.presence.clear();
+        return this.requestStart('relogin', { resetRetry: true });
+    }
+
+    /**
+     * 显式启动/同步入口（start、模式恢复、手动重登、配置保存、控制事件后的重进）。
+     * 一次性完成登录→进房→首次快照，流程本身单飞；失败仅安排有限退避重试。
+     */
+    requestStart(reason = 'manual', opts = {}) {
+        if (this.stopped || !this._isActive()) return Promise.resolve({ ok: false, code: 'NOT_ACTIVE' });
+        if (opts && opts.resetRetry) {
+            this._driveRetryCount = 0;
+            if (this._driveRetryTimer) { clearTimeout(this._driveRetryTimer); this._driveRetryTimer = null; }
+        }
+        if (this._driveInFlight) {
+            this._drivePending = true;
+            return this._driveInFlight;
+        }
+        const p = (async () => {
+            try {
+                let result = null;
+                do {
+                    this._drivePending = false;
+                    result = await this._driveOnce(reason);
+                } while (this._drivePending && !this.stopped && this._isActive());
+                return result;
+            } catch (e) {
+                const msg = String((e && e.message) || e);
+                try { this.ai.logLine(`❌ 账号启动/同步流程异常：${msg}`); } catch { /* 忽略 */ }
+                if (this._isActive() && !this._roomIdle) this._scheduleDriveRetry('流程异常', undefined);
+                return { ok: false, code: 'DRIVE_ERROR', error: msg };
+            }
+        })();
+        this._driveInFlight = p;
+        p.finally(() => { if (this._driveInFlight === p) this._driveInFlight = null; }).catch(() => { });
+        return p;
+    }
+
+    async _driveOnce(reason = 'manual') {
+        if (this.stopped || !this._isActive()) return { ok: false, code: 'NOT_ACTIVE' };
+        if (this._roomIdle && !this.client.currentRoom && !this._canAutoJoinNow()) return { ok: true, idle: true };
+        if (this._roomIdle) this._resumeRoomIdle(this.client.currentRoom ? '已在房间' : '检测到可用的自动回房目标');
+        // 1) 登录
+        if (!this.client.profile || !this.client.sessionValid) {
+            const accName = String((this.cfg.account || {}).name || '').trim();
+            const canLogin = !!accName && accName.length <= 10;
+            const ok = await this._ensureLoggedIn();
+            if (!ok) {
+                if (this._isActive() && canLogin) {
+                    const wait = Math.max(1000, (this.loginBlockedUntil || 0) - Date.now());
+                    this._scheduleDriveRetry('登录', wait || undefined);
+                }
+                return { ok: false, stage: 'login' };
+            }
+        }
+        if (!this._isActive()) return { ok: false, code: 'NOT_ACTIVE' };
+        // 2) 已在房则用一次性快照校准；不在房才走一次进房流程（含必要的会话房间探测）
+        let entered = false;
+        if (!this.client.room) {
+            entered = await this._ensureInRoom();
+            if (!entered) {
+                if (this.client.room) return { ok: true, stage: 'snapshot' };
+                if (this._isActive() && this._joinInFlight) return { ok: true, stage: 'join-in-flight' };
+                if (this._isActive() && !this._roomIdle && this._canAutoJoinNow()) {
+                    const delay = this._autoJoinRetryDelayMs();
+                    if (delay != null) this._scheduleDriveRetry('自动回房', delay);
+                }
+                return { ok: false, stage: 'room' };
+            }
+        }
+        if (!this._isActive()) return { ok: false, code: 'NOT_ACTIVE' };
+        if (!this.client.room) {
+            if (this._isActive() && !this._roomIdle && this._canAutoJoinNow()) {
+                const delay = this._autoJoinRetryDelayMs();
+                if (delay != null) this._scheduleDriveRetry('进房确认', delay);
+            }
+            return { ok: false, stage: 'room' };
+        }
+        // 3) 已在房（例如模式恢复/手动重登前残留的房间）做一次显式校准；
+        //    刚由 join 进入的房间已由 _afterEnterRoom / 确认快照处理过，不重复请求。
+        if (this.client.room && !entered) {
+            const r = await this.refreshRoomSnapshot({ reason, maxAttempts: 2, retryDelaysMs: ROOM_SNAPSHOT_RETRY_DELAYS_MS });
+            if (!r || !r.ok) {
+                if (this._isActive() && !this._roomIdle && this.client.room) {
+                    this._scheduleDriveRetry('房间快照', undefined);
+                }
+                return { ok: false, stage: 'snapshot', error: r && r.error };
+            }
+        }
+        if (!this.client.room) return { ok: false, stage: 'room' };
+        this._driveRetryCount = 0;
+        return { ok: true, inRoom: true };
     }
 
     // ---------------- 进房 / 离房 ----------------
@@ -1379,13 +2016,28 @@ class AccountRuntime {
 
     _afterEnterRoom() {
         if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
+        if (this._roomVerifyTimer) { clearTimeout(this._roomVerifyTimer); this._roomVerifyTimer = null; }
+        this._rewindNpCandidate = null;
+        this._roomIdle = false;
+        this.pollState.roomIdle = false;
+        this._roomStateEpoch++;
+        this._roomConfirmed = !!this.client.room;
+        this._driveRetryCount = 0;
+        this._everInRoom = true;
+        this._roomProbeDone = true;
         this._suppressAutoJoin = false;
         this.needTalkBaseline = true;
         this.joinBaselineTime = this._newestTalkTime(this.client.room);
         this.lastUsers = null;
         this.presence.clear();
+        if (this.music && typeof this.music.resetRoomQueue === 'function') {
+            try { this.music.resetRoomQueue(); } catch { /* 忽略 */ }
+        }
         this.forceRejoin = false;
         this.roomHtmlFailures = 0;
+        this._alignWelcomeRoom(this.client.room);
+        this._welcomeStateRoomKey = '';   // 每次真正进房都重新读取一次房间状态
+        this._resetWelcomeRetry();        // 重新进房立即读取一次，不继承上次失败的退避
         this.pollState.inRoom = !!this.client.room;
         this.pollState.lastError = '';
         if (this.client.room) this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
@@ -1394,10 +2046,225 @@ class AccountRuntime {
         this.lastStateSig = '';
         // 切换/进入房间：聊天记录按房间分文件；仅同一账号从旧房间换到新房间时写入换房分隔
         if (this.client.room) this._activateRoomBucket(this.client.room, { announce: true });
-        // 进房后立即启动实时连接，不再等下一轮 roomJSON 成功（DRRR 偶发 HTTP 520/超时时会拖慢历史加载）
-        if (this.client.room) this.ensureSocket(this.client.room);
+        // 进房快照本身就是一次有效的 np 观察（即使当前无音乐）；直接应用，不等待任何周期任务。
+        if (this.client.room) this._applyNpObservation(this.client.room.np || this.client.room.music || null, { source: 'join' });
+        // 进房后立即启动实时连接；欢迎语只在进房成功后按需读取一次（后续由失败退避/手动刷新负责）。
+        if (this.client.room) {
+            this.ensureSocket(this.client.room);
+            this._syncRoomWelcome(this.client.room).catch(() => { });
+        }
         this.pushState();
-        this._wakeLoop();
+    }
+
+    /** 房间键变化时清掉上一个房间的打招呼缓存；同一房间重进保留值，仅重新向服务器读取 */
+    _alignWelcomeRoom(room) {
+        const key = room ? (this.colorRoomId(room) || '') : '';
+        if (key === this._welcomeRoomKey) return key;
+        this._welcomeRoomKey = key;
+        this._welcomeStateRoomKey = '';
+        this._resetWelcomeRetry();
+        if (this.client) {
+            this.client.roomWelcomeMessage = '';
+            this.client.roomWelcomeLoaded = false;
+            this.client.roomForbiddenKeyword = '';
+            this.client.roomForbiddenKeywordLoaded = false;
+        }
+        return key;
+    }
+
+    _resetWelcomeRetry() {
+        if (this._welcomeRetryTimer) { clearTimeout(this._welcomeRetryTimer); this._welcomeRetryTimer = null; }
+        this._welcomeRetryKey = '';
+        this._welcomeRetryCount = 0;
+        this._welcomeRetryAt = 0;
+    }
+
+    /** 进房问候读取失败后的有限退避重试（不依赖房间请求；仅非房主自动读取使用） */
+    _scheduleWelcomeRetry(room, readKey, waitMs, failN) {
+        if (this.stopped || !this._isActive() || !room) return;
+        if (Number(failN) >= WELCOME_RETRY_MAX_ATTEMPTS) return;
+        if (this._welcomeRetryTimer) { clearTimeout(this._welcomeRetryTimer); this._welcomeRetryTimer = null; }
+        this._welcomeRetryTimer = setTimeout(() => {
+            this._welcomeRetryTimer = null;
+            if (this.stopped || !this._isActive() || this.client.room !== room) return;
+            if (this._welcomeRetryKey !== readKey || this._welcomeRetryCount !== failN) return;
+            this._syncRoomWelcome(room).catch(() => { });
+        }, Math.max(1000, Number(waitMs) || WELCOME_RETRY_BASE_MS));
+        if (this._welcomeRetryTimer && typeof this._welcomeRetryTimer.unref === 'function') this._welcomeRetryTimer.unref();
+    }
+
+    /**
+     * 读取官方 /json.php 的打招呼字段（不做周期请求）：
+     * - 房主不自动读取；展开「打招呼」面板时由 refreshRoomWelcome() 以 force 按需读取 welcome_message，
+     *   之后在 Denpara 内的修改由 updateRoom 直接写回本地。
+     * - 非房主进房/成功快照时读一次新成员专属的 welcome {id, content}；同一 id 由 seenTalkIds 去重。
+     * - 非房主成功读取后记录已读键，重进房/换房/身份变化再读一次。
+     * 读取失败不影响房间主流程：每次读取先做瞬时故障有限退避（由 _roomStateRetry 处理，1.5s/3s/5s）；
+     * 非房主仍失败再按 30s/60s/120s 做外层退避（最多尝试 4 次，含首次；成功/重进房/换房/身份变化清零）。
+     * 房主的 force 读取失败直接返回错误，由面板提示并允许收起后重开重试，不另排后台重试。
+     * 返回 {ok:true, welcomeMessage, welcomeLoaded} 或 {ok:false, code, error}；快照流程忽略返回值。
+     */
+    async _syncRoomWelcome(room, { force = false } = {}) {
+        if (!room || (this.mode !== 'online' && this.mode !== 'half')) {
+            return { ok: false, code: 'NOT_ACTIVE', error: '账号未在线' };
+        }
+        const key = this._alignWelcomeRoom(room);
+        if (!key) return { ok: false, code: 'NOT_IN_ROOM', error: '不在任何房间' };
+        const myId = this.client.profile && this.client.profile.id;
+        const isHost = !!(myId && room.host && room.host.id === myId);
+        const readKey = key + '|' + (isHost ? 'host' : 'member');
+        // 房主侧栏默认收起；welcome_message 只在展开「👋 打招呼」面板时按需读取，
+        // 避免进房时为了一个未展开的输入框发 /json.php 并在 520 时刷错误日志。
+        if (isHost && !force) {
+            return { ok: true, skipped: true, welcomeMessage: this.client.roomWelcomeMessage || '', welcomeLoaded: !!this.client.roomWelcomeLoaded };
+        }
+        if (!force && this._welcomeStateRoomKey === readKey) {
+            return { ok: true, skipped: true, welcomeMessage: this.client.roomWelcomeMessage || '', welcomeLoaded: !!this.client.roomWelcomeLoaded };
+        }
+        if (!force && this._welcomeRetryKey === readKey && Date.now() < (this._welcomeRetryAt || 0)) {
+            return { ok: false, skipped: true, code: 'RETRY_WAIT', error: '读取失败，等待退避后重试' };
+        }
+        const revAtStart = this._roomMetaRev || 0;
+        let st;
+        try {
+            // 瞬时 520/5xx/网络抖动先做一次有限退避（1.5s/3s/5s），不因单次上游抖动立刻记失败；
+            // 兼容只实现 roomState 的测试桩/旧调用方。
+            st = typeof this.client._roomStateRetry === 'function'
+                ? await this.client._roomStateRetry(true, { timeoutMs: 10000 })
+                : await this.client.roomState(true, { timeoutMs: 10000 });
+        } catch (e) {
+            const failN = (this._welcomeRetryKey === readKey ? (this._welcomeRetryCount || 0) : 0) + 1;
+            const waitMs = Math.min(WELCOME_RETRY_MAX_MS, WELCOME_RETRY_BASE_MS * Math.pow(2, failN - 1));
+            this._welcomeRetryKey = readKey;
+            this._welcomeRetryCount = failN;
+            this._welcomeRetryAt = Date.now() + waitMs;
+            const now = Date.now();
+            if (now - (this._welcomeFetchErrorAt || 0) > 30000) {
+                this._welcomeFetchErrorAt = now;
+                this.ai.logLine(isHost
+                    ? `⚠️ 读取房主打招呼失败：${String((e && e.message) || e).slice(0, 100)}`
+                    : `⚠️ 读取房主打招呼失败（${Math.round(waitMs / 1000)}s 后重试）：${String((e && e.message) || e).slice(0, 100)}`);
+            }
+            if (!isHost) this._scheduleWelcomeRetry(room, readKey, waitMs, failN);
+            return { ok: false, code: 'WELCOME_FETCH_FAILED', error: String((e && e.message) || e) };
+        }
+        this._welcomeFetchErrorAt = 0;
+        this._resetWelcomeRetry();
+        if ((this.mode !== 'online' && this.mode !== 'half') || this.colorRoomId(this.client.room) !== key || (this._roomMetaRev || 0) !== revAtStart) {
+            return { ok: false, code: 'STALE', error: '房间状态已变化，未应用本次读取' };
+        }
+        const hostNow = !!(myId && room.host && room.host.id === myId);
+        if (hostNow && st && typeof st.welcome_message === 'string') {
+            const value = st.welcome_message;
+            const changed = !this.client.roomWelcomeLoaded
+                || this.client.roomWelcomeMessage !== value
+                || String(room.welcomeMessage == null ? '' : room.welcomeMessage) !== value;
+            this.client.roomWelcomeMessage = value;
+            this.client.roomWelcomeLoaded = true;
+            room.welcomeMessage = value;
+            if (changed) {
+                this._roomMetaRev = (this._roomMetaRev || 0) + 1;
+                this.pushState();
+            }
+        }
+        // 成功读到一次即记录已读；非房主后续快照不再请求 /json.php，房主只在展开面板时 force 读取。
+        // 读取期间若身份/房间/资料版本已变化则不记已读，下一次按新状态重读。
+        if (hostNow === isHost) this._welcomeStateRoomKey = readKey;
+        if (st && st.welcome && typeof st.welcome === 'object') this._emitRoomWelcome(st.welcome, room);
+        return {
+            ok: true,
+            welcomeMessage: typeof this.client.roomWelcomeMessage === 'string' ? this.client.roomWelcomeMessage : '',
+            welcomeLoaded: !!this.client.roomWelcomeLoaded
+        };
+    }
+
+    /**
+     * 房主展开「👋 打招呼」面板时按需刷新：仅当前在房间的房主可调用，强制立即读一次 /json.php，
+     * 以同步在官方网页修改的欢迎语；这是房主唯一自动/按需读取 welcome_message 的入口。
+     * 调用方仍应遵守未保存草稿不覆盖、切换账号/房间后丢弃旧响应。
+     */
+    async refreshRoomWelcome() {
+        if (this.stopped || (this.mode !== 'online' && this.mode !== 'half')) {
+            return { ok: false, code: 'NOT_ACTIVE', error: '账号未在线，无法读取房主打招呼' };
+        }
+        const room = this.client && this.client.room;
+        if (!room) return { ok: false, code: 'NOT_IN_ROOM', error: '不在任何房间' };
+        const myId = this.client.profile && this.client.profile.id;
+        if (!(myId && room.host && room.host.id === myId)) {
+            return { ok: false, code: 'NOT_HOST', error: '只有房主才能刷新房主打招呼' };
+        }
+        const r = await this._syncRoomWelcome(room, { force: true });
+        if (!r.ok) return r;
+        return { ok: true, welcomeMessage: r.welcomeMessage, welcomeLoaded: r.welcomeLoaded };
+    }
+
+    /**
+     * 房主按需读取官方 /json.php 的 forbidden_keyword（不做周期请求）。
+     * 仅当前在房且是房主的账号可调用；读取期间本地房间资料版本变化/换房时丢弃旧值。
+     * 调用方：展开「名称违禁词」面板或打开房间预设弹窗时同步官方网页端的最新值。
+     */
+    async refreshRoomForbiddenKeyword() {
+        if (this.stopped || (this.mode !== 'online' && this.mode !== 'half')) {
+            return { ok: false, code: 'NOT_ACTIVE', error: '账号未在线，无法读取名称违禁词' };
+        }
+        const room = this.client && this.client.room;
+        if (!room) return { ok: false, code: 'NOT_IN_ROOM', error: '不在任何房间' };
+        const myId = this.client.profile && this.client.profile.id;
+        if (!(myId && room.host && room.host.id === myId)) {
+            return { ok: false, code: 'NOT_HOST', error: '只有房主才能读取名称违禁词' };
+        }
+        const key = this.colorRoomId(room) || '';
+        const revAtStart = this._roomMetaRev || 0;
+        let st;
+        try {
+            st = typeof this.client._roomStateRetry === 'function'
+                ? await this.client._roomStateRetry(true, { timeoutMs: 10000 })
+                : await this.client.roomState(true, { timeoutMs: 10000 });
+        } catch (e) {
+            return { ok: false, code: 'FORBIDDEN_FETCH_FAILED', error: String((e && e.message) || e) };
+        }
+        if (this.stopped || (this.mode !== 'online' && this.mode !== 'half')
+            || this.colorRoomId(this.client.room) !== key
+            || (this._roomMetaRev || 0) !== revAtStart) {
+            return { ok: false, code: 'STALE', error: '房间状态已变化，未应用本次读取' };
+        }
+        const hostNow = !!(myId && room.host && room.host.id === myId);
+        if (!hostNow) return { ok: false, code: 'NOT_HOST', error: '只有房主才能读取名称违禁词' };
+        if (!st || typeof st.forbidden_keyword !== 'string') {
+            return { ok: false, code: 'FORBIDDEN_FETCH_FAILED', error: '官方房间状态未返回名称违禁词' };
+        }
+        const value = st.forbidden_keyword;
+        const changed = !this.client.roomForbiddenKeywordLoaded
+            || this.client.roomForbiddenKeyword !== value
+            || String(room.forbiddenKeyword == null ? '' : room.forbiddenKeyword) !== value;
+        this.client.roomForbiddenKeyword = value;
+        this.client.roomForbiddenKeywordLoaded = true;
+        room.forbiddenKeyword = value;
+        if (changed) {
+            this._roomMetaRev = (this._roomMetaRev || 0) + 1;
+            this.pushState();
+        }
+        return { ok: true, forbiddenKeyword: value, forbiddenKeywordLoaded: true };
+    }
+
+    /** 把官方 room_state.welcome 变成一条只显示一次的聊天记录（同一 id 走 processTalk 的 seenTalkIds 去重） */
+    _emitRoomWelcome(welcome, room) {
+        if (!welcome || typeof welcome !== 'object') return;
+        const content = String(welcome.content == null ? '' : welcome.content).trim();
+        if (!content) return;
+        const id = String(welcome.id || '').trim() || `room-welcome-${content.length}-${content.slice(0, 24)}`;
+        if (this.seenTalkIds && this.seenTalkIds.has(id)) return;
+        const raw = {
+            id,
+            type: 'welcome',
+            content,
+            message: 'Welcome message from the room: {1}',
+            time: Date.now() / 1000
+        };
+        // 进房历史门控尚未结束时先缓存，让问候显示在“自己加入了房间”之后，而不是插到进房标记之前。
+        if (typeof this._historyGateActive === 'function' && this._historyGateActive()
+            && typeof this._bufferLiveTalk === 'function' && this._bufferLiveTalk(raw)) return;
+        this.processTalk(raw, room);
     }
 
     async joinConfiguredRoom() {
@@ -1419,7 +2286,7 @@ class AccountRuntime {
             return false;
         }
         await this._joinRoomShared(roomId);
-        return true;
+        return !!this.client.room;
     }
 
     /**
@@ -1437,6 +2304,10 @@ class AccountRuntime {
             if (beforeJoin) await beforeJoin();
             await this.client.joinRoom(id, joinOpts);
             this._afterEnterRoom();
+            // POST /room 已成功但确认快照偶发 520/429 时：只做有限次一次性恢复，不进入周期请求。
+            if (!this.client.room && this._isActive() && !this.stopped) {
+                await this.refreshRoomSnapshot({ reason: 'join-confirm', maxAttempts: 3, handleAbsent: false }).catch(() => { });
+            }
         })();
         this._joinInFlight = p;
         this._joinInFlightRoomId = id;
@@ -1460,7 +2331,8 @@ class AccountRuntime {
             throw new Error(`正在进入房间 ${this._joinInFlightRoomId}（PoW 求解中），请稍候再试`);
         }
         // 未登录时复用账号主循环的同一个登录 Promise，避免和自动登录并发解两次登录 PoW
-        if (!this.client.profile || !this.client.sessionValid) await this._loginShared(3);
+        // 待机账号长时间不发房间请求，旧会话可能已在服务端过期；手动进房前强制重新登录，避免拿失效 Cookie 空跑
+        if (!this.client.profile || !this.client.sessionValid || this._roomIdle) await this._loginShared(3);
         if (this._joinInFlight) {
             if (this._joinInFlightRoomId === id) { await this._joinInFlight; return; }
             throw new Error(`正在进入房间 ${this._joinInFlightRoomId}（PoW 求解中），请稍候再试`);
@@ -1470,21 +2342,14 @@ class AccountRuntime {
             const curId = curRoom.roomId || curRoom.id || '';
             this.ai.logLine(`🚪 先自动退出当前房间${curId ? ' ' + curId : ''}，再进入 ${id}`);
             await this.client.leaveRoom();
-            if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
-            this.client.room = null;
-            this._lastNpRoomId = '';
-            this.needTalkBaseline = true;
-            this.pollState.inRoom = false;
-            this.lastUsers = null;
-            this.presence.clear();
-            this.lastStateSig = '';
+            this._clearLocalRoomState();
             this.pushState();
         } : null;
         await this._joinRoomShared(id, beforeJoin, { priority: 3 });   // 手动进房优先于排队中的登录/自动进房 PoW
     }
 
-    /** 面板手动离房 */
-    async manualLeave() {
+    /** 面板手动离房；stayOut=true 时只清房不自动重进（建房流程会紧接着创建新房） */
+    async manualLeave(opts = {}) {
         await this.client.leaveRoom();
         try {
             const p = this.client.profile || {};
@@ -1497,15 +2362,12 @@ class AccountRuntime {
                 this._pushLocalSelfNotice('leave', `👈 ${name} 离开了房间`);
             }
         } catch { /* 提示失败不影响离房 */ }
-        if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
-        this.client.room = null;
-        this._lastNpRoomId = '';
-        this.needTalkBaseline = true;
-        this.pollState.inRoom = false;
-        this.lastUsers = null;
-        this.presence.clear();
-        this.lastStateSig = '';
+        this._clearLocalRoomState();
+        this._noteRoomAbsent('leave');
         this.pushState();
+        if (!(opts && opts.stayOut) && !this._suppressAutoJoin && this._canAutoJoinNow()) {
+            this.requestStart('manual-leave', { resetRetry: true });
+        }
     }
 
     /** 由聊天里的 DRRR 原生命令 /leave 触发的主动离房：离房后不自动回房，直到手动进房/切回在线/重启 */
@@ -1734,7 +2596,7 @@ class AccountRuntime {
 
     /**
      * 实时成员动态 → 当前房间成员列表（供面板侧栏即时刷新）。
-     * 之前这里只更新 presence 状态，room.users 仍要等下一轮 5s HTTP 轮询，表现为聊天里已经显示
+     * 旧实现这里只更新 presence 状态，room.users 要等下一轮 5s HTTP 快照，表现为聊天里已经显示
      * “离开了房间”，侧栏在线成员却还留着；进出/超时/kick/ban 被接受时应立刻同步列表。
      * @returns {boolean} 成员列表是否真的变化
      */
@@ -1784,7 +2646,7 @@ class AccountRuntime {
         return events;
     }
 
-    /** 统一处理一条新 talk（HTTP 轮询与实时连接共用，靠 id 去重） */
+    /** 统一处理一条新 talk（HTTP 快照与实时连接共用，靠 id 去重） */
     processTalk(t, room) {
         if (this.mode !== 'online' && this.mode !== 'half') return;
         if (!t || !t.id) {
@@ -1797,8 +2659,17 @@ class AccountRuntime {
         }
         this.rememberTalkId(t.id);
         const activeRoom = room || this.client.room;
+        // 官方原生播放列表：在 realtime talk 去重后、self 过滤前维护本机镜像（自己的入队回显也要记录）。
+        if (this.music && typeof this.music.observeRoomTalk === 'function'
+            && (t.type === 'music' || t.type === 'playlist-add' || t.type === 'playlist' || t.type === 'system')) {
+            try { this.music.observeRoomTalk(t); } catch { /* 忽略队列/FM 镜像异常 */ }
+        }
+        if (t.type === 'user-profile') {
+            this._applyUserProfileTalk(t, activeRoom);
+            return;
+        }
         // 房间资料事件（房名/简介等）：立即写入当前房间状态并推送面板，同时通知同房间的其他本地账号；
-        // 不再等下一轮 5 秒轮询。room-profile 仍按原有流程展示/记录；自己的 self 事件也先应用资料变化。
+        // 不再等下一轮 5 秒快照。room-profile 仍按原有流程展示/记录；自己的 self 事件也先应用资料变化。
         const roomMetaPatch = this._roomMetaPatchFromTalk(t);
         if (roomMetaPatch) {
             try { this._applyRoomMetaPatch(roomMetaPatch, { room: activeRoom }); } catch { /* 忽略 */ }
@@ -1807,6 +2678,12 @@ class AccountRuntime {
                     this.manager.applyRoomMetaChange(this, roomMetaPatch, { skipSource: true });
                 }
             } catch { /* 忽略 */ }
+        }
+        if (t.type === 'room-profile' && !this._rewindNpDepth) {
+            const p = t.profile && typeof t.profile === 'object' ? t.profile : t;
+            if (p && Object.prototype.hasOwnProperty.call(p, 'np')) {
+                this._applyNpObservation(p.np || null, { source: 'room-profile' });
+            }
         }
         const talk = this.toTalk(t);
         // 重登/重进房间后自己账号的 user id 变了：旧 id 的自己的消息回显不再被 normalizeTalk 标成 self，
@@ -1818,10 +2695,7 @@ class AccountRuntime {
         }
         if (talk.type === 'music' && talk.music && typeof talk.music === 'object') {
             this._enrichMusicTalk(talk, activeRoom);
-        }
-        if (talk.type === 'user-profile') {
-            if (DEBUG_SOCKET) this.ai.logLine('🐞 processTalk 丢弃：user-profile');
-            return;   // 成员变化走差分，忽略
+            if (!this._rewindNpDepth) this._applyNpObservation(talk.music, { source: 'music-event' });
         }
         if (talk.self) {
             // 自己的账号被转让房主(new-host)、自己离开/超时、自己作为房主 kick/ban/unban 等系统事件，
@@ -1855,8 +2729,16 @@ class AccountRuntime {
         this._enrichTalkUsers(talk, activeRoom);
         // 系统 /me（模板正文，无真实内容）：不展示/推送，也不交给 AI
         if (talk.type === 'me' && talk.systemMe) return;
-        // 成员进出统一去重：服务器 join/leave/timeout/kick/ban 与成员列表差分产生的 leave 视为同一类事件，
-        // 保证同一次进/出只显示、记录、提示一次（例如 timeout 后差分又报一次 leave，或 kick 后差分再报 leave）。
+        if (talk.from && (talk.from.id || talk.from.name)) {
+            const cid = this.colorRoomId(activeRoom);
+            if (cid) {
+                const c = this.colorBook.assign(cid, talk.from);
+                talk.from.color = c;
+                talk.color = c;
+            }
+        }
+        // 成员进出统一去重：服务器 join/leave/timeout/kick/ban 与成员列表差分产生的 leave 视为同一次在场状态转换，
+        // 成员列表同步、AI 欢迎/送别/安保只执行一次；状态已更新后另行到达的独立服务器事件仍按原文记入聊天记录。
         const presenceFamily = this._presenceFamily(talk.type);
         let presenceChange = null;
         if (presenceFamily) {
@@ -1872,19 +2754,16 @@ class AccountRuntime {
                 const prev = this._getPresenceState(activeRoom, subject);
                 if (prev === want || this.presence.isDuplicate(presenceFamily, subject)) {
                     if (DEBUG_SOCKET) this.ai.logLine(`🐞 processTalk 丢弃：重复 ${talk.type}（${presenceFamily}）${subject.name || subject.id}`);
+                    // 去重只抑制重复的成员列表同步/AI 副作用；服务器另行发出的独立事件（不同 talk.id，
+                    // 例如封禁/踢出后紧跟的 leave 或 timeout）仍是聊天记录的一部分，必须只记录、推送面板。
+                    this.emit('talk', talk);
+                    this.ai.handleTalk(talk, activeRoom, { recordOnly: true, history: true })
+                        .catch(e => this.ai.logLine(`❌ 消息处理异常: ${e.message}`));
                     return;
                 }
                 this._setPresenceState(activeRoom, subject, want);
                 this._markPresence(presenceFamily, subject);
                 presenceChange = { family: presenceFamily, subject };
-            }
-        }
-        if (talk.from && (talk.from.id || talk.from.name)) {
-            const cid = this.colorRoomId(activeRoom);
-            if (cid) {
-                const c = this.colorBook.assign(cid, talk.from);
-                talk.from.color = c;
-                talk.color = c;
             }
         }
         // 成员动态被接受后立即同步 room.users 并推送 state，侧栏在线成员与聊天时间线同时更新；
@@ -1928,6 +2807,9 @@ class AccountRuntime {
                 changed = true;
             }
             if (!m.name && known.name) { m.name = known.name; changed = true; }
+            if (!m.source && known.source) { m.source = known.source; changed = true; }
+            if ((m.id === undefined || m.id === null || m.id === '') && known.id) { m.id = known.id; changed = true; }
+            if (!m.shareURL && known.shareURL) { m.shareURL = known.shareURL; changed = true; }
             if (changed) {
                 const display = buildDisplayMessage({ type: 'music', from: talk.from, music: m, playlist: talk.playlist });
                 if (display) talk.message = display;
@@ -1961,12 +2843,13 @@ class AccountRuntime {
         for (const raw of ordered) {
             const id = String(raw.id);
             if (known.has(id)) { this.rememberTalkId(id); continue; }
-            // 先标记已见：被跳过的系统事件也不应在后续轮询里被当成新消息处理
+            // 先标记已见：被跳过的系统事件也不应在后续快照里被当成新消息处理
             this.rememberTalkId(id);
             if (HISTORY_SKIP_TYPES.has(raw.type)) continue;
             let talk;
             try { talk = this.toTalk(raw); } catch { continue; }
-            if (!talk || talk.self || raw.self) continue;
+            const ownRoomNotice = !!(talk && talk.self && HISTORY_SELF_VISIBLE_TYPES.has(talk.type));
+            if (!talk || ((talk.self || raw.self) && !ownRoomNotice)) continue;
             if (this._isOptimisticEchoDuplicate(talk, logs)) { known.add(id); continue; }
             if (talk.type === 'me' && talk.systemMe) continue;
             // join/leave 等原始 message 可能为空，由 ai.handleTalk 按 from.name 补成可读文案；
@@ -1985,7 +2868,7 @@ class AccountRuntime {
                     }
                 }
                 const beforeLen = logs.length;
-                this.ai.handleTalk(talk, targetRoom, { recordOnly: true })
+                this.ai.handleTalk(talk, targetRoom, { recordOnly: true, history: ownRoomNotice })
                     .catch(e => this.ai.logLine(`❌ 载入历史消息异常：${e.message}`));
                 // handleTalk 在首个 await 之前已同步 pushChatLog；取出新追加的条目，稍后按时间合并进正确位置
                 const pushed = logs.length > beforeLen ? logs.slice(beforeLen) : [];
@@ -2016,6 +2899,8 @@ class AccountRuntime {
     /** Socket 实时消息 */
     handleSocketTalk(t) {
         if (!t || (this.mode !== 'online' && this.mode !== 'half')) return;
+        // 能收到本房间的 talk 本身就是仍在房的证据；重连宽限计时器可以直接取消。
+        if (this.client && this.client.room && !this._roomConfirmed) this._markRoomConfirmed('socket-talk');
         if (DEBUG_SOCKET) {
             this.ai.logLine(`🐞 WS new-talk id=${t.id || '(无)'} type=${t.type} time=${t.time} from=${t.from ? t.from.name : ''} baseline=${this.needTalkBaseline} seen=${t.id ? this.seenTalkIds.has(t.id) : false}`);
         }
@@ -2038,17 +2923,6 @@ class AccountRuntime {
             this._bufferLiveTalk(t);
             return;
         }
-        // DRRR 的实时连接通常比下一次轮询更早送来新歌事件。只把 music 当作“该刷新 np 了”的信号：
-        // 由管理器按房间合并后唤醒一个在线/半静默账号立即 pollOnce，再由正常轮询结果决定 np 是否真的变化。
-        if (t && t.type === 'music') {
-            const room = this.client.room;
-            const rid = room ? String(this.roomKey(room) || '') : '';
-            if (rid && this.manager && typeof this.manager.requestRoomNpRefresh === 'function') {
-                this.manager.requestRoomNpRefresh(rid, this.id);
-            } else if (rid) {
-                this.requestNpRefreshSoon();
-            }
-        }
         this.processTalk(t, this.client.room);
     }
 
@@ -2056,19 +2930,63 @@ class AccountRuntime {
     handleSocketRewind(talks) {
         if (!Array.isArray(talks) || !talks.length) return;
         if (this.mode !== 'online' && this.mode !== 'half') return;
+        // 历史补发期间不逐条切 np：只记录时间最新的一条，等 rewind-done 统一应用，避免旧歌把正在播的歌切回去。
+        this._collectRewindNpCandidate(talks);
         if (this._socketHistoryLoading) {
             // 服务端会分多批推送 rewind；这里只累计、不逐批通知面板，rewind-done 时统一刷新
             this._socketHistoryChunks++;
             this._socketHistoryAdded += this._loadRoomHistory(talks, this.client.room, { silent: true });
             return;
         }
-        for (const t of talks) this.handleSocketTalk(t);
+        this._rewindNpDepth = (this._rewindNpDepth || 0) + 1;
+        try {
+            for (const t of talks) this.handleSocketTalk(t);
+        } finally {
+            this._rewindNpDepth = Math.max(0, (this._rewindNpDepth || 1) - 1);
+        }
     }
 
     /** Socket 控制事件（被踢/房间消失/断线等） */
     handleSocketControl(kind, data) {
+        if (kind === 'disconnected') {
+            if (this.musicProvider) this.musicProvider.onSocketDisconnected();
+            this._roomConfirmed = false;
+            this._clearRoomVerifyTimer();
+            this._rewindNpCandidate = null;
+            if (!this.stopped && this._isActive() && this.client.room) this.pollState.status = 'yellow';
+            return;
+        }
+        if (kind === 'connected') {
+            if (this.musicProvider) this.musicProvider.onSocketConnected();
+            if (!this.stopped && this._isActive() && this.client.room) {
+                // connected 只说明 Socket.IO 会话建立，不代表仍在房；等 in-room/rewind-done，超时才做一次快照。
+                this._roomConfirmed = false;
+                this._scheduleRoomVerify('connected', SOCKET_ROOM_VERIFY_GRACE_MS);
+            }
+            return;
+        }
+        if (kind === 'in-room') {
+            if (!this.stopped && this._isActive() && this.client.room) {
+                const got = extractInRoomId(data);
+                const want = this.exactRoomId(this.client.room);
+                if (!got || !want || got === want) {
+                    // 正向信号：取消旧宽限，但从 in-room 到 rewind-done 之间仍允许短暂等待补发。
+                    this._scheduleRoomVerify('in-room-await-rewind', SOCKET_ROOM_VERIFY_GRACE_MS);
+                } else {
+                    this._scheduleRoomVerify('in-room-mismatch', 500);
+                }
+            }
+            return;
+        }
         if (kind === 'version-update') {
             this.socketBlocked = true;
+            this._roomConfirmed = false;
+            this._clearRoomVerifyTimer();
+            if (this.client.room) this.pollState.status = 'red';
+            return;
+        }
+        if (kind === 'reload') {
+            this.requestRelogin('🔄 服务器要求重新加载，正在重新登录并回房');
             return;
         }
         if (kind === 'rewind-done') {
@@ -2098,23 +3016,23 @@ class AccountRuntime {
                     this.ai.logLine(`👀 实时连接历史补发（已存在或无可见消息，未重复记录）`);
                 }
             }
+            const cand = this._rewindNpCandidate;
+            this._rewindNpCandidate = null;
+            if (cand && cand.music && this.client.room) {
+                const cur = this.client.room.np || this.client.room.music || null;
+                // 如果实时链路已经先带来更新的歌，不能被随后到达的旧 rewind 回切。
+                if (!cur || npTimeOf(cand.music) >= npTimeOf(cur)) {
+                    this._applyNpObservation(cand.music, { source: 'rewind' });
+                }
+            }
+            this._markRoomConfirmed('rewind-done');
             this.pollState.failCount = 0;
             return;
         }
         if (kind === 'leave' || kind === 'room-not-exist' || kind === 'not-in-any-room') {
-            const reason = data && (data.reason || data.message) ? `（${data.reason || data.message}）` : '';
-            this.ai.logLine(`🚪 实时连接通知：已离开房间${reason}，准备重进`);
-            try { this.socket.stop(); } catch { }
-            this.socketStartedRoomId = null;
-            this.client.room = null;
-            this._lastNpRoomId = '';
-            this.needTalkBaseline = true;
-            this.lastUsers = null;
-            this.presence.clear();
-            this.pollState.inRoom = false;
-            if (this.mode === 'online' || this.mode === 'half') this.pollState.status = 'yellow';
-            this.forceRejoin = true;   // 不等 60s 节流，尽快重新进房
-            this._wakeLoop();
+            const reason = data && (data.reason || data.message) ? String(data.reason || data.message) : '';
+            if (this.stopped || !this._isActive()) return;
+            this._handleRoomAbsent('socket', reason);
         }
     }
 
@@ -2137,47 +3055,136 @@ class AccountRuntime {
         this.socket.start(roomId, 1);
     }
 
-    async pollOnce() {
-        if (this.mode !== 'online' && this.mode !== 'half') return;
-        // no-store：避免中间缓存把 room.talks 缓存住，导致轮询兜底拿到旧消息
-        // 房主刚修改房名/简介（或收到 room-profile/new-description）时，可能恰好有一轮旧快照仍在路上；
-        // 一旦本地版本号在等待期间变化，丢弃这份旧快照并立即重取，避免把新资料覆盖回旧值。
-        let data;
-        let metaRetries = 0;
-        for (;;) {
-            const metaRevAtStart = this._roomMetaRev || 0;
-            data = await this.client.roomJSON(true, { keepRoomOnHtml: true, timeoutMs: 12000 });
-            if ((this._roomMetaRev || 0) === metaRevAtStart) break;
-            if (metaRetries++ < 2) continue;
-            // 极端情况（连续冲突）：把本地已确认的最新资料合并回快照，面板绝不回退到旧房名/简介
-            if (data && data.room && typeof data.room === 'object') {
-                this._applyRoomMetaPatchToRoom(data.room, this._lastRoomMetaPatch || {});
-                this.client.room = data.room;
+    /**
+     * 一次性房间快照：显式启动/重连校验/进房确认失败时才调用。
+     * - 单飞：同一运行时的并发调用复用同一个 Promise；
+     * - 防抖由调用方（重连宽限/进房流程）保证，不设周期计时器；
+     * - 仅对 429/瞬时网络错误做有限退避重试（最多 maxAttempts 次，默认一次）。
+     */
+    async refreshRoomSnapshot({ reason = 'manual', maxAttempts = 1, retryDelaysMs = ROOM_SNAPSHOT_RETRY_DELAYS_MS, timeoutMs = 12000, handleAbsent = true } = {}) {
+        if (this.stopped || !this._isActive()) return { ok: false, code: 'NOT_ACTIVE' };
+        if (this._snapshotInFlight) return this._snapshotInFlight;
+        const attempts = Math.max(1, Math.min(3, Number(maxAttempts) || 1));
+        const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+        const p = (async () => {
+            const epochAtStart = this._roomStateEpoch;
+            let lastErr = null;
+            for (let attempt = 0; attempt < attempts; attempt++) {
+                if (this.stopped || !this._isActive()) return { ok: false, code: 'NOT_ACTIVE' };
+                if (epochAtStart !== this._roomStateEpoch) return { ok: false, code: 'STALE' };
+                try {
+                    let data;
+                    let metaRetries = 0;
+                    for (;;) {
+                        const metaRevAtStart = this._roomMetaRev || 0;
+                        data = await this.client.roomJSON(true, { keepRoomOnHtml: true, timeoutMs });
+                        if ((this._roomMetaRev || 0) === metaRevAtStart) break;
+                        if (metaRetries++ < 2) continue;
+                        if (data && data.room && typeof data.room === 'object') {
+                            this._applyRoomMetaPatchToRoom(data.room, this._lastRoomMetaPatch || {});
+                        }
+                        break;
+                    }
+                    if (this.stopped || !this._isActive()) return { ok: false, code: 'NOT_ACTIVE' };
+                    if (epochAtStart !== this._roomStateEpoch) return { ok: false, code: 'STALE' };
+                    this.pollState.lastPollAt = Date.now();
+                    this._noteSnapshotSuccess();
+                    const room = data && data.room;
+                    this.client.room = room || null;
+                    this._alignWelcomeRoom(room);
+                    this.pollState.inRoom = !!room;
+                    if (!room) {
+                        this.pollState.status = 'yellow';
+                        if (handleAbsent) this._handleRoomAbsent('snapshot', reason);
+                        else this._clearLocalRoomState();
+                        return { ok: true, room: false, absent: true };
+                    }
+                    this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
+                    this._applyRoomSnapshot(data, { reason });
+                    return { ok: true, room: true };
+                } catch (e) {
+                    lastErr = e;
+                    if (this._is429Error(e)) {
+                        this.pollState.failCount++;
+                        this.pollState.lastError = String((e && e.message) || e);
+                        const ra = Math.max(0, Number(e.retryAfterMs) || 0);
+                        const wait = Math.min(10000, Math.max(1000, ra || 1500 * (attempt + 1)));
+                        if (attempt < attempts - 1) {
+                            this.ai.logLine(`⏳ 房间快照 429 限流，${Math.round(wait / 1000)} 秒后重试（${attempt + 1}/${attempts}）`);
+                            await sleep(wait);
+                            continue;
+                        }
+                        this.ai.logLine(`⏳ 房间快照 429 限流，本次 ${attempts} 次尝试后停止重试`);
+                        this.pollState.status = 'red';
+                        return { ok: false, code: 'RATE_LIMITED', error: String((e && e.message) || e) };
+                    }
+                    const status = Number(e && e.status);
+                    const authFail = (e && e.code === 'ROOM_HTTP') && (status === 401 || status === 403
+                        || /HTTP\s+(401|403)\b/.test(String((e && e.message) || '')));
+                    if (authFail) {
+                        this._invalidateSessionForSnapshot(e);
+                        return { ok: false, code: 'AUTH', error: String((e && e.message) || e) };
+                    }
+                    const transient = !!(this.client && typeof this.client._isTransientRoomError === 'function'
+                        && this.client._isTransientRoomError(e));
+                    if (transient) {
+                        this.pollState.failCount++;
+                        this.pollState.lastError = String((e && e.message) || e);
+                        if (attempt < attempts - 1) {
+                            const wait = Math.max(0, Number(delays[attempt]) || 1500 * (attempt + 1));
+                            this.ai.logLine(`⚠️ 读取房间快照失败（${String((e && e.message) || e).slice(0, 80)}），${Math.round(wait / 1000)} 秒后重试（${attempt + 1}/${attempts}）`);
+                            await sleep(wait);
+                            continue;
+                        }
+                        this._handleSnapshotTransientFailure(e);
+                        return { ok: false, code: 'TRANSIENT', error: String((e && e.message) || e) };
+                    }
+                    this.pollState.failCount++;
+                    this.pollState.lastError = String((e && e.message) || e);
+                    this.pollState.status = 'red';
+                    this.ai.logLine(`⚠️ 读取房间快照失败：${String((e && e.message) || e).slice(0, 120)}`);
+                    return { ok: false, code: 'ERROR', error: String((e && e.message) || e) };
+                }
             }
-            break;
-        }
-        this.pollState.lastPollAt = Date.now();
-        this.pollState.failCount = 0;
-        this.pollState.lastError = '';
-        this.roomHtmlFailures = 0;
+            return { ok: false, code: 'ERROR', error: String((lastErr && lastErr.message) || lastErr || '房间快照失败') };
+        })();
+        this._snapshotInFlight = p;
+        p.finally(() => { if (this._snapshotInFlight === p) this._snapshotInFlight = null; }).catch(() => { });
+        return p;
+    }
 
-        const room = data.room;
-        this.pollState.inRoom = !!room;
-        if (!room) {
-            this.pollState.status = 'yellow';
-            this._lastNpRoomId = '';
-            // 不在房间时停止实时连接
-            if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
-            return; // 不在房间（被踢/离开/还没进）
-        }
-        if (this.mode !== 'online' && this.mode !== 'half') return;
-        this.pollState.status = this.mode === 'online' ? 'green' : 'gray';
-        // 成功拿到房间快照就说明本轮 np（包括暂时为空或服务器保留的已结束旧 np）刚被观察过。
-        // npObservedAt 是“后端确认时间”，不是歌曲开始时间；网络/520 失败时不会走到这里，因此会自动变旧。
-        this.npObservedAt = Date.now();
+    _invalidateSessionForSnapshot(e) {
+        this.pollState.status = 'red';
+        this.pollState.lastError = String((e && e.message) || e);
+        this.ai.logLine(`🔐 ${this.pollState.lastError} —— 登录会话已失效，将自动重新登录`);
+        this.requestRelogin('');
+    }
 
+    _handleSnapshotTransientFailure(e) {
+        const code = String((e && e.code) || '');
+        if (/ROOM_HTML|LOUNGE_HTML/.test(code)) {
+            this.roomHtmlFailures++;
+            if (this.roomHtmlFailures < 3) {
+                this.ai.logLine(`⚠️ ${e.message}（第 ${this.roomHtmlFailures}/3 次，保留会话等待下一次显式确认）`);
+            } else {
+                this.roomHtmlFailures = 0;
+                this.ai.logLine(`⚠️ ${e.message} —— 连续 3 次异常，将自动重新登录并回到房间`);
+                this.requestRelogin('');
+                return;
+            }
+        } else if (this.pollState.failCount === 1 || this.pollState.failCount % 15 === 0) {
+            this.ai.logLine(`⚠️ 房间快照失败(${this.pollState.failCount})：${this.pollState.lastError}`);
+        }
+        this.pollState.status = 'red';
+    }
+
+    /** 把一份成功快照应用到当前房间运行态（只由 refreshRoomSnapshot 调用） */
+    _applyRoomSnapshot(data, { reason = 'snapshot' } = {}) {
+        const room = data && data.room;
+        if (!room) return;
+        this._rewindNpCandidate = null;
         const roomId = this.roomKey(room);
-        // 轮询发现已处于另一个房间（如被换房/房间重建）：切换记录分桶并插入醒目的房间分隔
+        // 快照发现已处于另一个房间（如被换房/房间重建）：切换记录分桶并插入醒目的房间分隔
         if (this.client.room) {
             if (this.activeRoomKey !== roomId) this._activateRoomBucket(room, { announce: true, switched: true });
             else if ((room.name || '') !== this.activeRoomName) this._activateRoomBucket(room, { announce: false });
@@ -2213,19 +3220,22 @@ class AccountRuntime {
         }
         this.lastUsers = users;
 
-        // ---- 黑名单兜底：房主时把名单内仍在房间里的人封掉（仅在线模式执行） ----
-        if (this.mode === 'online') this.ai.enforceBanlist(room);
-
         // 首次进入房间 / 重新进房：直接把房间内已有消息载入聊天记录与面板（只记录，不触发 AI / 指令）
         if (this.needTalkBaseline) {
             this.needTalkBaseline = false;
             this._reconcilePresenceStates(room, users);
-            const loaded = this._loadRoomHistory(talks, room);
-            for (const t of talks) if (t && t.id) this.rememberTalkId(t.id);
-            if (loaded) {
-                this.ai.logLine(`📥 已进入房间，直接载入房间内已有消息 ${loaded} 条`);
+            if (!this._historyGateActive()) {
+                // 进房确认 GET 遇 520/429 时 _afterEnterRoom 拿不到 room，没建门控；快照恢复后在这里补建，
+                // 让本次恢复期间的历史/新消息落在新的 self-join 标记之前，而不是旧访问的时间段里。
+                this._beginRoomHistoryGate(room);
             } else {
-                this.ai.logLine(`👀 已建立消息基线（跳过 ${talks.length} 条已有事件，监听启动）`);
+                const loaded = this._loadRoomHistory(talks, room);
+                for (const t of talks) if (t && t.id) this.rememberTalkId(t.id);
+                if (loaded) {
+                    this.ai.logLine(`📥 已进入房间，直接载入房间内已有消息 ${loaded} 条`);
+                } else {
+                    this.ai.logLine(`👀 已建立消息基线（跳过 ${talks.length} 条已有事件，监听启动）`);
+                }
             }
         } else {
             // talk 事件（消息/私聊/管理操作等）
@@ -2266,15 +3276,6 @@ class AccountRuntime {
             }
         }
 
-        // 定时任务（定时播报独立于 AI 开关，bot 与聊天账号都执行；日结/日记提醒仅 bot；仅在线模式触发）
-        if (this.mode === 'online') {
-            this.ai.checkHourlyBroadcast();
-            if (this.type === 'bot') {
-                this.ai.checkDailySummary();
-                this.ai.checkMissingDiariesIfDue();
-            }
-        }
-
         // 房间/成员/NP 变化时推送状态
         const sig = JSON.stringify([
             room.name, room.total, room.limit, room.description || '', room.host && room.host.id,
@@ -2287,29 +3288,13 @@ class AccountRuntime {
             this.pushState();
         }
 
-        // NP 变化：校准同房间其它账号，再发轻量房间 np 事件（带新鲜度心跳）与账号列表。
-        const npNow = room.np || room.music || null;
-        const npSig = npSigOf(npNow);
-        const npRid = String(this.colorRoomId(room) || roomId || '');
-        const npChanged = npSig !== this.lastNpSig;
-        const npRoomChanged = !this._lastNpRoomId || this._lastNpRoomId !== npRid;
-        if (npChanged || npRoomChanged) {
-            this.lastNpSig = npSig;
-            this._lastNpRoomId = npRid;
-            this.npVersion = (Number(this.npVersion) || 0) + 1;
-            if (npChanged && npNow) this._recordNpHistory(npNow);
-            if (npChanged && this.manager && npRid) this.manager.syncRoomNp(npRid);
-        }
-        if (this.manager) {
-            // 真正换歌/换房时 force 立即推；否则管理器按 ROOM_NP_HEARTBEAT_MS 节流推送仅含新鲜度的轻量心跳。
-            try { this.manager.publishRoomNp(npRid, { force: npChanged || npRoomChanged }); } catch { /* 广播失败不影响轮询 */ }
-            if (npChanged || npRoomChanged) {
-                try { this.manager.accountsChanged(); } catch { /* 忽略 */ }
-            }
-        }
-
-        // 维持实时连接（长连接在线判定 + 消息实时推送）
+        // NP 观察与广播统一走一次入口；快照/事件之外的重复确认只延长新鲜度。
+        this._applyNpObservation(room.np || room.music || null, { source: reason });
+        // 维持实时连接（消息实时推送 + 断线重连），并标记本次快照确认了房间资格。
         this.ensureSocket(room);
+        this._markRoomConfirmed('snapshot');
+        // 欢迎语/房主设置只按“进房一次”读取；失败由自身有限退避计时器重试，不阻塞快照。
+        this._syncRoomWelcome(room).catch(() => { });
     }
 
     // ---------------- 登录 / 进房（在线与挂起共用） ----------------
@@ -2322,6 +3307,8 @@ class AccountRuntime {
             await this.client.login({ priority: () => this._loginPriority || 2 });
             this.pollState.loggedIn = true;
             this.loginBlockedUntil = 0;
+            this._roomProbeDone = false;
+            this._lastRoomCheckAt = 0;
             // 重登得到新会话，旧实时连接需要关闭
             if (this.socket.running) { this.socket.stop(); this.socketStartedRoomId = null; }
             this.lastStateSig = '';
@@ -2365,21 +3352,47 @@ class AccountRuntime {
         if (this._suppressAutoJoin) return false;   // 已通过 /leave 主动离房，等待手动进房或重启
         if (this._joinInFlight) return false;   // 手动/自动进房正在求解 PoW，不重复发起
         // 恢复会话后先问一下服务器：可能仍然在房间里（避免白白重新解进房 PoW）
-        if (this.client.sessionValid && this.client.jar.hasSession()
+        // 每个会话只做一次有效探测；结果为空且没有自动回房路径时直接待机，不再周期空转。
+        if (this.client.sessionValid && this.client.jar.hasSession() && !this._roomProbeDone
             && Date.now() - (this._lastRoomCheckAt || 0) > 30000) {
             this._lastRoomCheckAt = Date.now();
             try {
-                const st = await this.client.roomJSON(true, { keepRoomOnHtml: true });
+                // 探测与一次性快照共用瞬时故障有限退避；401/403 快速失败后按会话失效处理。
+                const st = typeof this.client._roomJSONRetry === 'function'
+                    ? await this.client._roomJSONRetry(true, {
+                        keepRoomOnHtml: true, timeoutMs: 12000, retryDelaysMs: ROOM_SNAPSHOT_RETRY_DELAYS_MS
+                    })
+                    : await this.client.roomJSON(true, { keepRoomOnHtml: true });
+                this._noteSnapshotSuccess();
                 if (st && st.room) {
+                    this._roomProbeDone = true;
                     this._afterEnterRoom();
                     this.pollState.loggedIn = true;
                     return true;
                 }
+                this._roomProbeDone = true;
+                if (!this._canAutoJoinNow()) {
+                    this._noteRoomAbsent('probe');
+                    return false;
+                }
             } catch (e) {
+                const authFail = !!(e && e.code === 'ROOM_HTTP' && /HTTP\s+(401|403)\b/.test(String(e.message || '')));
+                if (authFail) {
+                    this.client.sessionValid = false;
+                    this.ai.logLine(`🔐 房间探测会话失效：${String((e && e.message) || e).slice(0, 100)} —— 将重新登录`);
+                } else {
+                    this.ai.logLine(`⚠️ 房间探测失败：${String((e && e.message) || e).slice(0, 100)}`);
+                }
                 if (/ROOM_HTML/.test((e && e.code) || '')) {
                     this.roomHtmlFailures++;
                     if (this.roomHtmlFailures >= 3) this.client.sessionValid = false;
                 }
+                // 探测失败不能沿用“本轮会话已探测”门槛；否则下一次 5s 重试会跳过探测，
+                // 无目标房间的账号也不会再排重试。清掉门槛后由统一驱动退避重新探测。
+                this._roomProbeDone = false;
+                this._lastRoomCheckAt = 0;
+                this._scheduleDriveRetry('房间探测', undefined);
+                return false;
             }
         }
         const roomCfg = this.cfg.room || {};
@@ -2414,76 +3427,8 @@ class AccountRuntime {
         return false;
     }
 
-    // ---------------- 在线 / 半静默的一步（半静默只记录不触发 AI） ----------------
+    // ---------------- 在线 / 半静默判定 ----------------
     _isActive() { return this.mode === 'online' || this.mode === 'half'; }
-
-    async _onlineStep() {
-        if (!this._isActive()) return;
-        // 1) 确保登录
-        if (!this.client.profile || !this.client.sessionValid) {
-            const ok = await this._ensureLoggedIn();
-            if (!ok) return;
-        }
-        if (!this._isActive()) return;
-        // 2) 确保在房间
-        if (!this.client.currentRoom) {
-            await this._ensureInRoom();
-        }
-        if (!this._isActive()) return;
-        // 通过 /leave 主动离房后保持待在大厅，不做无意义且可能触发 520 的房间轮询
-        if (this._suppressAutoJoin && !this.client.currentRoom) return;
-        // 3) 轮询一次
-        await this.pollOnce();
-    }
-
-    _handleLoopError(e) {
-        this.pollState.failCount++;
-        this.pollState.lastError = e && e.message ? e.message : String(e);
-        if (/ROOM_HTML|LOUNGE_HTML/.test((e && e.code) || '')) {
-            this.roomHtmlFailures++;
-            if (this.roomHtmlFailures < 3) {
-                // 单次 HTML 错误页不代表会话失效；连续 3 次仍异常才重登。
-                this.ai.logLine(`⚠️ ${e.message}（第 ${this.roomHtmlFailures}/3 次，保留会话继续监听）`);
-            } else {
-                this.roomHtmlFailures = 0;
-                this.client.sessionValid = false;
-                this.client.room = null;
-                this._lastNpRoomId = '';
-                this.needTalkBaseline = true;
-                this.lastUsers = null;
-                this.presence.clear();
-                this.ai.logLine(`⚠️ ${e.message} —— 连续 3 次异常，将自动重新登录并回到房间`);
-            }
-        } else if (/ROOM_HTTP|LOUNGE_HTTP/.test((e && e.code) || '') && /HTTP\s+(401|403)\b/.test((e && e.message) || '')) {
-            // 登录会话过期/失效：DRRR 直接返回 401；以前只记为轮询失败不会重登，账号会一直 401（大厅也读不了）
-            this.client.sessionValid = false;
-            this.client.room = null;
-            this._lastNpRoomId = '';
-            this.needTalkBaseline = true;
-            this.lastUsers = null;
-            this.presence.clear();
-            this.roomHtmlFailures = 0;
-            this.ai.logLine(`🔐 ${e.message} —— 登录会话已失效，将自动重新登录`);
-        } else if (this.pollState.failCount === 1 || this.pollState.failCount % 15 === 0) {
-            this.ai.logLine(`⚠️ 轮询失败(${this.pollState.failCount})：${this.pollState.lastError}`);
-        }
-        this.pollState.status = 'red';
-    }
-
-    async _runLoop() {
-        while (!this.stopped) {
-            if (this.mode === 'offline' || this.mode === 'full') {
-                await this._sleep(1000);
-                continue;
-            }
-            // online / half 都保持登录、在房、轮询与实时连接；半静默在 handleTalk 内只记录不触发 AI
-            try { await this._onlineStep(); }
-            catch (e) { this._handleLoopError(e); }
-            if (this.mode !== 'online' && this.mode !== 'half') continue;
-            const backoff = Math.min(4, Math.max(1, this.pollState.failCount));
-            await this._sleep((this.pollState.pollIntervalMs || 5000) * backoff);
-        }
-    }
 
     /** 历史消息发送者没有颜色时，按头像主色补分配（持久化到 colors.json，重进/重启一致） */
     _mapLogEntry(l, idx, roomId) {
@@ -2610,7 +3555,7 @@ class AccountRuntime {
 
     /**
      * 查看器格式导出：JSON，含头像颜色 / 名字 / Tripcode / 设备 / 时间 / 消息类型 / 私聊 / 轻言轻语 / 系统事件
-     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由临时聊天记录查看器（temp-log-viewer.js）直接导入
+     * 结构与 data/accounts/<id>/chatlogs/room-*.json 兼容并补充 from.color，可由聊天记录查看器（temp-log-viewer.js）直接导入
      */
     exportRich(roomKey = '') {
         const bucket = this._resolveHistoryBucket(roomKey);
@@ -2686,6 +3631,7 @@ class AccountRuntime {
         const aiCfg = this.cfg.ai || {};
         const roomId = room ? this.roomKey(room) : '';
         const realRoomId = room ? this.exactRoomId(room) : '';
+        const selfIsHost = !!(room && room.host && this.client.profile && room.host.id === this.client.profile.id);
         const colors = roomId ? this.colorBook.roomColors(roomId) : { byId: {}, byName: {} };
         const profile = this.client.profile ? {
             ...this.client.profile,
@@ -2717,11 +3663,11 @@ class AccountRuntime {
                 ...a,
                 provider: { ...(a.provider || {}), apiKey: maskKey(a.provider && a.provider.apiKey) }
             })),
-            masterTripcode: aiCfg.masterTripcode || '',
             nicknames: Array.isArray(aiCfg.nicknames) ? aiCfg.nicknames.slice() : [],
             trigger: aiCfg.trigger || {},
             mentionOnly: aiCfg.mentionOnly === true,
             replyOnly: aiCfg.replyOnly === true,
+            musicAuthOnly: aiCfg.musicAuthOnly === true,
             cooldownSec: Number(aiCfg.cooldownSec) || 0,
             globalCooldownSec: Number(aiCfg.globalCooldownSec) || 0,
             contextMessages: Number(aiCfg.contextMessages ?? 10),
@@ -2733,6 +3679,7 @@ class AccountRuntime {
             hourlyIntervalMin: aiCfg.hourlyIntervalMin || 30,
             hourlyMode: aiCfg.hourlyMode || 'fixed',
             hourlyJitterMin: Number(aiCfg.hourlyJitterMin ?? 2),
+            hourlyStyle: normalizeHourlyStyle(aiCfg.hourlyStyle, aiCfg.meMode !== false ? 'quiet' : 'normal'),
             hourlyMessages: Array.isArray(aiCfg.hourlyMessages) ? aiCfg.hourlyMessages.slice() : [],
             interjectChance: aiCfg.interjectChance,
             interjectAdaptive: aiCfg.interjectAdaptive !== false,
@@ -2744,7 +3691,6 @@ class AccountRuntime {
             commandAliases: BotCommands.sanitizeCommandAliases(aiCfg.commandAliases),
             commandReplies: BotCommands.sanitizeCommandReplies(aiCfg.commandReplies),
             commandFailureReplies: BotCommands.sanitizeCommandFailureReplies(aiCfg.commandFailureReplies),
-            commandWhitelist: BotCommands.sanitizeCommandWhitelist(aiCfg.commandWhitelist),
             customEvents: BotEvents.sanitizeCustomEvents(aiCfg.customEvents)
         } : {
             type: 'chat',
@@ -2754,12 +3700,12 @@ class AccountRuntime {
             composeMode: normalizeComposeMode(aiCfg.composeMode, aiCfg.meMode === true),
             apiKey: '',
             model: '',
-            masterTripcode: '',
             nicknames: [],
             toggles: { hourly: !!(aiCfg.toggles && aiCfg.toggles.hourly) },
             hourlyIntervalMin: aiCfg.hourlyIntervalMin || 30,
             hourlyMode: aiCfg.hourlyMode || 'fixed',
             hourlyJitterMin: Number(aiCfg.hourlyJitterMin ?? 2),
+            hourlyStyle: normalizeHourlyStyle(aiCfg.hourlyStyle, aiCfg.meMode === true ? 'quiet' : 'normal'),
             hourlyMessages: Array.isArray(aiCfg.hourlyMessages) ? aiCfg.hourlyMessages.slice() : [],
             prompts: {},
             bannedWords: '',
@@ -2781,12 +3727,16 @@ class AccountRuntime {
                 realId: realRoomId,
                 name: room.name,
                 description: room.description || '',
+                welcomeMessage: typeof this.client.roomWelcomeMessage === 'string' ? this.client.roomWelcomeMessage : '',
+                welcomeLoaded: !!this.client.roomWelcomeLoaded,
+                forbiddenKeyword: selfIsHost && typeof this.client.roomForbiddenKeyword === 'string' ? this.client.roomForbiddenKeyword : '',
+                forbiddenKeywordLoaded: !!(selfIsHost && this.client.roomForbiddenKeywordLoaded),
                 host,
                 total: room.total,
                 limit: room.limit,
                 np: room.np || room.music || null,
                 users,
-                selfIsHost: !!(room.host && this.client.profile && room.host.id === this.client.profile.id),
+                selfIsHost,
                 // DRRR 原版房间设置（房主面板同步显示）
                 djMode: !!(room.djMode ?? room.dj_mode),
                 knockLimited: !!(room.knockLimited ?? room.knock_limit ?? room.knockLimit),
@@ -2799,9 +3749,15 @@ class AccountRuntime {
                 directMode: this.music ? this.music.cfg.directMode !== false : true,
                 fmRoam: this.music ? this.music.cfg.fmRoam === true : false,
                 fm: this.music ? this.music.fmStatus : { enabled: false, seed: null, played: 0 },
+                provider: this.musicProvider
+                    ? this.musicProvider.publicStatus()
+                    : { neteaseLoggedIn: false, qqLoggedIn: false },
                 np: (room && (room.np || room.music)) || null,
                 npObservedAt: Number(this.npObservedAt) || 0,
                 npVersion: Number(this.npVersion) || 0,
+                queue: this.music && typeof this.music.queueStatus === 'function'
+                    ? this.music.queueStatus()
+                    : { items: [], count: 0, serverCount: null, unknownCount: 0, updatedAt: 0 },
                 favorites: this.musicFavorites.slice(0, 100),
                 history: this.musicHistory.slice(0, 100)
             },
@@ -2822,7 +3778,7 @@ class AccountRuntime {
                 autoRejoin: (this.cfg.room || {}).autoRejoin !== false
             },
             banlist: this.ai.banlist ? this.ai.banlist.snapshot() : { names: [], ids: [], lines: [], count: 0 },
-            whitelist: Array.isArray(this.cfg.whitelist) ? this.cfg.whitelist : [],
+            members: Members.sanitizeMembers(this.cfg.members),
             memory: {
                 historyLen: ((this.ai._mem && this.ai._mem.history) || []).length,
                 summaryLen: ((this.ai._mem && this.ai._mem.summary) || '').length,
@@ -2838,13 +3794,38 @@ class AccountRuntime {
                 accountId: this.id
             },
             client: {
-                pollIntervalMs: Number(rootClient.pollIntervalMs) || 2000,
+                pollIntervalMs: normalizePollIntervalMs(this.pollState.pollIntervalMs),
+                proxy: publicProxyView(rootClient.proxy),
                 panelPort: Number(rootClient.panelPort) || 5151,
                 panelHost: rootClient.panelHost || '127.0.0.1',
                 syncListen: rootClient.syncListen !== false,
                 soundEffects: rootClient.soundEffects !== false,
                 muteKnockSound: rootClient.muteKnockSound === true,
-                chatQuote: rootClient.chatQuote !== false
+                chatQuote: rootClient.chatQuote !== false,
+                useDenparaAvatar: rootClient.useDenparaAvatar === true,
+                // 图床配置（全局）：给配置页回填表单用；只有本机面板可见。
+                // 请求头值不下发，只给键名（HttpOnly 类凭据原则）；地址本身是公开的专用接口。
+                imageHost: (() => {
+                    const raw = (rootClient.imageHost && typeof rootClient.imageHost === 'object') ? rootClient.imageHost : null;
+                    if (!raw) return undefined;
+                    const pub = imageHostPublicView(raw);
+                    return {
+                        enabled: pub.enabled,
+                        type: pub.type,
+                        uploadOnPaste: pub.uploadOnPaste,
+                        maxBytes: pub.maxBytes,
+                        custom: {
+                            url: pub.url,
+                            method: pub.method,
+                            fileField: pub.fileField,
+                            extraFields: pub.extraFields,
+                            headers: Object.fromEntries(pub.headerKeys.map(k => [k, ''])),
+                            respUrlPath: pub.respUrlPath,
+                            allowPrivate: pub.allowPrivate
+                        },
+                        urlTemplate: { value: pub.urlTemplate || '', format: '', field: 'format' }
+                    };
+                })()
             },
             historyCount: (this.ai.chatLogs || []).length,
             background: normalizeBackground(this.cfg.background),
@@ -2859,6 +3840,21 @@ class AccountRuntime {
 // ============================================================================
 // AccountManager
 // ============================================================================
+/**
+ * 识别旧版/1.2.6ppap 首次启动时自动塞入的空白占位聊天账号。
+ * 只有「唯一账号 + acc- id + chat + 空 label/名字/Tripcode」才视为自动占位，
+ * 用户真正创建或修改过的聊天账号不会被清理。
+ */
+function isPristineDefaultChatPlaceholder(acc) {
+    if (!acc || typeof acc !== 'object' || acc.type !== 'chat') return false;
+    if (!/^acc-/.test(String(acc.id || ''))) return false;
+    const label = String(acc.label || '').trim();
+    if (label && label !== '聊天账号') return false;
+    const a = acc.account && typeof acc.account === 'object' ? acc.account : {};
+    if (String(a.name || '').trim() || String(a.tripcode || '').trim()) return false;
+    return true;
+}
+
 class AccountManager {
     /**
      * @param {{rootDir?:string, dataDir?:string}} [opts]
@@ -2873,7 +3869,7 @@ class AccountManager {
         this.musicShares = new Map();   // 跨账号点歌分享信息（用于补全歌名/歌手）
         this.panel = null;
         this._roomNpPublished = new Map(); // 房间级轻量 np 广播节流：roomId -> { sig, at }
-        this._npRefreshTimers = new Map(); // 房间级实时音乐刷新合并：roomId -> timer
+        this._npHeartbeatTimer = null;     // 本地 np 新鲜度心跳（纯内存，不访问 DRRR）
         this._loaded = false;
     }
 
@@ -2886,15 +3882,19 @@ class AccountManager {
         const raw = loadJSONFile(this.configFile, null);
         if (raw && Array.isArray(raw.accounts)) {
             this.config = this._normalizeRoot(raw);
+            // 全新安装/旧版 1.2.6ppap 的自动占位账号不能挡住首次登录页：
+            // 只有一个空白占位 chat 账号时清空，让前端进入首次登录页。
+            if (this.config.accounts.length === 1 && isPristineDefaultChatPlaceholder(this.config.accounts[0])) {
+                this.config.accounts = [];
+            }
             // 规范化可能迁移了旧字段（如仅回复名单合并、旧版单条播报提示词迁移），立即写回
             this.saveConfig();
         } else if (raw && (raw.account || raw.ai || raw.room)) {
             this.config = this._migrateLegacy(raw);
         } else {
             this.config = defaultRootConfig();
-            // 全新安装：先给一个默认 bot 账号，方便面板填写
-            const acc = defaultBotAccount(makeId('acc'));
-            this.config.accounts.push(acc);
+            // 全新安装不预置空白账号：保持 accounts 为空，面板首次打开进入登录页，
+            // 由用户输入名字/TC 创建第一个聊天账号（addAccount/POST /api/accounts 缺省仍为 chat）。
             this.saveConfig();
         }
         this._loaded = true;
@@ -2904,6 +3904,12 @@ class AccountManager {
     _normalizeRoot(raw) {
         const root = deepMerge(defaultRootConfig(), raw);
         root.version = 2;
+        // 旧版默认 pollIntervalMs=2000 实际会被运行时钳到 5000ms；升级后统一迁到新默认 12 秒。
+        // 用户通过隐藏设置显式选择的 5000/10000/... 不会被改动。
+        if (raw.client && Number(raw.client.pollIntervalMs) === 2000) root.client.pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
+        root.client.pollIntervalMs = normalizePollIntervalMs(root.client.pollIntervalMs);
+        root.client.proxy = normalizeProxyConfig(root.client.proxy);
+        root.client.useDenparaAvatar = root.client.useDenparaAvatar === true;
         root.accounts = (Array.isArray(root.accounts) ? root.accounts : [])
             .filter(a => a && typeof a === 'object')
             .map(a => {
@@ -2922,6 +3928,10 @@ class AccountManager {
     _migrateLegacy(raw) {
         const root = defaultRootConfig();
         root.client = deepMerge(root.client, raw.client || {});
+        if (Number(root.client.pollIntervalMs) === 2000) root.client.pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
+        root.client.pollIntervalMs = normalizePollIntervalMs(root.client.pollIntervalMs);
+        root.client.proxy = normalizeProxyConfig(root.client.proxy);
+        root.client.useDenparaAvatar = root.client.useDenparaAvatar === true;
         const id = 'main';
         const acc = normalizeAccountConfig({
             id,
@@ -2973,7 +3983,7 @@ class AccountManager {
 
     /**
      * 某个账号确认了房名/简介/人数等变化后：立即更新本账号及同一房间的所有其他本地账号并推送 state。
-     * （以前只有下一轮 ≥5 秒轮询/各自 socket 事件才更新，造成“同步很慢”）。
+     * （以前只有下一轮 ≥5 秒快照/各自 socket 事件才更新，造成“同步很慢”）。
      * @param {AccountRuntime} source
      * @param {object} patch {name?,description?,limit?,djMode?,knockLimit?,host?}
      * @param {{skipSource?:boolean}} [opts] 由事件进入时源账号已自行应用，只需通知同房间其他账号
@@ -3087,24 +4097,44 @@ class AccountManager {
         return { ok: true, soundEffects: cfg.soundEffects, accounts: this.listAccounts() };
     }
 
-    /**
-     * 实时音乐事件后的即时刷新：同一房间 300ms 内只唤醒一个可用账号，避免多个本地账号重复请求房间快照。
-     * 只负责提前唤醒既有主循环；pollOnce 的限速/错误/会话处理保持原样，正常轮询仍是兜底。
-     */
-    requestRoomNpRefresh(roomId, preferredAccountId) {
-        const rid = String(roomId || '');
-        if (!rid || this._npRefreshTimers.has(rid)) return !!rid;
-        const timer = setTimeout(() => {
-            this._npRefreshTimers.delete(rid);
-            const usable = rt => !!(rt && !rt.stopped && (rt.mode === 'online' || rt.mode === 'half') &&
-                rt.client && rt.client.room && String(rt.colorRoomId(rt.client.room) || '') === rid);
-            let chosen = this.runtimes.get(String(preferredAccountId || ''));
-            if (!usable(chosen)) chosen = Array.from(this.runtimes.values()).find(usable) || null;
-            if (chosen) chosen.requestNpRefreshSoon(0);
-        }, NP_EVENT_REFRESH_DELAY_MS);
-        if (timer && typeof timer.unref === 'function') timer.unref();
-        this._npRefreshTimers.set(rid, timer);
-        return true;
+    /** 兼容保留：保存并同步旧 pollIntervalMs 字段；不再驱动任何周期房间请求 */
+    applyPollInterval(ms) {
+        const next = normalizePollIntervalMs(ms);
+        if (!this.config.client || typeof this.config.client !== 'object') this.config.client = {};
+        this.config.client.pollIntervalMs = next;
+        for (const rt of this.runtimes.values()) {
+            if (!rt || typeof rt.setPollIntervalMs !== 'function') continue;
+            rt.setPollIntervalMs(next);
+        }
+        return next;
+    }
+
+    /** 启动本地 np 新鲜度心跳；幂等，不访问 DRRR 房间接口 */
+    startNpHeartbeat() {
+        if (this._npHeartbeatTimer) return;
+        this._npHeartbeatTimer = setInterval(() => {
+            try { this._npHeartbeatTick(); } catch { /* 本地广播失败不影响连接 */ }
+        }, NP_LOCAL_HEARTBEAT_MS);
+        if (this._npHeartbeatTimer && typeof this._npHeartbeatTimer.unref === 'function') this._npHeartbeatTimer.unref();
+    }
+
+    stopNpHeartbeat() {
+        if (this._npHeartbeatTimer) { clearInterval(this._npHeartbeatTimer); this._npHeartbeatTimer = null; }
+    }
+
+    _npHeartbeatTick() {
+        const now = Date.now();
+        const rooms = new Set();
+        for (const rt of this.runtimes.values()) {
+            if (!rt || rt.stopped || typeof rt._refreshLocalNpFreshness !== 'function') continue;
+            const fresh = rt._refreshLocalNpFreshness(now);
+            if (!fresh || !rt.client || !rt.client.room) continue;
+            const rid = String(rt.colorRoomId(rt.client.room) || '');
+            if (rid) rooms.add(rid);
+        }
+        for (const rid of rooms) {
+            try { this.publishRoomNp(rid); } catch { /* 忽略单个房间失败 */ }
+        }
     }
 
     /**
@@ -3145,7 +4175,7 @@ class AccountManager {
         return payload;
     }
 
-    /** 同房间多账号 np 校准：同房各账号轮询时间不同会短暂出现新旧歌曲不一致，
+    /** 同房间多账号 np 校准：同房各账号观察时间不同会短暂出现新旧歌曲不一致，
      *  这里取时间戳最新的 np 记录同步给同房间其它账号，保证状态与同步听都是同一首 */
     syncRoomNp(roomId) {
         const rid = String(roomId || '');
@@ -3194,6 +4224,8 @@ class AccountManager {
             id: song.id != null ? String(song.id) : '',
             name,
             artist: String(song.artist || '').trim(),
+            source: String(song.source || '').trim(),
+            shareURL: String(song.shareURL || '').trim(),
             at: now
         };
         this.musicShares.set(String(roomId) + '|n|' + norm, rec);
@@ -3245,9 +4277,9 @@ class AccountManager {
         for (const rt of this.runtimes.values()) rt.start();
     }
 
-    /** 添加账号（type: bot | chat） */
+    /** 添加账号（type: bot | chat，缺省为 chat） */
     addAccount(data = {}) {
-        const type = data.type === 'chat' ? 'chat' : 'bot';
+        const type = data.type === 'bot' ? 'bot' : 'chat';
         const defaults = type === 'chat' ? defaultChatAccount('') : defaultBotAccount('');
         const id = data.id && !this.getAccountConfig(String(data.id)) ? String(data.id) : makeId(type === 'chat' ? 'chat' : 'acc');
         const merged = deepMerge(defaults, {
@@ -3255,6 +4287,7 @@ class AccountManager {
             type,
             label: data.label || data.name || '',
             account: data.account || {},
+            avatarPalette: data.avatarPalette || (data.account && data.account.avatarPalette) || '',
             room: data.room || {},
             ai: data.ai || {},
             music: data.music || {}
@@ -3298,8 +4331,8 @@ class AccountManager {
         for (const rt of this.runtimes.values()) {
             try { rt.stop(); } catch { }
         }
-        for (const timer of this._npRefreshTimers.values()) { try { clearTimeout(timer); } catch { /* 忽略 */ } }
-        this._npRefreshTimers.clear();
+        this.stopNpHeartbeat();
+        this._roomNpPublished.clear();
     }
 }
 

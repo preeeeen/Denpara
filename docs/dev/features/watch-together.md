@@ -11,8 +11,11 @@
 | 要改什么 | 先读小卡 | 主源码与入口 |
 |---|---|---|
 | 同步房间、成员/房主、控制权、聊天、SSE、限流/配额、快照、独立进程 CLI | [`watch-sync-server.md`](watch-sync-server.md) | `src/watch-sync-server.js`；`WatchSyncServer` |
-| 面板同源 `/api/watch/*`、本地配置 `data/watch.json`、代码层锁定模式、同步服务反代、媒体代理防 SSRF、B 站解析、弹幕抓取 | [`watch-bridge.md`](watch-bridge.md) | `src/watch.js`；`WatchBridge`；由 `PanelServer` 构造 |
-| 悬浮窗 UI/点播/拖动、房间锁、自动或手动跟随房主、断线保留本地播放、播放器控制、成员/转让、弹幕 Canvas、音乐避让 | [`watch-frontend.md`](watch-frontend.md) | `src/public/watch-together.js`、`src/public/watch-together.css`；`window.WatchTogether` |
+| 面板同源 `/api/watch/*`、本地配置 `data/watch.json`、代码层锁定模式、同步服务反代、媒体代理防 SSRF、B 站解析、弹幕抓取、搜索源代理 | [`watch-bridge.md`](watch-bridge.md) | `src/watch.js`；`WatchBridge`；`src/watch-search-sources.js`；由 `PanelServer` 构造 |
+| 一起看前端核心：模块边界、房间绑定/锁、成员与转让、音乐避让、代码地图 | [`watch-frontend.md`](watch-frontend.md) | `src/public/watch-together.js`、`src/public/watch-together.css`；`window.WatchTogether` |
+| 悬浮框布局、窗口调整/分离、拖动缩放、小电视亮灯、点播入口 | [`watch-ui.md`](watch-ui.md) | 同上；`#watchMask`、`#wtSide`、`#btnWatch` 等 |
+| 播放同步：权威时间线、自动/手动同步、断线保留、等待开播、预加载、片尾/自动连播、MSE 主路径与降级 | [`watch-playback-sync.md`](watch-playback-sync.md) | `watch-together.js`、`watch-mse.js` |
+| 搜索页签、播放列表、本地收藏、弹幕 | [`watch-search-playlist.md`](watch-search-playlist.md) | `watch-together.js`、`watch-search-sources.js` |
 | B 站 DASH 的 sidx 解析、同一 `<video>` 的 MSE 双 SourceBuffer 缓冲、Range 主备切换、seek/旧缓存回收、失败回退 | [`watch-mse.md`](watch-mse.md) | `src/public/watch-mse.js`；`window.WatchMse` / `module.exports` |
 | 完整协议表、每个 UI 细节、历史方案与逐项测试记录 | [`watch-together-reference.md`](watch-together-reference.md) | 详细参考（非日常入口）；与当前实现不一致时以源码及上面模块小卡为准 |
 

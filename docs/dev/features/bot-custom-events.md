@@ -2,7 +2,7 @@
 
 ## 定位与边界
 - 用「事件 → 条件（发送者正则 / 内容正则）→ 动作」的声明式规则，满足条件就自动执行；**不是浪打/浪语脚本执行器**，没有 `eval`/`call`/动态 `require`/用户任意 JS。
-- 纯 Bot 功能，放在 Bot 配置「自定义事件」区块，不走 AI 模型、与 `ai.enabled`/`autoSend`/AI 自动回复开关无关；独立于原版保护白名单、Bot 指令白名单、安保与欢迎/送别逻辑。属于 Bot 预设，**不进 AI 预设**。
+- 纯 Bot 功能，放在 Bot 配置「自定义事件」区块，不走 AI 模型、与 `ai.enabled`/`autoSend`/AI 自动回复开关无关；独立于成员权限（主人/保护/点歌/AI 回复）、安保与欢迎/送别逻辑。属于 Bot 预设，**不进 AI 预设**。
 - 唯一规则定义/校验/匹配/模板渲染来源：`src/public/bot-events.js`（UMD 无依赖；浏览器 `window.BotEvents`，Node `require('./public/bot-events.js')`）；`index.html` 在 `bot-commands.js` 之后、`app.js` 之前加载。真正执行在 `src/ai.js`。
 
 ## 持久化字段
@@ -64,26 +64,26 @@
 | `say` | 公聊发言 | text | `await this.sendAsBot(out)`：普通公开消息，遵守 `ai.meMode` 与原有记录/面板；由 sendAsBot 处理长度/原生格式等原有语义 |
 | `me` | /me 小字通知 | text | `await this.sendMeAsBot(out)` |
 | `dm` | 私聊发送者 | text | 需 `talk.from.id`，缺 id 记日志跳过；`await this.sendAsBot(out,{to:from.id,toName:from.name})`（仅发给发送者，同时记录到面板；不额外强制 quiet，沿用 sendAsBot 的 ai.meMode 规则） |
-| `room-name` | 修改房名 | text | `await this.client.updateRoom({name:out})`，成功后 `requestStateRefresh` |
-| `room-desc` | 修改房间简介 | text | `await this.client.updateRoom({description:out})`，成功后 `requestStateRefresh` |
-| `room-limit` | 修改人数上限 | text | 渲染后必须为 `2..50` 整数（否则日志跳过）；`await this.client.updateRoom({limit:n})`，成功后 `requestStateRefresh` |
-| `kick` | 踢出成员 | target | 解析目标名/ID；`await this.client.kick(target)` |
-| `ban` | 封禁成员 | target | 解析目标；若能在 `client.room.users` 按 id/名字找到目标且 `this.isWhitelisted(targetUser)`，跳过并记日志（不绕过保护白名单）；否则 `await this.client.ban(target)` |
-| `unban` | 解封成员 | target | `await this.client.unban(target)` |
-| `handover` | 转让房主 | target | `await this.client.handover(target)` |
+| `room-name` | 修改房名 | text | `await this.roomActions.updateRoom({name:out},{source:'event'})`（见 [`room-actions.md`](room-actions.md)）；失败记日志并跳过 |
+| `room-desc` | 修改房间简介 | text | `await this.roomActions.updateRoom({description:out},{source:'event'})` |
+| `room-limit` | 修改人数上限 | text | 渲染后先检查 `2..50` 整数（否则日志跳过）；`await this.roomActions.updateRoom({limit:n},{source:'event'})` |
+| `kick` | 踢出成员 | target | `await this.roomActions.kickMember(target,{source:'event'})`；白名单/管理员/自己保护与身份解析在执行层 |
+| `ban` | 封禁成员 | target | `await this.roomActions.banRoomMember(target,{source:'event'})`；白名单/管理员/自己保护、冷却与身份解析在执行层，不写本地黑名单 |
+| `unban` | 解封成员 | target | `await this.roomActions.unbanRoomMember(target,{source:'event'})`（解析 id+name 后调 `unbanUser`） |
+| `handover` | 转让房主 | target | `await this.roomActions.transferHost(target,{source:'event'})` |
 
 - 仅支持以上声明式安全子集；无任意函数/字符串脚本执行，不做音乐队列/狼人杀/DJ 等动作。
-- 所有动作经现有 `sendAsBot`/`sendMeAsBot`/`DrrrClient` 方法，复用发送限流/幂等、房间自动同步（updateRoom/handover 完成后本地即时同步）与记录逻辑，不直接拼 HTTP 请求。
+- `say/me/dm` 经现有 `sendAsBot`/`sendMeAsBot`；房间/管理动作经 `RoomActions`（内部再调 `DrrrClient`），复用发送限流/幂等、房间自动同步（updateRoom/handover 完成后本地即时同步）与记录逻辑，不直接拼 HTTP 请求。
 - 日志只写简短动作/规则摘要，不打印 token，不把整段私聊正文写入 AI 日志（错误信息最多截短）。
 
 ## 运行引擎与生命周期（`AIBrain`）
 - `_runCustomEvents(talk, eventKey, room)`：总 `customEvents.enabled===true` 且有规则才继续；构建 sender/target/text/room/captures 上下文；**按存储顺序遍历所有规则，不是首个即停**；仅运行 `rule.enabled===true` 且匹配的；单规则匹配/渲染/动作异常 try/catch + `logLine('⚠️ 自定义事件…')`，继续其它规则，不向 `handleTalk` 抛出。
 - `handleTalk` 接入点：完成接收记录、`opts.recordOnly` 提前返回、系统/me 校验之后，在主人指令/音乐/安保/AI 处理之前。`opts.history` 的调用也跳过事件；因此历史重放/`recordOnly`/half 静默模式**不会触发**（含自身系统事件 `recordOnly+history` 记录路径）。即使 `ai.enabled=false`、`autoSend=false`、守卫/欢迎关闭，事件仍按自己总开关执行；bot 自己发言由 `isSelf` 提前 return/`eventKeyForTalk` 排除，不会触发自身规则。事件执行不替代后续正常指令/音乐/AI 流程（除非动作本身引发其它独立行为），动作失败不影响后续模块处理。
-- 指令白名单不筛选事件规则；保护白名单只在 `ban` 动作前做豁免检查，不阻止其它事件动作。
+- 事件规则不受点歌/指令权限筛选；成员保护（`protect`/`master`）只在踢/封动作前由 `RoomActions` 做豁免检查（管理员/自己同理），不阻止其它事件动作；事件来源为 `source:'event'`，不享受面板手动踢出（`source:'ui'`）的白名单覆盖。
 - 防循环：执行可能由服务器回传同类事件的动作用 `this._customEventMutedUntil` 做事件级短期抑制（约 4 秒）：`kick→kick`、`ban→ban`、`unban→unban`、`handover→new-host`、`updateRoom→new-description/room-profile`。执行前设置、`_runCustomEvents` 开头检查当前 eventKey 在抑制期内则直接跳过（只抑制自定义事件，不影响聊天记录、其他模块）。`say/me/dm` 输出自身消息由 `isSelf` 跳过，无需额外抑制。
 
 ## 面板 UI（bot「Bot 配置」）
-- `buildBotConfigSection` 在指令白名单之后、Bot 预设之前输出 `data-bot-section="custom-events"`，内部由 `buildCustomEventsFields(st)` 生成；仅 bot 显示。`buildCustomEventRuleHtml(rule)` 生成单条规则。
+- `buildBotConfigSection` 在自定义触发词之后、Bot 预设之前输出 `data-bot-section="custom-events"`，内部由 `buildCustomEventsFields(st)` 生成；仅 bot 显示。`buildCustomEventRuleHtml(rule)` 生成单条规则。
 - 总开关 `#cfg-bot-events-enabled`；规则容器 `#botEventRules`；`renderCustomEventRules(rules)` 生成每条默认收起的 `<details class="bot-event-rule" data-bot-event-row data-event-id="<id>">`，summary 显示名称（空则未命名规则）/事件/动作/启停状态，展开编辑区字段 `data-bot-event-field="enabled|name|event|userPattern|contentPattern|action|text|target"`、删除按钮 `data-bot-event-delete`；值全部 `esc()` 转义。`window.BotEvents.EVENTS/ACTIONS` 驱动 select 选项与 label/placeholder。
 - 文本模板 `text` 仅动作 `needsText` 显示（否则隐藏），目标模板 `target` 仅 `needsTarget` 显示；动作 select 改变时由 `bindCustomEvents` 委托更新显示并更新 label/placeholder。
 - `#btnAddBotEventRule` 生成唯一 `evt-...` ID，默认 `{name:'',enabled:true,event:'message',userPattern:'',contentPattern:'',action:'say',text:'',target:'{user}'}` 插入并展开；删除按钮移除该行。`bindCustomEvents()` 只在打开 bot 配置时调用，委托 reset 后重渲染仍有效。

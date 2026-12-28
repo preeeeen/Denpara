@@ -59,4 +59,5 @@ test('...', () => { ... });
 ## 7. 结束检查
 
 - 不留临时目录/端口/进程，不修改真实 `config.json`、`data/`、`session.json`。
-- 改过的文档/符号索引/CHANGELOG 已同步。
+- 改过的文档/符号索引/CHANGELOG（当前节）已更新；跑 `node docs/dev/tools/check-docs.js` 与 `node docs/dev/tools/refresh-symbol-map.js --root . --check`。
+- 工作区镜像有变动时用 `node docs/dev/tools/sync-docs.js --to <工作区文档目录>` 同步（`--check` 验证一致）。

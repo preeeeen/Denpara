@@ -17,6 +17,7 @@
     var KEEP_BEHIND_SEC = 20;
     var SEEK_DEBOUNCE_MS = 80;
     var OPEN_TIMEOUT_MS = 15000;
+    var END_STREAM_FAIL_MAX = 20;
 
     function abortError(message) {
         var e = new Error(message || '操作已取消');
@@ -198,6 +199,16 @@
         });
     }
 
+    /** 取 SourceBuffer 实际已缓冲区间末尾；用于把 MediaSource.duration 对齐到真实末尾。 */
+    function bufferedEndOf(sb) {
+        if (!sb) return 0;
+        var b;
+        try { b = sb.buffered; } catch (e) { return 0; }
+        if (!b || !b.length) return 0;
+        var end = Number(b.end(b.length - 1));
+        return isFinite(end) && end > 0 ? end : 0;
+    }
+
     function DashMsePlayer(opts) {
         opts = opts || {};
         if (!opts.video) throw new Error('缺少 video 元素');
@@ -219,6 +230,8 @@
         this._initialized = false;
         this._timer = null;
         this._seekTimer = null;
+        this._streamEnded = false;
+        this._endAttempts = 0;
         this._evicting = false;
         this.mediaSource = null;
         this.objectUrl = '';
@@ -362,6 +375,9 @@
 
     DashMsePlayer.prototype._evictOld = async function () {
         if (this._evicting) return;
+        // remove() 在 MediaSource 已 ended 时会把它重新打开（sourceopen），使之前的 endOfStream 失效。
+        // 收尾后不再回收旧缓存；需要回看时由 seek 触发 _resetTracks 重新 append 打开 MediaSource。
+        if (this._streamEnded || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
         var cur = Number(this.video.currentTime) || 0;
         if (!(cur > this.keepBehindSec + 5)) return;
         var tracks = [this.videoTrack, this.audioTrack];
@@ -404,6 +420,8 @@
 
     /** 把两条轨的下一分片指针移到目标时间；已缓冲的分片自动跳过，中止旧的预取。 */
     DashMsePlayer.prototype._resetTracks = function (time) {
+        this._streamEnded = false;
+        this._endAttempts = 0;
         var tracks = [this.videoTrack, this.audioTrack];
         var t = Math.max(0, Number(time) || 0);
         for (var i = 0; i < tracks.length; i++) {
@@ -431,15 +449,66 @@
         }, SEEK_DEBOUNCE_MS);
     };
 
-    DashMsePlayer.prototype._failTrack = function (track, err) {
+    DashMsePlayer.prototype._failPlayback = function (message, err) {
         if (this._failed || this._destroyed) return;
         this._failed = true;
         if (this._timer) { clearInterval(this._timer); this._timer = null; }
         this._abortTrack(this.videoTrack);
         this._abortTrack(this.audioTrack);
-        var e = new Error((track && track.name === 'audio' ? '音频' : '视频') + '分片加载失败：' + ((err && err.message) || err));
+        var e = new Error(message);
         e.cause = err;
         try { this.onError(e); } catch (e2) { /* 忽略回调异常 */ }
+    };
+
+    DashMsePlayer.prototype._failTrack = function (track, err) {
+        this._failPlayback((track && track.name === 'audio' ? '音频' : '视频') + '分片加载失败：' + ((err && err.message) || err), err);
+    };
+
+    DashMsePlayer.prototype._failEndStream = function (err) {
+        this._failPlayback('MSE 结束播放失败：' + ((err && err.message) || err), err);
+    };
+
+    /** 两轨分片全部追加完后主动 endOfStream：否则 MSE 停在最后一段末尾等待“后续数据”，不会触发 ended。 */
+    DashMsePlayer.prototype._maybeEndStream = function () {
+        if (this._destroyed || this._failed || !this._initialized) return;
+        var ms = this.mediaSource, vt = this.videoTrack, at = this.audioTrack;
+        if (!ms || !vt || !at || ms.readyState !== 'open') return;
+        // MediaSource 被 remove/append 重新打开后，上一次 endOfStream 已失效，需要重新收尾一次。
+        if (this._streamEnded) this._streamEnded = false;
+        if (!vt.sb || !at.sb) return;
+        if (vt.busy || at.busy || vt.sb.updating || at.sb.updating || this._evicting || this._seekTimer) return;
+        if (vt.nextIdx < vt.segments.length || at.nextIdx < at.segments.length) return;
+        var end = 0;
+        var tracks = [vt, at];
+        for (var i = 0; i < tracks.length; i++) {
+            var segs = tracks[i].segments;
+            var lastEnd = 0;
+            if (segs.length) {
+                var last = segs[segs.length - 1];
+                lastEnd = last.startTime + last.duration;
+            }
+            // duration 不能小于已缓冲编码帧的起始时间（spec 会抛 InvalidStateError）；
+            // 实际末尾取 SourceBuffer.buffered，sidx 推算值只在没有缓冲数据时兜底。
+            var bufferedEnd = bufferedEndOf(tracks[i].sb);
+            var trackEnd = bufferedEnd > 0 ? bufferedEnd : lastEnd;
+            if (isFinite(trackEnd) && trackEnd > end) end = trackEnd;
+        }
+        if (!(end > 0) || !isFinite(end)) return;
+        try {
+            if (Math.abs((Number(ms.duration) || 0) - end) > 1e-6) ms.duration = end;
+            ms.endOfStream();
+            this._streamEnded = true;
+            this._endAttempts = 0;
+        } catch (e) {
+            this._streamEnded = false;
+            this._endAttempts++;
+            if (this._endAttempts >= END_STREAM_FAIL_MAX) this._failEndStream(e);
+        }
+    };
+
+    /** MediaSource 当前是否处于 ended 状态（seek 回已缓冲区间但未重新 append 时仍为 true）。 */
+    DashMsePlayer.prototype.isEnded = function () {
+        return !!(this.mediaSource && this.mediaSource.readyState === 'ended');
     };
 
     DashMsePlayer.prototype._pumpTrack = async function (track) {
@@ -475,6 +544,7 @@
             }
         } finally {
             track.busy = false;
+            this._maybeEndStream();
         }
     };
 
@@ -483,6 +553,7 @@
         this._pumpTrack(this.videoTrack);
         this._pumpTrack(this.audioTrack);
         this._evictOld();
+        this._maybeEndStream();
     };
 
     /** 建立 MediaSource、拉取两轨 init+sidx、追加初始化段并开始按需缓冲。 */

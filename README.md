@@ -1,225 +1,65 @@
-<div align="center">
-  <img src="Denpara.png" width="120" height="120" alt="Denpara" />
-  <h1>Denpara</h1>
-  <p>Denpara是一款同时管理ai与账号的drrr第三方客户端——不开面板也能守护房间。</p>
-  <p>
-    <img alt="Node.js" src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
-    <img alt="Platform" src="https://img.shields.io/badge/Windows-%E5%8F%8C%E5%87%BB%E5%8D%B3%E7%94%A8-0078D6?style=flat-square&logo=windows&logoColor=white" />
-    <img alt="Dependencies" src="https://img.shields.io/badge/npm%20install-%E6%97%A0%E9%9C%80-4B32C3?style=flat-square" />
-    <img alt="WebSocket" src="https://img.shields.io/badge/realtime-WebSocket-010101?style=flat-square&logo=socketdotio&logoColor=white" />
-  </p>
-</div>
+# Denpara 1.2.6
 
----
+> 本版对比 1.2.5，累计包含去轮询重构、统一成员权限、官方原生播放队列与 FM 修复、官方音乐补源与扫码登录、建房选项，以及合入的界面与一起看改动；下面每个更新项目用一句话介绍。升级前请先备份自己的 `config.json` 与 `data/`。
 
-## ⚠️ 注意事项
+## 房间状态与连接
 
-- 本项目为第三方 DRRR 客户端，与 DRRR 官方无关。
-- 请遵守 DRRR 社区规则！
-- 发言有官方限速（分段间隔 1.5~2.3 秒），触发限速会自动等待重试。
-- 点歌接口有频率限制，手动连点请间隔 10 秒以上。
-- `config.json`、`data/` 内含账号、API Key、会话 Cookie 与聊天记录，**不要上传或分享**。
+- **移除周期性房间轮询**：房间资料、成员、当前音乐和欢迎语改由 Socket 事件增量维护，只在启动、进房/回房、重连宽限超时等明确节点按需做一次性快照，不再固定间隔请求 `/room?api=json` 或 `/json.php`。
+- **重连宽限防抖**：实时连接恢复后先等待房间确认事件，正常重连不额外拉快照，只有宽限期内完全没有信号才做一次校验。
+- **音乐同步事件驱动**：实时 `music` 事件直接更新当前播放状态，点歌确认改为等待播放状态变化事件，专辑检查只读本地缓存，长曲由纯本地心跳维持“仍在线”判断。
+- **欢迎语按需读取**：非房主仍在进房或成功快照后读取一次，房主不再自动读取，只在展开「👋 打招呼」面板时强制刷新。
+- **轮询专用调度退场**：空房复核、429 冷却与慢速恢复等后台轮询机制不再驱动周期请求，瞬时错误只在本次操作内有限重试。
 
-## ✨ 功能一览
+## 统一成员权限
 
-| 功能 | 说明 |
-|---|---|
-| 🤖 多账号并行 | 多账号同时在线，数据与运行状态互不影响。 |
-| 🔄 账号状态 | 在线 / 半静默 / 全静默 / 下线，右键头像切换。 |
-| 🧠 多 AI 大脑 | 每个 bot 可配多个模型与人设，串行回复不串台。 |
-| 🎵 点歌与 FM | 支持点播、专辑连播与 FM 漫游。 |
-| 📝 聊天记录 | 按房间保存不设上限，可多选导出 JSON / TXT；长按某条记录可定位到该词条的上下文。 |
-| 📋 房间预设 | 房主可在房间侧栏打开独立弹窗，添加 / 保存 / 应用 / 删除房间名与简介预设。 |
-| 🧩 皮肤包 | 把皮肤包文件夹或 `.zip` 放进 `data/skins/` 即自动识别（内置 5 套皮肤包 + 6 套基础配色）。 |
-| 🖼️ 图床与图片预览 | 聊天时粘贴 / 拖拽 / 选图自动上传到图床并填入直链；聊天图片可在客户端内放大预览。 |
-| 📺 一起看 | 房间同步看片，支持 B 站 、播放列表、自动连播与本地收藏；所在房间一起看时小电视图标会亮起提示。 |
-| 🔁 断线自愈 | WebSocket 优先，1 秒重连，断开房间后自动重进。 |
-| 🪟 后台守护 | 无窗口运行，崩溃自动重启，支持开机自启。 |
+- **统一成员权限**：用 `accounts[].members` 的 `master / protect / music / aiReply` 标签统一原主人、保护、点歌和 AI 回复白名单，旧字段自动迁移为成员表。
+- **成员管理面板**：配置抽屉新增成员气泡式编辑，按标签显示权限，可增删成员并即时开关「仅授权成员可点歌」「仅授权成员可被 AI 回复」。
+- **手动踢出受保护成员**：房主或管理员在面板手动踢人时可踢出保护名单成员，而自动安保、封禁和黑名单扫描仍受保护规则约束。
+- **新音乐指令接入 Bot 配置**：`/跳过` 与 `/清空队列` 纳入 Bot 自定义触发词、成功回复和失败回复管理。
 
-## 🎨 皮肤界面预览
+## 音乐、点歌与 FM
 
-面板左下角 🎨 可切换主题，内置 6 套基础配色 + 5 套独立皮肤包；把自定义皮肤包放进 `data/skins/` 还会自动出现在列表里。下面是 5 套独立制作的皮肤截图（左：Windows 桌面端 · 右：手机端）。
+- **官方原生播放队列**：聊天、搜索面板、收藏/历史点歌统一改为通过官方 `add-to-playlist` 加入房间原生队列，由服务器自动切歌，不再本地直接播放顶掉当前歌。
+- **完整源入队**：入队前探测匿名是否只给试听，试听曲在直链优先模式下先用 `.icu`/GD 完整直链，再试官方登录 RPC 直链，仍无则回退歌曲页。
+- **队列控制指令**：新增 `/跳过`（发送官方 `/skip`）与 `/清空队列`（发送官方 `/clear`，只清待播不停当前歌），继承成员点歌权限与冷却规则。
+- **播放队列页签**：音乐抽屉新增「播放队列」页签，显示当前歌、本机可见的待播项、来源（用户/FM/外部）与未知数量提示。
+- **音乐抽屉整理**：官方登录区改为默认收起的单行详情，并压缩长说明、FM 说明与收藏/历史提示。
+- **FM 空档补位**：`/FM漫游` 改为按房间实际播放时长在结束前约 15 秒、且队列为空时补一首相似歌，不再用本地计时器直接切歌。
+- **FM 漫游判重修复**：相似歌按「归一化歌名 + 歌手有交集」判重，当前种子也算已播，修复同一首歌的多个网易发行版本（如 `My Oh My / Aqua`、`Trust Me / Pandora` 与 `Trust Me / Pandora & K-Slim`）互相推荐造成的两首歌循环。
+- **FM 与专辑协调**：FM 不在用户已排队的歌前插歌，专辑开始/继续前若队列非空会提示先 `/清空队列`。
+- **官方音乐扫码登录**：网易云与 QQ 音乐复用账号 Socket 完成二维码登录、凭据持久化和重连重发，凭据只落在账号数据目录，不进入配置、快照或日志。
+- **匿名无完整源时官方补源**：有对应平台登录态且匿名拿不到完整播放时，优先用官方 RPC 直链或原始歌曲页提交房间，再回退原有直链、匿名和 QQ 兜底。
+- **封面接口**：新增 `/api/music/cover` 与封面缓存，供音乐面板查询歌曲封面。
+- **自己入队回显可见**：自己发出的 `playlist-add` 不再被 self 过滤丢弃，聊天和查看器里能看到“把某歌加入了播放队列”。
 
-### 🏝️ 动物岛 · `island`
+## 房间、建房与配置
 
-> 暖奶油 · 薄荷绿 · 圆润立体
+- **房主名称违禁词**：房主可设置 2–20 字名称违禁词，名字包含该词的成员不能进房或敲门，留空即关闭。
+- **房间预设支持违禁词**：房间预设的保存、应用、编辑与当前标记全部携带 `forbiddenKeyword`，旧预设缺失时按关闭兼容。
+- **建房选项补齐**：创建房间支持主题（description/dark/light）、音乐房、高品质音乐模式、成人房、隐藏房及其组合，名称与人数上限对齐官方的 20 与 2–20。
 
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![动物岛 桌面端](previews/denpara-island-pc.png) | ![动物岛 手机端](previews/denpara-island-mobile.png) |
+## 界面与体验
 
-### 🎞️ 灰阶像素 · `dither`
+- **DRRR 原生头像**：新增 23 个官方离线 SVG 头像及登录页/配置抽屉头像选择器，并新增「使用denpara头像」开关，默认显示 DRRR 原生头像。
+- **首次无账号登录页**：全新安装不再预置空白账号，首次打开直接显示 DENPARA 品牌登录页，输入名字与 Tripcode、选择头像后按 Enter 创建默认 chat 账号。
+- **首次启动占位修复**：清理旧版或 1.2.6ppap 首次启动留下的唯一空白占位聊天账号，已有真实账号不受影响。
+- **歌曲信息卡**：聊天中的音乐与加入队列消息可展开歌曲信息卡，显示封面、歌手、专辑、播放源链接与收藏按钮。
+- **聊天回到底部与滚动记忆**：加载更早消息后出现「回到最新 / 回到底部」按钮，并按账号记住聊天滚动位置。
+- **Unicode 链接识别**：聊天链接识别支持中文等 Unicode 路径。
+- **favicon 与静态资源**：`/favicon.ico` 返回 Denpara 图标，并新增 `denpara.png` 等静态资源。
 
-> 黑白灰 · 抖动网点 · 像素硬边
+## 一起看
 
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![灰阶像素 桌面端](previews/denpara-dither-pc.png) | ![灰阶像素 手机端](previews/denpara-dither-mobile.png) |
+- **移除一起看窗口内总开关**：前端统一按开启处理，后端 `data/watch.json.enabled` 与 `/api/watch/*` 契约保留兼容。
+- **移除 B 站搜索源**：搜索页只保留 7 个苹果 CMS 直链源，粘贴 B 站链接、BV 号以及分 P、弹幕、收藏、播放列表和重新解析仍可正常使用。
+- **房主踢出成员**：一起看窗口内房主可以把成员踢出房间。
+- **末项结束后追加视频自动连播**：播放列表末项结束后追加的视频会自动继续播放。
+- **手机端整舞台全屏**：手机端新增整舞台全屏与退出全屏按钮。
+- **双端分享修复**：修复局域网分享 JSON 响应重复 `Content-Length` 与 `config` 被误脱敏的问题，电脑端与手机分享端可同时进入同一房间并保持 SSE 在线。
+- **大厅默认排序**：大厅默认改用 DRRR 原生排序，偏好存储键升级为 `drrr-lounge-sort-v2`。
 
-### 🖍️ 稚拙涂鸦 · `naive`
+## 兼容性与使用提示
 
-> 奶油纸 · 蜡笔色 · 手绘线条
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![稚拙涂鸦 桌面端](previews/denpara-naive-pc.png) | ![稚拙涂鸦 手机端](previews/denpara-naive-mobile.png) |
-
-### 💿 Y2K 千禧未来 · `y2k`
-
-> 金属铬 · 电光蓝 · 像素星与果冻键
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![Y2K 桌面端](previews/denpara-y2k-pc.png) | ![Y2K 手机端](previews/denpara-y2k-mobile.png) |
-
-### 🍸 VA-11 深夜酒吧 · `va11`
-
-> 赛博雨夜 · 像素字体 · 霓虹天际线
-
-| Windows 桌面端 | 手机端 |
-|---|---|
-| ![VA-11 深夜酒吧 桌面端](previews/denpara-va11-pc.png) | ![VA-11 深夜酒吧 手机端](previews/denpara-va11-mobile.png) |
-
-### 🧩 自定义皮肤包
-
-皮肤包由 `skin.json` + `skin.css` + 素材组成。把文件夹或 `.zip` 放进客户端 `data/skins/`，打开「🎨 皮肤·字体」就会自动识别，无需改代码或重启；首次启动会自动创建 `data/skins/README.txt`（含格式说明与示例）。内置皮肤包在 `src/skins/`（island / dither / naive / y2k / va11），可整套复制出来改造。完整格式与接口见 [docs/dev/features/skin-packs.md](docs/dev/features/skin-packs.md)。
-
-## 🚀 快速开始
-
-> 环境要求：**Node.js 22+**。无需 `npm install`，下载后直接运行。
-
-**1. 启动**
-
-- Windows：双击 `启动器\启动客户端.bat`
-- macOS：双击 `启动器/启动客户端-macOS.command`（首次若被系统拦截，右键 → 打开）
-- 或在项目目录执行：
-
-```bash
-node index.js
-```
-
-**2. 打开面板**
-
-浏览器访问 <http://127.0.0.1:5151>。首次使用也可以直接在面板左下角 `＋` 添加 bot / 聊天账号。
-
-**3. 填账号**
-
-编辑 `config.json` 的 `accounts`，或在面板中添加：
-
-- `account.name`：DRRR 用户名，上限 10 个字符
-- `account.tripcode`：登录 Tripcode，没有就留空
-- `account.device`（可选）：`desktop` / `mobile` / `tablet` / `tv` / `console` / `glass` / `watch` / `bot`
-
-> 旧版单账号配置会在首次启动时自动迁移，并备份为 `config.v1.bak.json`。
-
-**4. 配置 bot（可选）**
-
-- **AI**：配置 → AI 配置 → 模型，填写 API Key、接口地址（OpenAI 兼容）和模型名
-- **主人**：配置 → 名单 → 主人白名单，填写 `masterTripcode`，多个用逗号分隔
-- **房间**：三选一 —— 房间名（模糊匹配）、房间 ID、勾选「自动进入大厅第一个房间」；也可留空后从「大厅」手动进房
-
-**5. 长期挂机（可选）**
-
-| 方式 | 说明 |
-|---|---|
-| `启动器\启动守护.bat` | 每 10 秒检查客户端，崩溃后自动重启并回到上次房间；单实例锁 `127.0.0.1:5160`，日志在 `data/watchdog.log` |
-| `启动器\启动客户端-后台.vbs` | 无窗口后台运行 + 自动守护；用 `启动器\停止客户端-后台.vbs` 停止，日志在 `data/launcher.log` |
-| 计划任务 `Denpara-Background` | 登录后自动后台运行，详见下方命令 |
-
-> macOS 没有 `.bat` / `.vbs`，请使用 `启动器/启动守护-macOS.command`、`启动器/启动客户端-后台-macOS.command`、`启动器/停止客户端-后台-macOS.command`。
-
-```powershell
-schtasks /Run /TN "Denpara-Background"                  # 启动
-schtasks /End /TN "Denpara-Background"                  # 停止
-schtasks /Change /TN "Denpara-Background" /DISABLE      # 取消自启
-schtasks /Delete /TN "Denpara-Background" /F            # 删除
-```
-
-## 📱 手机版（APK）
-
-> ⚠️ **手机版完全不保活。** 切到后台、锁屏或断网后不会自动重连，也不会继续挂机；只适合临时打开面板手动查看和操作。
-
-- 下载：[Denpara-1.0.2.apk](https://github.com/preeeeen/Denpara/releases/download/v1.0.2/Denpara-1.0.2.apk)（约 124 MB）
-- 或前往 [Releases](https://github.com/preeeeen/Denpara/releases) 查看全部版本。
-- 仓库不收录安装包（超过 GitHub 单文件 100 MB 限制），以 Releases 附件形式提供。
-- 需要长期挂机请使用 Windows 版，并配合 `启动器\启动守护.bat` 或后台启动器。
-
-## 🧾 指令速查
-
-> 在房间聊天里直接发送即可。音乐指令需要该账号开启自动点歌（bot 默认开启，聊天账号默认关闭）；主人指令只对配置了 `masterTripcode` 的主人生效。
-
-### 🎵 音乐
-
-| 指令 | 说明 |
-|---|---|
-| `/点播 歌名` | 点一首歌（唯一点歌入口） |
-| `/点播专辑 专辑名` | 按曲目顺序连播整张专辑（最多 30 首） |
-| `/结束专辑` | 停止专辑连播（也认 `/停止专辑`、`/取消专辑`） |
-| `/继续专辑` | 从上次进度继续（也认 `/接着专辑`、`/继续播放专辑`） |
-| `/FM漫游` | 开启 FM 漫游，点种子歌后自动推荐相似歌曲 |
-| `/FM结束` | 停止 FM 漫游（也认 `/FM停止`、`/FM关掉`、`/FM停`） |
-
-### 👑 主人指令
-
-| 指令 | 说明 |
-|---|---|
-| `/开启模型` `/关闭模型` | 开关 AI 回复 |
-| `/开启报时` `/关闭报时` | 开关定时播报 |
-| `/开启欢迎` `/关闭欢迎` | 开关成员进出的欢迎 / 送别 |
-| `/开启插嘴` `/关闭插嘴` | 开关概率插嘴 |
-| `/房主` | 把房主转让给发送指令的主人（必须带 `/`） |
-| `/房名 [名称]` | 查看 / 修改房间名（需 bot 是房主） |
-| `/简介 [内容]` | 查看 / 修改房间简介（需 bot 是房主） |
-| `/人数 [数字]` | 查看 / 修改房间人数上限（需 bot 是房主） |
-| `/封禁 名字` | 加入黑名单；bot 是房主时立即封禁 |
-| `/解封 名字` | 移出黑名单并解封 |
-| `/黑名单` | 查看当前黑名单 |
-
-> 除 `/房主` 外，主人指令带不带 `/` 都可以；`/房名`、`/简介`、`/人数` 不带参数时返回当前值。
-
-## ⚙️ 工作原理
-
-| 环节 | 实现 |
-|---|---|
-| 登录 | GET `/` 解析 `#challenge` → 解 SHA-256 PoW → POST 官方表单 → 会话 Cookie `drrr-session-1` |
-| 进房 | `GET /lounge?api=json` 取 challenge → 解 PoW → POST `/room` |
-| 收消息 | Socket.IO 实时连接（path `/conn/`、auth `{last_time}`）：WebSocket 优先，失败 3 次回退 polling；`new-talk` 推送，`rewind` 补发；HTTP 轮询兜底 |
-| 成员进出 | 轮询 `room.users` 做列表差分 |
-| 发消息 | `POST /room/?ajax=1&api=json`（`message` / `to` 私聊 / `loudness=3` 悄悄话 / `/me` 为动作） |
-| 点歌 | `POST /room/?ajax=1`（`music=music&url=歌曲页面&name=显示名`） |
-| 限速 | 返回等待秒数或 429/503 时自动退避重试 |
-| 保活 | 维持 `/conn/` 长连接；心跳 ping/pong；断线 1s 快速重连；`last_time` 断线补发；被踢 / 会话过期自动重登 + 重进 |
-| 管理 | `kick` / `ban` / `unban` / `new_host` |
-
-## 📁 文件结构
-
-完整目录与模块说明见 [`docs/文件结构.md`](docs/文件结构.md)。
-
-## 📂 数据目录
-
-运行数据默认保存在客户端目录的 `data/` 下，已通过 `.gitignore` 排除，不会进入仓库：
-
-```text
-data/
-├── accounts/<accountId>/
-│   ├── memory.json             AI 记忆
-│   ├── chatlogs/               聊天记录（room-<房间ID>.json + index.json）
-│   ├── extra.json / banlist.json / album-resume.json / colors.json
-│   ├── session.json            登录会话复用（含 Cookie，请勿分享）
-│   ├── music-favorites.json / music-history.json
-│   └── ...
-├── fonts/                      导入字体（index.json + 字体文件）
-├── ai-presets.json             AI 预设
-├── watchdog.log / launcher.log
-```
-
-- 登录成功后把会话 Cookie 与 profile 保存到 `session.json`，并校验用户名、Tripcode 哈希、icon、设备、语言；重启后身份一致直接复用，身份不匹配或文件损坏会自动忽略并重新登录。
-- 迁移到新客户端：复制 `data/`（含 `data/fonts/`）、`config.json`，以及个人版差异文件 `src/personal.js`、`src/public/personal.js` 即可。
-
-## 👥 Contributors
-
-- [kd1uUNLs4o](https://github.com/kd1uUNLs4o)
-
-## 🚧 待施工
-
-- 鸣谢项目
+- 本版保持 `/api/*` 路由、SSE 事件、`config.json` 与 `data/` 目录结构兼容，旧配置缺字段会自动补默认值。
+- 解压后覆盖程序文件即可，不要删除旧的 `config.json` 与 `data/`；重启客户端并按 `Ctrl+F5` 刷新面板后生效。
+- 发布包已脱敏，不包含真实 `config.json`、账号数据、日志或浏览器 profile；一起看相关改动需按包内说明部署同步服务。

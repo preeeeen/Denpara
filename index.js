@@ -6,6 +6,7 @@
 
 const { AccountManager } = require('./src/accounts');
 const { PanelServer } = require('./src/server');
+const { applyProxy } = require('./src/proxy');
 const APP_VERSION = require('./package.json').version;
 
 function consoleLine(line) {
@@ -22,6 +23,22 @@ async function main() {
     const manager = new AccountManager();
     global.__drrrManager = manager;
     const config = manager.load();
+    // 全局网络代理（config.client.proxy）：在启动任何账号请求之前应用；默认 off 直连
+    const proxyStatus = applyProxy(config.client && config.client.proxy);
+    if (proxyStatus.supported === false) {
+        consoleLine(proxyStatus.mode === 'off'
+            ? '🌐 网络代理：直连（当前 Node 版本不支持运行时切换代理）'
+            : '🌐 网络代理：当前 Node 版本不支持运行时切换代理（需 Node 24.14+），已按直连运行');
+    } else if (proxyStatus.active) {
+        consoleLine('🌐 网络代理：已启用（' + (proxyStatus.source === 'manual' ? '手动代理' : '跟随系统代理') + '）'
+            + (proxyStatus.effective ? ' · ' + proxyStatus.effective : ''));
+    } else if (proxyStatus.mode === 'system') {
+        consoleLine('🌐 网络代理：跟随系统代理，但未检测到可用的系统代理，按直连运行');
+    } else if (proxyStatus.mode === 'manual') {
+        consoleLine('🌐 网络代理：手动代理未生效' + (proxyStatus.error ? '：' + proxyStatus.error : ''));
+    } else {
+        consoleLine('🌐 网络代理：直连');
+    }
     manager.initRuntimes();
 
     const c = config.client || {};

@@ -19,7 +19,7 @@ class DrrrSocket {
      * @param {import('./drrr').DrrrClient} opts.client  （复用其 cookie jar）
      * @param {(line:string)=>void} [opts.log]
      * @param {(talk:object)=>void} [opts.onTalk]        实时消息（原始 talk 对象）
-     * @param {(kind:string, data?:*)=>void} [opts.onControl]  控制事件
+     * @param {(kind:string, data?:*)=>void} [opts.onControl]  控制事件（含本地 connected / disconnected）
      */
     constructor(opts) {
         this.client = opts.client;
@@ -42,10 +42,36 @@ class DrrrSocket {
         this._wsEverConnected = false;
         this._backoff = 1000;        // 断线后 1s 内重试，尽量缩短在线判定空窗
         this._generation = 0;        // 会话代数（防旧循环残留）
+        this._eventListeners = new Set();   // 音乐 Provider 等自定义事件监听（不影响房间 talk 处理）
         this.stats = { connectedAt: 0, packets: 0, transport: 'none', wsConnects: 0, wsFailures: 0 };
     }
 
+    /**
+     * 监听服务端任意 Socket.IO 事件（含官方音乐 Provider 的 *-response / *-failed / 登录二维码事件）。
+     * 返回取消监听函数。生产逻辑不依赖官方事件顺序；监听器异常不会中断房间事件处理。
+     */
+    onEvent(fn) {
+        if (typeof fn !== 'function') return () => { };
+        this._eventListeners.add(fn);
+        return () => this._eventListeners.delete(fn);
+    }
+
+    /** 向服务端发送任意 Socket.IO 事件（仅连接可用时）；不随事件泄漏给日志。 */
+    async emitEvent(event, payload) {
+        if (!this.connected) return false;
+        await this._send('42' + JSON.stringify([String(event), payload == null ? {} : payload]));
+        return true;
+    }
+
     _t() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+
+    /** 调试日志脱敏：音乐登录凭据、二维码内容和会话轮换都不得进入日志。 */
+    _debugPacket(pkt) {
+        const s = String(pkt);
+        const sensitive = s.match(/"(netease-cookie|qq-session|netease-login-success|qq-login-success|netease-login-qr|qq-login-qr|qq-session-rotated)"/);
+        if (sensitive) return `[${sensitive[1]} payload redacted]`;
+        return s.slice(0, 200);
+    }
 
     /** 启动（在房间里调用；重复调用忽略） */
     start(roomId, newestTime) {
@@ -96,7 +122,12 @@ class DrrrSocket {
                     this.log(`🔌 实时连接断开：${e.message}，${Math.round(this._backoff / 1000)}s 后重连`);
                 }
             }
+            // 曾经连上后掉线才通知本地上层进入重连确认；初次握手失败由既有退避处理。
+            const hadConnection = !!this.connected;
             this.connected = false;
+            if (hadConnection && this.running && gen === this._generation) {
+                try { this.onControl('disconnected', { retryInMs: this._backoff }); } catch { }
+            }
             if (this.running && gen === this._generation) {
                 await new Promise(r => setTimeout(r, this._backoff));
                 this._backoff = Math.min(60000, this._backoff * 2);
@@ -282,7 +313,7 @@ class DrrrSocket {
     }
 
     async _send(payload) {
-        if (this.debugPackets) this.log(`📤 发: ${JSON.stringify(payload).slice(0, 200)}`);
+        if (this.debugPackets) this.log(`📤 发: ${this._debugPacket(payload)}`);
         // WebSocket 传输：直接发帧
         if (this._ws && this._ws.readyState === 1) {
             try { this._ws.send(payload); return; } catch { }
@@ -306,7 +337,7 @@ class DrrrSocket {
     /** 处理单个 engine.io 包；返回 true = 会话应结束 */
     _handle(pkt, gen) {
         this.stats.packets++;
-        if (this.debugPackets) this.log(`📦 包: ${JSON.stringify(pkt).slice(0, 200)}`);
+        if (this.debugPackets) this.log(`📦 包: ${this._debugPacket(pkt)}`);
         const type = pkt[0];
 
         if (type === '2') { this._send('3').catch(() => { }); return false; }        // ping → pong
@@ -353,6 +384,11 @@ class DrrrSocket {
     _dispatch(name, data, ackId) {
         // 带 ack id 的事件需要立即应答，否则服务器可能不会继续推送。
         if (ackId) this._send('43' + ackId + '[]').catch(() => { });
+        for (const fn of this._eventListeners) {
+            try { fn(name, data, ackId); } catch (e) {
+                this.log(`⚠️ Socket 自定义事件监听异常（${String(name)}）：${String((e && e.message) || e).slice(0, 120)}`);
+            }
+        }
         switch (name) {
             case 'new-talk':
                 if (data && data.time !== undefined) this.updateLastTime(data.time);
@@ -378,6 +414,10 @@ class DrrrSocket {
                 if (data && data.now) this.updateLastTime(data.now);
                 this.log('🔌 断线补发完成');
                 this.onControl('rewind-done', data);
+                break;
+            case 'in-room':
+                // 重连后服务端确认仍在原房间；把原始负载交给账号运行时校验房间 ID/恢复状态
+                this.onControl('in-room', data);
                 break;
             case 'leave':
                 this.onControl('leave', data);

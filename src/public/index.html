@@ -4,28 +4,59 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Denpara</title>
+<link rel="icon" type="image/png" href="/public/denpara.png">
 <script>
-/* 首屏防主题闪烁：样式表渲染前就按浏览器记住的选择打上 data-theme，
-   否则会先按默认主题（aurora）画一帧，app.js 加载后再跳到用户主题。
-   这里的 id 列表须与 app.js 的 THEMES 保持一致；读不到或不在列表内时回退默认。 */
+/* 首屏防主题闪烁：样式表渲染前就按浏览器记住的选择打上 data-theme。
+   皮肤包由服务端扫描 src/skins 与 data/skins 后动态注入下方 <link>，这里不再维护硬编码 id 列表；
+   若记住的皮肤已被删除，app.js 拿到 /api/skins 后会校准并回退默认主题。 */
 (function () {
-    var ids = ['aurora', 'ocean', 'forest', 'sunset', 'amber', 'dawn', 'island', 'dither', 'naive', 'y2k'];
     var id = 'aurora';
     try {
         var saved = localStorage.getItem('drrr-panel-theme');
-        if (saved && ids.indexOf(saved) !== -1) id = saved;
+        if (saved) id = saved;
     } catch (e) { /* 无痕模式等读写受限时用默认主题 */ }
     document.documentElement.setAttribute('data-theme', id);
 })();
 </script>
 <link rel="stylesheet" href="/public/style.css">
-<link rel="stylesheet" href="/public/skin-island.css">
-<link rel="stylesheet" href="/public/skin-dither.css">
-<link rel="stylesheet" href="/public/skin-naive.css">
-<link rel="stylesheet" href="/public/skin-y2k.css">
+<!-- 皮肤包样式由 server.js 按 src/skins 与 data/skins 的扫描结果在此注入 -->
+<!--DENPARA_SKIN_STYLES-->
 <link rel="stylesheet" href="/public/watch-together.css">
 </head>
 <body>
+<div id="loginGate" class="login-gate" hidden aria-label="创建 Denpara 账号">
+    <form class="login-card" id="loginForm" autocomplete="off">
+        <div class="login-brand">
+            <img class="login-logo" src="/public/denpara.png" alt="Denpara">
+            <div class="login-brand-text">
+                <b>DENPARA</b>
+                <span>基于DRRR的第三方客户端</span>
+            </div>
+        </div>
+        <div class="login-title">欢迎使用 Denpara</div>
+        <div class="login-sub">输入一个名字即可创建账号并进入</div>
+        <div class="login-field">
+            <label for="loginName">名字</label>
+            <input id="loginName" type="text" maxlength="24" placeholder="你的名字（输入 # 可填写 TC 号）" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="login-field" id="loginTcRow" hidden>
+            <label for="loginTc">登入 TC 号</label>
+            <input id="loginTc" type="text" maxlength="32" placeholder="输入登入 TC 号" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="login-settings">
+            <button type="button" class="login-settings-toggle" id="loginSettingsToggle" aria-expanded="false">⚙ 设置 · 选择头像 Icon</button>
+            <div class="login-settings-panel" id="loginSettingsPanel" hidden>
+                <div class="login-avatar-preview" id="loginAvatarPreview" aria-hidden="true">D</div>
+                <div class="login-settings-main">
+                    <div class="login-palette-name" id="loginPaletteName">kanra（橙）</div>
+                    <div class="login-icon-grid" id="loginIconGrid" role="listbox" aria-label="头像 Icon"></div>
+                </div>
+            </div>
+        </div>
+        <button type="submit" class="primary login-submit" id="loginSubmit">进入 Denpara</button>
+        <div class="login-hint">按 Enter 进入 · 名字后输入 # 时出现登入 TC 号输入栏</div>
+    </form>
+</div>
 <div id="app">
     <!-- 左侧账号竖条 -->
     <nav id="acctRail" aria-label="账号">
@@ -47,7 +78,6 @@
             <div class="top-actions" role="group" aria-label="顶部操作">
                 <button id="btnMusic" title="音乐" aria-label="音乐"><span class="tb-ico">🎵</span><span class="tb-txt">音乐</span></button>
                 <button id="btnLounge" title="大厅" aria-label="大厅"><span class="tb-ico">🌐</span><span class="tb-txt">大厅</span></button>
-                <button id="btnExport" title="导出聊天记录" aria-label="导出聊天记录"><span class="tb-ico">⤓</span><span class="tb-txt">导出</span></button>
                 <button id="btnConfig" class="primary" title="配置" aria-label="配置"><span class="tb-ico">⚙</span><span class="tb-txt">配置</span></button>
             </div>
         </header>
@@ -56,6 +86,7 @@
             <section id="chatPane">
                 <div id="chatBar">
                     <button id="btnLoadOlder" disabled>⬆ 加载更早</button>
+                    <button type="button" id="btnChatBottom" title="回到最新消息" aria-label="回到最新消息">⤓ 回到底部</button>
                     <span id="chatMeta"></span>
                     <span class="spacer"></span>
                     <span id="acctModeHint"></span>
@@ -66,8 +97,8 @@
                     <button type="button" id="btnChatNew" class="chat-new" hidden aria-label="有新消息，点击回到最新" title="有新消息，点击回到最新">0</button>
                 </div>
 
-                <div id="npBar" aria-label="音乐同步听">
-                    <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐">🔓 锁定当前房间</button>
+                <div id="npBar" class="np-idle np-idle-collapsed" aria-label="音乐同步听">
+                    <button id="npRoomLock" type="button" aria-pressed="false" title="只收听当前查看房间的音乐"><span class="np-lock-ico">🔓</span><span class="np-lock-label"> 锁定当前房间</span></button>
                     <span id="npTitle">当前没有播放</span>
                     <span id="npTime"></span>
                     <span id="npRoomNow" class="np-room-now" hidden><span class="np-room-label">当前房间：</span><span id="npRoomNowTitle" class="np-room-title"></span></span>
@@ -76,16 +107,21 @@
                     <input id="npVol" type="range" min="0" max="1" step="0.01" value="0.3" title="同步听音量（默认 30%，调整后自动记住）">
                     <span id="npVolVal" class="npvol-val" title="当前同步听音量">30%</span>
                     <a id="npOpen" href="#" target="_blank" rel="noopener noreferrer" style="display:none"><span class="np-open-full">打开源</span><span class="np-open-short">源</span></a>
+                    <button id="npIdleToggle" class="np-idle-toggle" type="button" aria-expanded="false" aria-label="展开同步听控制（房间锁、音量）" title="展开同步听控制（房间锁、音量）"><span class="np-idle-main"><span class="np-idle-ico" aria-hidden="true">♪</span><span id="npIdleText">暂无播放</span></span><span class="np-idle-end"><span id="npIdleAction">同步听</span><span class="np-idle-chev" aria-hidden="true">▾</span></span></button>
                     <audio id="npAudio" preload="auto"></audio>
                 </div>
 
                 <div id="trays">
                     <button id="traysToggle" type="button" aria-expanded="false" title="展开 / 收起思考与日志">
-                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span>
+                        <span class="tr-arrow">▸</span><span class="tr-title">思考与日志</span><span id="traysSummary" class="tr-summary"></span><span id="traysErrBadge" class="tr-badge" hidden></span>
                     </button>
                     <div id="traysBody">
-                        <div id="thought" class="tray">💭 等待思考...</div>
-                        <div id="ailog" class="tray"><div>&gt; 系统就绪</div></div>
+                        <div id="trayTabs" class="tray-tabs" role="tablist" aria-label="日志类型">
+                            <button type="button" id="trayTabLog" class="tray-tab on" role="tab" aria-selected="true" aria-controls="ailog">运行日志</button>
+                            <button type="button" id="trayTabErr" class="tray-tab" role="tab" aria-selected="false" aria-controls="ailogErr">异常 <span id="trayTabErrCount" class="tray-tab-count" hidden>0</span></button>
+                        </div>
+                        <div id="ailog" class="tray log-panel" role="tabpanel" aria-labelledby="trayTabLog"><div>&gt; 系统就绪</div></div>
+                        <div id="ailogErr" class="tray log-panel log-err-panel" role="tabpanel" aria-labelledby="trayTabErr" hidden></div>
                     </div>
                 </div>
 
@@ -93,20 +129,44 @@
                     <span id="dmChip" class="dm-chip" style="display:none" title="正在私聊；点击 × 退出私聊"><span id="dmChipText"></span><button type="button" id="dmChipClear" title="退出私聊">×</button></span>
                     <div id="composerMedia" class="composer-media" style="display:none">
                         <span class="cm-icon">🔗</span>
-                        <input type="text" id="mediaUrl" placeholder="粘贴图片或任意链接 URL（随消息作为附件发送）" autocomplete="off" spellcheck="false">
+                        <input type="text" id="mediaUrl" placeholder="图片或链接 URL" autocomplete="off" spellcheck="false">
                         <button type="button" id="mediaClear">清空</button>
                     </div>
                     <div id="composerInputWrap" class="composer-input-wrap">
                         <textarea id="msgInput" rows="1" placeholder="以此账号发言…（Enter 发送，Shift+Enter 换行，↑ 加载上一条）"></textarea>
                         <button type="button" id="btnMeMode" class="me-mode-btn" style="display:none" title="发言模式（响 / 轻言轻语 / /me 动作）" aria-label="发言模式">响</button>
                     </div>
+                    <button type="button" id="btnImage" class="media-toggle image-toggle" title="上传图片" aria-label="上传图片">🖼️</button>
                     <button type="button" id="btnMedia" class="media-toggle" title="添加图片或链接 URL" aria-label="添加图片或链接 URL">🔗</button>
                     <button class="primary" id="btnSend">发送</button>
+                    <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/avif" multiple style="display:none">
                 </div>
             </section>
 
             <aside id="side">
                 <div class="side-sec" id="roomInfo"><div class="side-title">房间</div><div class="hint">未连接</div></div>
+
+                <!-- 房主：DRRR 原生打招呼（入口是 #roomInfo 里的小按钮；展开后显示，默认收起） -->
+                <div class="side-sec host-greeting-panel" id="hostGreeting" style="display:none;">
+                    <label class="greeting-title" for="welcomeMessage">👋 房主打招呼</label>
+                    <textarea id="welcomeMessage" rows="2" maxlength="140" autocomplete="off" spellcheck="false" aria-describedby="welcomeHint welcomeCount"></textarea>
+                    <div class="greeting-foot">
+                        <span class="hint" id="welcomeCount">0 / 140</span>
+                        <button type="button" id="welcomeSave" class="primary">保存</button>
+                    </div>
+                    <div class="hint greeting-hint" id="welcomeHint">新进房的成员会看到一次；留空保存即关闭。</div>
+                </div>
+
+                <!-- 房主：DRRR 原生名称违禁词（入口是 #roomInfo 里的小按钮；展开后显示，默认收起） -->
+                <div class="side-sec host-forbidden-panel" id="hostForbidden" style="display:none;">
+                    <label class="forbidden-title" for="forbiddenKeyword">🚫 名称违禁词</label>
+                    <input type="text" id="forbiddenKeyword" maxlength="20" autocomplete="off" spellcheck="false" placeholder="留空表示关闭" aria-describedby="forbiddenHint forbiddenCount">
+                    <div class="forbidden-foot">
+                        <span class="hint" id="forbiddenCount">0 / 20</span>
+                        <button type="button" id="forbiddenSave" class="primary">保存</button>
+                    </div>
+                    <div class="hint forbidden-hint" id="forbiddenHint">名字包含该词的人不能进房或敲门；已在房内的成员不受影响。留空保存即关闭。</div>
+                </div>
 
                 <!-- 仅 bot 账号显示 -->
                 <div class="side-sec" id="botControls" style="display:none;">
@@ -116,17 +176,17 @@
                         <!-- 生成日结按钮默认隐藏（取消 hidden 可恢复） -->
                         <button id="btnSummary" hidden style="display:none">生成日结</button>
                     </div>
+                    <div class="bot-grid bot-tools-grid" id="aiViews" style="display:none;">
+                        <button id="btnProfiles" hidden style="display:none">人物侧写</button>
+                        <button id="btnDaily" hidden style="display:none">日总结</button>
+                        <button id="btnDiaries">AI 日记</button>
+                        <button id="btnClear">清空上下文</button>
+                    </div>
                 </div>
 
                 <div class="side-sec" id="roomActions">
                     <div class="btn-row">
                         <button id="btnLeave">离开房间</button>
-                        <button id="btnClear" style="display:none;">清空上下文</button>
-                    </div>
-                    <div class="btn-row" id="aiViews" style="display:none; margin-top:6px;">
-                        <button id="btnProfiles" hidden style="display:none">人物侧写</button>
-                        <button id="btnDaily" hidden style="display:none">日总结</button>
-                        <button id="btnDiaries">AI 日记</button>
                     </div>
                     <!-- 房主功能（DRRR 原版房间设置，仅房主显示）：与房间操作同行并列 -->
                     <div class="host-opts-row" id="hostOptions" style="display:none">
@@ -151,6 +211,7 @@
 <div class="drawer" id="drawer" aria-label="配置">
     <div class="drawer-head"><b id="drawerTitle">⚙ 配置</b><button id="btnDrawerClose">✖</button></div>
     <div class="drawer-body" id="drawerBody"></div>
+    <button type="button" id="btnConfigSecretCorner" class="drawer-secret-corner" tabindex="-1" aria-hidden="true"></button>
 </div>
 
 <!-- 音乐抽屉 -->
@@ -158,17 +219,44 @@
     <div class="drawer-head"><b>🎵 音乐点播</b><button id="btnMusicClose">✖</button></div>
     <div class="drawer-body">
         <div id="npBox" class="hint npbox">正在获取播放状态...</div>
+        <details id="musicAuthDetails" class="music-auth-details">
+            <summary class="music-auth-summary" title="只有对应平台已扫码登录时，才会在匿名拿不到完整播放或只给试听时优先尝试官方源；不会改变原有选歌和 QQ 兜底顺序。登录态仅保存在本机该账号的数据目录，不会显示在日志或面板状态中。">
+                <span class="music-auth-title">官方音乐登录</span>
+                <span class="music-auth-chip">网易 <span id="m-auth-netease-state" class="music-auth-state">未登录</span></span>
+                <span class="music-auth-chip">QQ <span id="m-auth-qq-state" class="music-auth-state">未登录</span></span>
+                <span class="music-auth-chev" aria-hidden="true">▾</span>
+            </summary>
+            <div class="music-auth-body">
+                <div class="music-auth-list">
+                    <div class="music-auth-row">
+                        <div class="music-auth-main">
+                            <b>网易云音乐</b>
+                        </div>
+                        <button type="button" id="m-auth-netease" class="primary music-auth-btn">扫码登录</button>
+                    </div>
+                    <div class="music-auth-row music-auth-row-qq">
+                        <div class="music-auth-main">
+                            <b>QQ 音乐</b>
+                        </div>
+                        <div class="music-auth-actions">
+                            <button type="button" id="m-auth-qq" class="music-auth-btn">QQ 扫码</button>
+                            <button type="button" id="m-auth-wechat" class="music-auth-btn">微信扫码</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="hint">仅在匿名不完整时尝试官方源；凭据只保存在本机。</div>
+            </div>
+        </details>
         <div class="checks">
             <label title="全局同步听：关闭后，所有账号和房间都不进行自动同步播放，仍可在底部同步听栏手动播放"><input type="checkbox" id="m-sync-listen" checked> 同步听（全局）</label>
             <label title="聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌"><input type="checkbox" id="m-autoplay"> 聊天自动点歌</label>
-            <label title="第三方直链优先：开启后先请求 .icu、GD Studio 等第三方直链，失败再回退同曲的官方网易链接，最后才用 QQ；关闭后不请求第三方音源直链，只走官方链接，会员歌可能只能试听"><input type="checkbox" id="m-direct" checked> 第三方直链优先</label>
+            <label title="第三方直链优先：普通完整歌曲先请求 .icu、GD Studio 等第三方直链，失败再回退官方链接；匿名源不完整且对应平台已扫码登录时，会先尝试官方补源。关闭后不请求第三方音源直链，只走官方链接"><input type="checkbox" id="m-direct" checked> 第三方直链优先</label>
             <label title="FM 漫游总开关：默认关闭；开启后才允许通过面板按钮或聊天指令「/FM漫游」启动 FM 漫游；关闭时会立即结束正在进行的 FM 漫游"><input type="checkbox" id="m-fm-roam"> FM 漫游总开关</label>
         </div>
-        <div class="hint">同步听：关闭后所有账号和房间都不进行自动同步播放。聊天自动点歌：开启后，房间里任何人发「/点播 歌名」都会自动点歌；选歌优先网易云和原唱，网易没有可播版本才用 QQ。第三方直链优先：开启后先走第三方直链，失败再回退官方链接；关闭后只走官方链接，会员歌可能只能试听。FM 漫游总开关：默认关闭，开启后才允许使用 FM 漫游（按钮和聊天指令均生效）。</div>
         <button id="btnFm" class="fm-btn off" style="width:100%; padding:9px;">📻 FM漫游</button>
-        <div class="hint fm-hint">FM 漫游总开关默认关闭；开启后，点上方按钮或房间里发「/FM漫游」开启、发「/FM结束」停止（所有人可用）。播完一首自动推相似歌曲。</div>
         <div class="music-tabs" role="tablist" aria-label="音乐库">
             <button type="button" class="music-tab active" data-music-tab="search">搜索</button>
+            <button type="button" class="music-tab" data-music-tab="queue">播放队列 <span id="musicQueueTabCount" class="music-tab-count"></span></button>
             <button type="button" class="music-tab" data-music-tab="fav">⭐ 收藏</button>
             <button type="button" class="music-tab" data-music-tab="history">🕘 历史</button>
         </div>
@@ -180,6 +268,13 @@
             </div>
             <div id="musicList" class="hint">输入关键词开始搜索。</div>
         </div>
+        <div id="musicTabQueue" class="music-tab-panel">
+            <div class="sec-title">正在播放</div>
+            <div id="musicQueueCurrent" class="music-queue-current">当前没有播放</div>
+            <div class="sec-title">待播队列</div>
+            <div id="musicQueueList" class="music-queue-list"></div>
+            <div class="hint" id="musicQueueHint" title="官方服务器只广播队列数量，不回传完整待播列表。这里只显示本机从官方队列事件中记录到的歌曲；更早加入或其他客户端加入的歌曲可能只显示未知数量。">仅显示本机记录到的队列项；官方不回传完整待播列表。</div>
+        </div>
         <div id="musicTabFav" class="music-tab-panel">
             <div class="hint" id="musicFavHint">收藏夹里还没有歌曲。</div>
             <div id="musicFavList" class="music-lib"></div>
@@ -188,7 +283,7 @@
             <div class="hint" id="musicHistoryHint">还没有播放记录。</div>
             <div id="musicHistoryList" class="music-lib"></div>
         </div>
-        <div class="hint" id="musicLibraryHint" style="margin-top:8px;">收藏和历史只保存歌名与歌手，重新点播时会重新找源并确认播放；会先尝试上次仍可用的播放地址，失效后再搜索。搜歌可能找不回完全同一个版本，不在网易/QQ 曲库里的外部直链音频也可能无法重播。</div>
+        <div class="hint" id="musicLibraryHint" style="margin-top:8px;" title="收藏和历史只保存歌名与歌手，重新点播时会重新找源并确认播放；会先尝试上次仍可用的播放地址，失效后再搜索。搜歌可能找不回完全同一个版本，不在网易/QQ 曲库里的外部直链音频也可能无法重播。">收藏/历史只存歌名与歌手，点播时会重新找源加入官方队列。</div>
     </div>
 </div>
 
@@ -200,6 +295,7 @@
             <div class="sec-title">配色主题</div>
             <div id="themeGrid" class="theme-grid"></div>
             <div class="hint">点击即可切换并自动记住（保存在当前浏览器）；只影响面板外观，不会改动账号配置。</div>
+            <div class="hint" id="skinPackHint">皮肤包：把皮肤文件夹或 .zip 放到客户端 data/skins/，打开本页会自动识别。</div>
 
             <div class="sec-title" style="margin-top:14px;">界面字体</div>
             <div class="field row2">
@@ -278,6 +374,31 @@
     </div>
 </div>
 
+<!-- 启动时发现新版本的更新弹窗 -->
+<div class="modal-mask update-mask" id="updateMask" aria-hidden="true">
+    <div class="modal update-modal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle" aria-describedby="updateModalStatus">
+        <div class="mhead">
+            <span id="updateModalTitle">🎉 发现新版本</span>
+            <button type="button" class="mx" id="updateModalClose" title="暂不更新" aria-label="暂不更新">✖</button>
+        </div>
+        <div class="mbody update-modal-body">
+            <div class="update-modal-head">
+                <strong id="updateModalVersion" class="update-modal-version"></strong>
+                <span id="updateModalCurrent" class="update-modal-current"></span>
+            </div>
+            <div class="update-modal-notes-label">更新简介</div>
+            <div id="updateModalNotes" class="update-modal-notes"></div>
+            <div id="updateModalStatus" class="update-status" role="status" aria-live="polite"></div>
+            <div id="updateModalDetail" class="update-detail" hidden></div>
+            <div class="update-modal-hint">更新会保留当前配置、账号与 data/ 数据，完成后客户端会自动重启并刷新面板。</div>
+            <div class="update-modal-actions">
+                <button type="button" id="btnUpdateLater">暂不更新</button>
+                <button type="button" id="btnUpdateNow" class="primary update-install">⬇️ 立即更新</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- 大厅 -->
 <div class="modal-mask" id="loungeMask">
     <div class="modal">
@@ -285,7 +406,7 @@
         <div class="mbody">
             <div class="lounge-toolbar">
                 <button type="button" id="btnLoungeCreate" class="primary">🏠 创建房间</button>
-                <button type="button" id="btnLoungeSort" title="切换大厅排序">🕒 时长：最长→最短</button>
+                <button type="button" id="btnLoungeSort" title="切换大厅排序">📋 DRRR 原生排序</button>
                 <div class="lounge-lang-filter" id="loungeLangFilter">
                     <button type="button" id="btnLoungeLang" title="按语言筛选大厅房间（可多选）" aria-haspopup="true">＋ 语言</button>
                     <div class="lounge-lang-menu" id="loungeLangMenu" hidden></div>
@@ -327,12 +448,13 @@
     </div>
 </div>
 
+<script src="/public/drrr-avatars.js"></script>
 <script src="/public/avatar-palettes.js"></script>
 <script src="/public/bot-commands.js"></script>
 <script src="/public/bot-events.js"></script>
 <script src="/public/personal.js"></script>
 <script src="/public/app.js"></script>
-<!-- 临时聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
+<!-- 聊天记录查看器（模块化；移除本行与本文件即可整块去掉） -->
 <script src="/public/temp-log-viewer.js"></script>
 <!-- 一起看视频（模块化；移除本行、watch-together.js/css 与 index.html 的 #btnWatch 即可整块去掉） -->
 <script src="/public/watch-mse.js"></script>

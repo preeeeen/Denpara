@@ -62,14 +62,19 @@ const DEFAULT_ALLOW = {
         /^\/api\/lounge$/,
         /^\/api\/banlist$/,
         /^\/api\/music\/search$/,
+        /^\/api\/music\/cover$/,
         /^\/api\/fonts$/,
         /^\/api\/fonts\/file$/,
+        /^\/api\/skins$/,
+        /^\/skins\//,
         /^\/api\/watch\/state$/,
         /^\/api\/watch\/config$/,
         /^\/api\/watch\/health$/,
         /^\/api\/watch\/time$/,
         /^\/api\/watch\/proxy$/,
         /^\/api\/watch\/danmaku$/,
+        /^\/api\/watch\/search$/,
+        /^\/api\/watch\/search\/sources$/,
         /^\/api\/watch\/drrr\/peek$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/stream$/,
         /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+$/
@@ -85,8 +90,9 @@ const DEFAULT_ALLOW = {
         /^\/api\/watch\/connect$/,
         /^\/api\/watch\/config$/,
         /^\/api\/watch\/resolve$/,
+        /^\/api\/watch\/search\/parse$/,
         /^\/api\/watch\/drrr\/enter$/,
-        /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/(?:join|leave|heartbeat|state|chat)$/
+        /^\/api\/watch\/rooms\/[A-Za-z0-9_-]+\/(?:join|leave|heartbeat|ready|state|chat|playlist|kick)$/
     ]
 };
 
@@ -105,7 +111,8 @@ const DEFAULT_POST_ACTIONS = new Map([
  */
 const DEFAULT_POST_FIELDS = new Map([
     ['/api/watch/connect', new Set(['enabled'])],
-    ['/api/watch/config', new Set(['enabled'])]
+    ['/api/watch/config', new Set(['enabled'])],
+    ['/api/watch/search/parse', new Set(['source', 'url', 'title'])]
 ]);
 
 const SENSITIVE_KEY_EXACT = new Set([
@@ -682,7 +689,8 @@ class LanShareServer {
     /**
      * POST 动作/字段级白名单：
      * - /api/room、/api/accounts 解析 JSON body 校验 action；
-     * - /api/watch/connect|config 只允许携带 enabled 字段（分享端不能改同步服务地址/令牌）。
+     * - /api/watch/connect|config 只允许携带 enabled 字段（分享端不能改同步服务地址/令牌）；
+     * - /api/watch/search/parse 只允许 source/url/title 三个字段。
      */
     _postActionAllowed(pathname, bodyBuf) {
         const actions = DEFAULT_POST_ACTIONS.get(pathname);
@@ -866,7 +874,9 @@ class LanShareServer {
         for (const [k, v] of Object.entries(upRes.headers)) {
             const lk = k.toLowerCase();
             if (lk.startsWith('access-control-')) continue;
-            if (['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'proxy-authenticate', 'trailer', 'upgrade'].includes(lk)) continue;
+            // 不转发上游的 content-length：JSON/SSE 会重新计算脱敏后的响应长度，
+            // 透传旧长度会导致重复 Content-Length 或长度不匹配，浏览器 fetch 直接失败（手机端所有 JSON 接口不可用）。
+            if (['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'proxy-authenticate', 'trailer', 'upgrade', 'content-length'].includes(lk)) continue;
             baseHeaders[k] = v;
         }
         baseHeaders['X-Content-Type-Options'] = 'nosniff';
@@ -874,6 +884,8 @@ class LanShareServer {
 
         // SSE：逐行脱敏 data: JSON
         if (ctype.includes('text/event-stream')) {
+            delete baseHeaders['content-type'];
+            delete baseHeaders['Content-Type'];
             res.writeHead(status, {
                 ...baseHeaders,
                 'Content-Type': ctype || 'text/event-stream; charset=utf-8',
@@ -915,6 +927,12 @@ class LanShareServer {
 
         // JSON：整包读取后递归脱敏
         if (ctype.includes('application/json')) {
+            // 脱敏后正文长度会变化，必须丢掉上游原始的 content-length，只保留下方重算的值。
+            // 注意 Node 的响应头对象区分大小写，这里两种写法都要清掉，避免同时发出两个 Content-Length。
+            delete baseHeaders['content-length'];
+            delete baseHeaders['Content-Length'];
+            delete baseHeaders['content-type'];
+            delete baseHeaders['Content-Type'];
             const chunks = [];
             let size = 0;
             let aborted = false;
@@ -938,7 +956,11 @@ class LanShareServer {
                     this._json(res, 502, { ok: false, error: '响应脱敏失败' });
                     return;
                 }
-                const redacted = (url && url.pathname === '/api/watch/state')
+                // 一起看状态与配置接口都携带同一个 config 白名单对象；/api/watch/connect|config
+                // 的响应也必须走同一白名单，否则分享端会把 config 整块替换成 "[REDACTED]"，
+                // 手机端拿不到 enabled/locked 等字段，表现为一起看开关失效或双端状态不一致。
+                const watchConfigPaths = ['/api/watch/state', '/api/watch/connect', '/api/watch/config'];
+                const redacted = (url && watchConfigPaths.includes(url.pathname))
                     ? redactWatchStatePayload(obj)
                     : redactJson(obj);
                 const body = safeJsonStringify(redacted);
