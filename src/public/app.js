@@ -6518,7 +6518,8 @@ function npMusicBoxText() {
     const mu = st.music || {};
     const info = npInfo(mu.np || (st.room && st.room.np));
     if (!info) return '当前没有播放音乐（在下方搜索并点播，或在房间发送「/点播 歌名」）';
-    return '♪ 当前播放：' + info.title + (info.url ? '' : '（无可用播放地址）');
+    const ended = npEnded(info, audio);
+    return '♪ ' + (ended ? '已结束：' : '当前播放：') + info.title + (info.url ? '' : '（无可用播放地址）');
 }
 /**
  * 后端轻量 room-np 广播：同时承载“换歌”与同 np 的新鲜度心跳。
@@ -7485,6 +7486,11 @@ function updateNpBar() {
 }
 function npTick() {
     updateNpBar();
+    const box = $('npBox');
+    if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+        box.textContent = npMusicBoxText();
+        renderMusicQueueCurrentFromState();
+    }
     const info = npActiveInfo();
     if (!info) return;
     if (npWantedPlay) {
@@ -7495,10 +7501,6 @@ function npTick() {
                 try { audio.currentTime = pos; } catch { /* 忽略 */ }
             }
         }
-    }
-    const box = $('npBox');
-    if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
-        box.textContent = npMusicBoxText();
     }
 }
 // ---------------- 同步听音量（默认 30%，每次调整写入 localStorage，刷新/下次打开沿用） ----------------
@@ -10946,6 +10948,33 @@ function musicQueueSourceLabel(src) {
     if (s === 'direct') return '直链';
     return '';
 }
+function renderMusicQueueCurrentFromState() {
+    const mu = (S.state && S.state.music) || {};
+    const curBox = $('musicQueueCurrent');
+    if (!curBox) return;
+    curBox.innerHTML = '';
+    const info = npInfo(mu.np || (S.state && S.state.room && S.state.room.np));
+    const ico = document.createElement('span');
+    ico.className = 'qico';
+    ico.textContent = info ? '♪' : '·';
+    const infoBox = document.createElement('div');
+    infoBox.className = 'qinfo';
+    const title = document.createElement('div');
+    title.className = 'qtitle';
+    const meta = document.createElement('div');
+    meta.className = 'qmeta';
+    if (info) {
+        const ended = npEnded(info, $('npAudio'));
+        title.textContent = info.title || '未知歌曲';
+        meta.textContent = ended ? '已结束' : (info.url ? '正在播放' : '暂无可用播放地址');
+    } else {
+        title.textContent = '当前没有播放';
+        meta.textContent = '在搜索页点播或发送 /点播 歌名，加入官方队列';
+    }
+    title.title = title.textContent;
+    infoBox.append(title, meta);
+    curBox.append(ico, infoBox);
+}
 function renderMusicQueueFromState() {
     const mu = (S.state && S.state.music) || {};
     const q = mu.queue && typeof mu.queue === 'object' ? mu.queue : {};
@@ -10953,30 +10982,7 @@ function renderMusicQueueFromState() {
     const unknown = Math.max(0, Number(q.unknownCount) || 0);
     const countEl = $('musicQueueTabCount');
     if (countEl) countEl.textContent = (items.length + unknown) > 0 ? String(items.length + unknown) : '';
-    const curBox = $('musicQueueCurrent');
-    if (curBox) {
-        curBox.innerHTML = '';
-        const info = npInfo(mu.np || (S.state && S.state.room && S.state.room.np));
-        const ico = document.createElement('span');
-        ico.className = 'qico';
-        ico.textContent = info ? '♪' : '·';
-        const infoBox = document.createElement('div');
-        infoBox.className = 'qinfo';
-        const title = document.createElement('div');
-        title.className = 'qtitle';
-        const meta = document.createElement('div');
-        meta.className = 'qmeta';
-        if (info) {
-            title.textContent = info.title || '未知歌曲';
-            meta.textContent = info.url ? '正在播放' : '暂无可用播放地址';
-        } else {
-            title.textContent = '当前没有播放';
-            meta.textContent = '在搜索页点播或发送 /点播 歌名，加入官方队列';
-        }
-        title.title = title.textContent;
-        infoBox.append(title, meta);
-        curBox.append(ico, infoBox);
-    }
+    renderMusicQueueCurrentFromState();
     const list = $('musicQueueList');
     if (!list) return;
     list.innerHTML = '';
