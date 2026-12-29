@@ -14,7 +14,6 @@
     const MAX_ALIAS_LENGTH = 24;
     const MAX_ALIASES_PER_COMMAND = 10;
     const MAX_REPLY_LENGTH = 140;
-    const MAX_COMMAND_WHITELIST_ENTRIES = 200;
     const ALIAS_SPLIT_RE = /[,，\r\n]+/;
     const DEFAULT_HOST_HANDOVER_REPLY = '恭迎{user}登基喵~';
 
@@ -50,7 +49,9 @@
         { id: 'album-stop', group: 'music', label: '结束专辑', defaults: ['/结束专辑', '/停止专辑', '/取消专辑'], argMode: 'none', replyable: true },
         { id: 'album-resume', group: 'music', label: '继续专辑', defaults: ['/继续专辑', '/继续播放专辑', '/接着专辑', '/接着播放专辑'], argMode: 'none', replyable: true },
         { id: 'fm-start', group: 'music', label: '开始 FM 漫游', defaults: ['/FM漫游'], argMode: 'none', note: 'FM 大小写不敏感', replyable: true },
-        { id: 'fm-stop', group: 'music', label: '结束 FM 漫游', defaults: ['/FM结束', '/FM停止', '/FM关掉', '/FM停'], argMode: 'none', note: 'FM 大小写不敏感', replyable: true }
+        { id: 'fm-stop', group: 'music', label: '结束 FM 漫游', defaults: ['/FM结束', '/FM停止', '/FM关掉', '/FM停'], argMode: 'none', note: 'FM 大小写不敏感', replyable: true },
+        { id: 'queue-skip', group: 'music', label: '跳过当前歌曲', defaults: ['/跳过'], argMode: 'none', note: '跳过官方播放列表当前歌曲；受「仅授权成员可点歌」开关限制', replyable: true },
+        { id: 'queue-clear', group: 'music', label: '清空播放列表', defaults: ['/清空队列', '/清空播放列表'], argMode: 'none', note: '清空官方播放列表待播队列，不停止当前歌曲；受「仅授权成员可点歌」开关限制', replyable: true }
     ];
 
     const COMMAND_MAP = {};
@@ -65,7 +66,7 @@
 
     const GROUPS = [
         { key: 'master', title: '主人指令' },
-        { key: 'music', title: '点歌指令（公开）' }
+        { key: 'music', title: '点歌指令' }
     ];
 
     function hasOwn(obj, key) {
@@ -271,6 +272,13 @@
 
     function legacyMusicCandidates(t) {
         const out = [];
+// 官方队列控制：跳过 / 清空待播队列（受仅授权成员可点歌开关限制；不占点歌冷却）
+        if (/^[\/／]\s*跳过\s*$/.test(t)) {
+            out.push({ id: 'queue-skip', arg: '', alias: '/跳过' });
+        }
+        if (/^[\/／]\s*清空(?:队列|播放列表)\s*$/.test(t)) {
+            out.push({ id: 'queue-clear', arg: '', alias: '/清空队列' });
+        }
         // FM 指令：旧正则不要求结尾（保留旧宽松行为），FM 大小写不敏感
         if (/^[\/／]\s*[Ff][Mm]\s*(结束|停止|关掉|停)/.test(t)) {
             out.push({ id: 'fm-stop', arg: '', alias: '/FM结束' });
@@ -453,7 +461,7 @@
         return out;
     }
 
-    // ---------------- 自定义失败回复（22 条指令独立开关 + 模板，默认关闭留白） ----------------
+    // ---------------- 自定义失败回复（24 条指令独立开关 + 模板，默认关闭留白） ----------------
     // 位置：accounts[].ai.commandFailureReplies = { [commandId]: { enabled:boolean, text:string } }。
     // 关闭：该指令失败/无权限/用法错误/未在运行时不发送任何失败回复。
     // 开启：非空模板用普通消息替代原失败提示；留空沿用原默认失败提示（原本没有提示的保持不回复）。
@@ -499,7 +507,7 @@
         return { ok: true, value };
     }
 
-    /** 宽容规范化（加载旧配置/快照用）：22 键齐全，显式关闭/空串保留，坏项回退关闭空串 */
+    /** 宽容规范化（加载旧配置/快照用）：24 键齐全，显式关闭/空串保留，坏项回退关闭空串 */
     function sanitizeCommandFailureReplies(raw) {
         const out = defaultCommandFailureReplies();
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
@@ -515,109 +523,10 @@
         return out;
     }
 
-    // ---------------- Bot 指令白名单（独立于保护白名单） ----------------
-    // 位置：accounts[].ai.commandWhitelist = { enabled:boolean, entries:[{name,tripcode}] }。
-    // 只控制 bot 是否执行聊天指令，不参与保护白名单/封禁豁免/AI 回复筛选。
-
-    function defaultCommandWhitelist() {
-        return { enabled: false, entries: [] };
-    }
-
-    /** 规范化单条指令白名单身份；有 Tripcode 时只按 Tripcode 匹配，无 Tripcode 才按名字完全一致匹配 */
-    function normalizeCommandWhitelistEntry(raw) {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-        const nameRaw = raw.name === undefined ? '' : raw.name;
-        const tcRaw = raw.tripcode === undefined ? '' : raw.tripcode;
-        if (typeof nameRaw !== 'string' || typeof tcRaw !== 'string') return null;
-        const name = nameRaw.trim();
-        const tripcode = tcRaw.trim().replace(/^#/, '').trim();
-        if (!name && !tripcode) return null;
-        return { name, tripcode };
-    }
-
-    /** 严格校验（保存 / Bot 预设用）：返回 {ok:true, value} 或 {ok:false, error} */
-    function validateCommandWhitelist(raw) {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-            return { ok: false, error: '指令白名单格式不正确' };
-        }
-        if (typeof raw.enabled !== 'boolean') {
-            return { ok: false, error: '指令白名单开关必须为布尔值' };
-        }
-        if (!Array.isArray(raw.entries)) {
-            return { ok: false, error: '指令白名单名单格式不正确（应为数组）' };
-        }
-        const entries = [];
-        const seen = new Set();
-        for (let i = 0; i < raw.entries.length; i++) {
-            const item = raw.entries[i];
-            if (!item || typeof item !== 'object' || Array.isArray(item)) {
-                return { ok: false, error: '指令白名单第 ' + (i + 1) + ' 条格式不正确（应为 {name, tripcode}）' };
-            }
-            const nameRaw = item.name === undefined ? '' : item.name;
-            const tcRaw = item.tripcode === undefined ? '' : item.tripcode;
-            if (typeof nameRaw !== 'string' || typeof tcRaw !== 'string') {
-                return { ok: false, error: '指令白名单第 ' + (i + 1) + ' 条的 name/tripcode 必须为字符串' };
-            }
-            const entry = normalizeCommandWhitelistEntry({ name: nameRaw, tripcode: tcRaw });
-            if (!entry) {
-                return { ok: false, error: '指令白名单第 ' + (i + 1) + ' 条为空（至少填写名字或 Tripcode）' };
-            }
-            const key = entry.name + '\u0000' + entry.tripcode;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            entries.push(entry);
-            if (entries.length > MAX_COMMAND_WHITELIST_ENTRIES) {
-                return { ok: false, error: '指令白名单最多 ' + MAX_COMMAND_WHITELIST_ENTRIES + ' 条' };
-            }
-        }
-        return { ok: true, value: { enabled: raw.enabled, entries } };
-    }
-
-    /** 宽容规范化（加载旧配置用）：坏条目丢弃，缺省/坏数据回退为关闭的空名单 */
-    function sanitizeCommandWhitelist(raw) {
-        const out = defaultCommandWhitelist();
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-        out.enabled = raw.enabled === true;
-        if (!Array.isArray(raw.entries)) return out;
-        const seen = new Set();
-        for (const item of raw.entries) {
-            const entry = normalizeCommandWhitelistEntry(item);
-            if (!entry) continue;
-            const key = entry.name + '\u0000' + entry.tripcode;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            out.entries.push(entry);
-            if (out.entries.length >= MAX_COMMAND_WHITELIST_ENTRIES) break;
-        }
-        return out;
-    }
-
-    /** 运行时判断发言人是否允许发指令：未开启白名单恒 true；开启后空名单/无匹配一律 false */
-    function isCommandAllowed(talk, whitelist) {
-        if (!whitelist || typeof whitelist !== 'object' || whitelist.enabled !== true) return true;
-        const list = Array.isArray(whitelist.entries) ? whitelist.entries : [];
-        if (!list.length) return false;
-        const from = (talk && talk.from) || {};
-        const name = String(from.name || '').trim();
-        const tripcode = String(from.tripcode || (talk && talk.tripcode) || '').trim().replace(/^#/, '');
-        if (!name && !tripcode) return false;
-        for (const raw of list) {
-            const entry = normalizeCommandWhitelistEntry(raw);
-            if (!entry) continue;
-            if (entry.tripcode) {
-                if (tripcode && tripcode === entry.tripcode) return true;
-            } else if (name && name === entry.name) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     return {
         MAX_ALIAS_LENGTH,
         MAX_ALIASES_PER_COMMAND,
         MAX_REPLY_LENGTH,
-        MAX_COMMAND_WHITELIST_ENTRIES,
         DEFAULT_HOST_HANDOVER_REPLY,
         NATIVE_COMMANDS,
         GROUPS,
@@ -642,10 +551,6 @@
         defaultCommandFailureReplies,
         isFailureReplyable,
         validateCommandFailureReplies,
-        sanitizeCommandFailureReplies,
-        defaultCommandWhitelist,
-        validateCommandWhitelist,
-        sanitizeCommandWhitelist,
-        isCommandAllowed
+        sanitizeCommandFailureReplies
     };
 });

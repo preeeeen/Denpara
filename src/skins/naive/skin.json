@@ -1,0 +1,11 @@
+{
+  "id": "naive",
+  "name": "稚拙涂鸦",
+  "desc": "奶油纸 · 蜡笔色 · 手绘线条",
+  "colors": ["#e8543f", "#ffcf3f", "#3f7fd8"],
+  "bg": "#fff7e9",
+  "css": "skin.css",
+  "order": 3,
+  "author": "Denpara",
+  "version": "1.0.0"
+}

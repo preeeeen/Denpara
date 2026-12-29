@@ -6,7 +6,7 @@
 
 const { loadJSONFile, saveJSONFile } = require('./store');
 
-// DRRR 官方登录页可选头像（含 admin）↔ 主色（取官方头像 SVG 的主色相并调到深色背景可读）
+// DRRR 官方登录页可选头像（含 2x 变体）↔ 主色（取官方头像 SVG 的主色相并调到深色背景可读）
 const ICON_BASE_COLORS = {
     setton: '#9aa0aa',
     'setton-2x': '#9aa0aa',
@@ -30,8 +30,7 @@ const ICON_BASE_COLORS = {
     'kuromu-2x': '#d06be8',
     'gaki-2x': '#5fc27a',
     'ya-2x': '#9aa3b2',
-    'rotchi-2x': '#d4e34a',
-    admin: '#ff7a8a'
+    'rotchi-2x': '#d4e34a'
 };
 
 // ---------- 颜色工具 ----------

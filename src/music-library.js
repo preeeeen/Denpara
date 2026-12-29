@@ -105,7 +105,7 @@ function mergeLibraryEntry(base, extra) {
     if (!base.source && extra.source && extra.id) { base.source = extra.source; base.id = extra.id; }
     const baseAt = Number(base.lastUrlAt) || 0;
     const extraAt = Number(extra.lastUrlAt) || 0;
-    // 同毫秒内先后记录（自己点歌成功 + 轮询 np）时后合并的条目视为更新，避免旧直链把新确认地址顶掉。
+    // 同毫秒内先后记录（自己点歌成功 + np 快照）时后合并的条目视为更新，避免旧直链把新确认地址顶掉。
     if (extra.lastUrl && (!base.lastUrl || extraAt >= baseAt)) {
         base.lastUrl = extra.lastUrl;
         base.lastUrlAt = extraAt;

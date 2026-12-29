@@ -2,20 +2,23 @@
 
 本文件是随项目分发的通用发布检查清单。Windows 工作区的具体 GitHub 令牌/命令/内部说明**不放在公开仓库**，见工作区文档包的 `LOCAL-WORKSPACE.md`。
 
+> **⚠️ 一起看发布配置例外（强制）**：`src/watch.js` 顶部的 `LOCKED_WATCH_SYNC_URL` 与 `LOCKED_WATCH_ACCESS_TOKEN` 是一起看客户端连接共享同步服务所必需的内置配置，**不是脱敏对象**。发布到更新分支、构建发布 ZIP、跑发布前扫描时，必须原样保留这两个常量的真实值，严禁清空、打码、替换或移除；`src/watch.js` 的发布 blob 应直接来自本地源码。扫描时若命中这两个值，只允许它们存在于 `src/watch.js` 这一处；不得把它们另行写进 README、发布说明、回执、测试或文档。其它私人账号凭据、`config.json`、`data/`、Token、Cookie、session 仍必须排除并脱敏。
+
 ## 版本约定
 
 - 当前版本以 `package.json` 的 `version` 为准（`package-lock.json` 顶层与 `packages[""]` 同步）。本地改动未发布时版本号可能暂时保持不变，是否升版本由维护者决定。
 - GitHub 仓库：`preeeeen/Denpara`；更新放在版本分支（建议 `update/denpara-X.Y.Z`），**`main` 保持原样**，不直接向 `main` 提交，也不要自动开 PR 除非维护者明确要求。
-- 在线更新器只接受**版本号严格高于当前版本**的分支：分支名里的 `X.Y.Z` 或分支内 `package.json.version`，取较高者；同版本/低版本/无版本号分支会被忽略。发新版本时要提升 `package.json` 版本（建议分支名同时带版本号）。
+- 在线更新器只接受**版本号严格高于当前版本**的分支：分支名里的 `X.Y.Z`（或追加数字修订段如 `X.Y.Z.N`）或分支内 `package.json.version`，取较高者；同版本/低版本/无版本号分支会被忽略。版本比较按数字逐段进行，缺少的尾段按 0（`1.2.4.3 > 1.2.4`）；发新版本时要提升 `package.json` 版本（建议分支名同时带版本号）。
 
 ## 发布前检查
 
 - [ ] `package.json` / `package-lock.json` 版本一致，`node --check` 通过。
 - [ ] 启动器同时保留 Windows（`.bat`/`.vbs`）与 macOS（`启动器/*-macOS.command`）文件；`README.md`/`首次使用说明.txt`/`docs/文件结构.md` 的 macOS 说明不要回归丢失。
-- [ ] 更新 `docs/dev/history/CHANGELOG.md` 和需要时更新对应功能卡、`README.md`、`首次使用说明.txt`。
+- [ ] 只更新 `docs/dev/history/CHANGELOG.md` 的顶部当前节（新版本节放在最上方；旧版本归档到 `history/archive/CHANGELOG-<主>.<次>.md`），并更新对应功能卡、`README.md`、`首次使用说明.txt`、`docs/文件结构.md`。
 - [ ] 工作区改动没有真实 `config.json`、`.env*`、`data/`、`data/accounts/`、`session.json`、`chatlogs/`、`data/ai-presets.json`、`data/logs/`、`*.log`、`ai-presets.json`、`colors.json`、`watchdog-room.json`、API Key/Cookie/Tripcode/Token。
 - [ ] 源码/文档扫描高置信度密钥模式（`ghp_...`、`github_pat_...`、`sk-...`、`AIza...`、私钥、带密码 URL 等）。
 - [ ] 内部参考材料不打包进发布 zip。
+- [ ] 发布前跑：`node docs/dev/tools/check-docs.js`、`node docs/dev/tools/refresh-symbol-map.js --root . --check`、`node docs/dev/tools/sync-docs.js --to <工作区文档目录> --check`。
 
 ## 更新分支 / Release
 

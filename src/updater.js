@@ -24,26 +24,30 @@ const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES = 600 * 1024 * 1024;
 const MAX_EXTRACTED_FILES = 6000;
 const BACKUP_KEEP = 3;
+const MAX_UPDATE_NOTES_CHARS = 12000;
 
 // ---------------- 版本号比较（SemVer） ----------------
 
-/** 解析版本号：支持 1.2.3 / v1.2.3 / 1.2.3-rc.1（忽略 +build 元数据），非法返回 null */
+/** 解析版本号：支持 1.2.3 / v1.2.3 / 1.2.4.3 / 1.2.4.3-rc.1（忽略 +build 元数据），非法返回 null */
 function parseSemver(v) {
-    const m = String(v == null ? '' : v).trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/i);
+    const m = String(v == null ? '' : v).trim().match(/^v?(\d+(?:\.\d+){2,})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/i);
     if (!m) return null;
+    const parts = m[1].split('.').map(Number);
+    if (parts.some(n => !Number.isSafeInteger(n))) return null;
     return {
-        major: Number(m[1]),
-        minor: Number(m[2]),
-        patch: Number(m[3]),
-        prerelease: m[4] ? m[4].split('.') : []
+        major: parts[0],
+        minor: parts[1],
+        patch: parts[2],
+        parts,
+        prerelease: m[2] ? m[2].split('.') : []
     };
 }
 
-/** 规范化成 x.y.z[-pre]；非法返回空字符串 */
+/** 规范化成 x.y.z[.N…][-pre]；非法返回空字符串 */
 function normalizeVersion(v) {
     const p = parseSemver(v);
     if (!p) return '';
-    return `${p.major}.${p.minor}.${p.patch}` + (p.prerelease.length ? '-' + p.prerelease.join('.') : '');
+    return p.parts.join('.') + (p.prerelease.length ? '-' + p.prerelease.join('.') : '');
 }
 
 /** 比较两个 SemVer：a>b 返回 1，a<b 返回 -1，相等返回 0；非法版本视为最小 */
@@ -52,15 +56,18 @@ function compareVersions(a, b) {
     if (!pa && !pb) return 0;
     if (!pa) return -1;
     if (!pb) return 1;
-    for (const k of ['major', 'minor', 'patch']) {
-        if (pa[k] !== pb[k]) return pa[k] > pb[k] ? 1 : -1;
+    // 至少三段；四段修订号（如 1.2.4.3）按数字逐段比较，缺少的尾段按 0 处理（1.2.4.3 > 1.2.4）
+    const n = Math.max(pa.parts.length, pb.parts.length);
+    for (let i = 0; i < n; i++) {
+        const x = pa.parts[i] || 0, y = pb.parts[i] || 0;
+        if (x !== y) return x > y ? 1 : -1;
     }
     const ra = pa.prerelease, rb = pb.prerelease;
     if (!ra.length && !rb.length) return 0;
     if (!ra.length) return 1;      // 正式版 > 预发布版
     if (!rb.length) return -1;
-    const n = Math.max(ra.length, rb.length);
-    for (let i = 0; i < n; i++) {
+    const preLen = Math.max(ra.length, rb.length);
+    for (let i = 0; i < preLen; i++) {
         if (ra[i] === undefined) return -1;
         if (rb[i] === undefined) return 1;
         const x = ra[i], y = rb[i];
@@ -77,14 +84,14 @@ function compareVersions(a, b) {
 }
 
 /**
- * 从分支名提取版本号：例如 update/denpara-1.2.0、release/v1.2.0、v1.2.0、1.2.0-rc.1
+ * 从分支名提取版本号：例如 update/denpara-1.2.0、release/v1.2.4.1、v1.2.0、1.2.0-rc.1
  * 日期分支（2026-12-22）等不符合 x.y.z 的名字返回空字符串。
  */
 function versionFromBranch(branch) {
     const s = String(branch == null ? '' : branch).trim();
-    const m = s.match(/(?:^|[/_.@-])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/i);
+    const m = s.match(/(?:^|[/_.@-])v?(\d+(?:\.\d+){2,})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/i);
     if (!m) return '';
-    return normalizeVersion(`${m[1]}.${m[2]}.${m[3]}${m[4] ? '-' + m[4] : ''}`);
+    return normalizeVersion(`${m[1]}${m[2] ? '-' + m[2] : ''}`);
 }
 
 // ---------------- GitHub 配置 ----------------
@@ -353,6 +360,7 @@ class Updater {
         this.tmpRoot = opts.tmpRoot || os.tmpdir();
         this.retryDelayMs = Number.isFinite(Number(opts.retryDelayMs)) ? Math.max(0, Number(opts.retryDelayMs)) : 300;
         this._packageCache = new Map();   // `${branch}@${sha}` → { version }，同一分支提交内避免重复拉取 package.json
+        this._notesCache = new Map();     // `${branch}@${sha}` → UPDATE_NOTES.md 文本（仅缓存成功结果）
         this.state = 'idle';
         this.message = '';
         this.lastError = '';
@@ -489,7 +497,48 @@ class Updater {
         } catch { return null; }
     }
 
-    async _check() {
+    /** 规范化更新简介文本：去 BOM / 统一换行 / 截断超长内容，失败或空文件返回空串 */
+    _parseUpdateNotesText(text) {
+        let s = String(text == null ? '' : text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\u0000/g, '').trim();
+        if (!s) return '';
+        if (s.length > MAX_UPDATE_NOTES_CHARS) s = s.slice(0, MAX_UPDATE_NOTES_CHARS).trimEnd() + '\n…';
+        return s;
+    }
+
+    /** 读取目标分支（优先钉在检查到的 commit）根目录的 UPDATE_NOTES.md；失败不抛错，返回空串 */
+    async _fetchBranchUpdateNotes(branch, sha) {
+        const cacheKey = `${branch}@${sha || ''}`;
+        if (sha && this._notesCache.has(cacheKey)) return this._notesCache.get(cacheKey);
+        const ref = String(sha || branch || '');
+        if (!ref) return '';
+        const encoded = ref.split('/').map(encodeURIComponent).join('/');
+        const url = `${this.rawBase}/${this.repo}/${encoded}/UPDATE_NOTES.md?t=${this.now()}`;
+        let rawUnavailable = false;
+        try {
+            // 与 package.json 相同的快速路径：raw 只试一次短超时
+            const r = await this._requestRetry(url, { headers: { 'Cache-Control': 'no-cache' }, timeoutMs: 3000 }, 1);
+            if (r && r.ok) {
+                const notes = this._parseUpdateNotesText(await r.text());
+                if (notes && sha) this._notesCache.set(cacheKey, notes);
+                return notes;
+            }
+            if (!r || r.status !== 404) rawUnavailable = true;
+        } catch { rawUnavailable = true; }
+        if (!rawUnavailable) return '';
+        // raw.githubusercontent.com 不通时回退 GitHub API contents 接口
+        try {
+            const apiUrl = `${this.apiBase}/repos/${this.repo}/contents/UPDATE_NOTES.md?ref=${encodeURIComponent(ref)}&_=${this.now()}`;
+            const r = await this._requestRetry(apiUrl, { headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, timeoutMs: 15000 }, 2);
+            if (!r || !r.ok) return '';
+            const j = await r.json();
+            if (!j || Array.isArray(j) || j.encoding !== 'base64' || typeof j.content !== 'string') return '';
+            const notes = this._parseUpdateNotesText(Buffer.from(j.content.replace(/\s+/g, ''), 'base64').toString('utf8'));
+            if (notes && sha) this._notesCache.set(cacheKey, notes);
+            return notes;
+        } catch { return ''; }
+    }
+
+    async _check(options = {}) {
         const current = this.getCurrentVersion();
         const branches = await this._fetchBranches();
         const rows = new Array(branches.length);
@@ -515,6 +564,7 @@ class Updater {
         const candidates = list.filter(x => x.newer);
         candidates.sort((a, b) => (compareVersions(b.version, a.version) || ((a.branch === 'main' ? 0 : 1) - (b.branch === 'main' ? 0 : 1)) || a.branch.localeCompare(b.branch)));
         const best = candidates[0] || null;
+        const updateNotes = best && options.withNotes !== false ? await this._fetchBranchUpdateNotes(best.branch, best.sha) : '';
         return {
             ok: true,
             currentVersion: current,
@@ -523,6 +573,7 @@ class Updater {
             branch: best ? best.branch : '',
             commit: best ? best.sha : '',
             packageVersion: best ? best.packageVersion : '',
+            updateNotes: updateNotes || '',
             repo: this.repo,
             checkedAt: this.now(),
             checkedBranches: list.length,
@@ -663,7 +714,7 @@ class Updater {
         const fromVersion = this.getCurrentVersion();
         this._setState('checking', '正在检查可用的新版本…');
         let check;
-        try { check = await this._check(); }
+        try { check = await this._check({ withNotes: false }); }
         catch (e) {
             const msg = (e && e.message) || String(e);
             this.lastError = msg; this._setState('error', '检查更新失败：' + msg);
