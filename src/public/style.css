@@ -247,9 +247,14 @@ code { font-family: Consolas, monospace; background: var(--chip-bg); padding: 1p
     transition: transform .4s cubic-bezier(.34,1.56,.64,1), font-weight .35s ease, -webkit-text-stroke-width .35s ease, -webkit-text-stroke-color .35s ease;
 }
 .acct.type-chat .avatar { border-radius: 50%; }
-/* 聊天界面原生头像（全局设置「使用denpara头像」默认不勾选） */
+/* 聊天界面原生头像（全局设置「使用denpara头像」默认不勾选）
+   DRRR 原生 SVG 自带宽约 6.8% 的浅色外框；统一裁到 114% 并去掉账号头像内层描边，
+   让所有内置/自定义皮肤的账号栏头像都铺满内框，不露出那圈浅边（外圈状态环保留）。 */
 .acct .avatar.has-native-avatar {
     background-color: transparent;
+    background-position: center !important;
+    background-size: 114% 114% !important;
+    border-width: 0 !important;
     color: transparent;
     text-shadow: none;
     overflow: hidden;
@@ -259,6 +264,12 @@ code { font-family: Consolas, monospace; background: var(--chip-bg); padding: 1p
     background-color: transparent;
     color: transparent;
     text-shadow: none;
+}
+/* 消息头像通常还有各皮肤的 2px 边框，裁剪需比账号栏更紧一点：
+   118% 让 DRRR SVG 内圈的彩色画面正好铺到边框内缘，不露浅色外框。 */
+.talk .msg-av.has-native-avatar {
+    background-position: center !important;
+    background-size: 118% 118% !important;
 }
 .acct:hover .av-ring { transform: translateY(-1px); }
 /* 选中账号：不再画最外侧描边环，改为头像文字放大 + 加粗（Q 弹缩放动画在 .just-selected 上） */
