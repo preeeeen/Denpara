@@ -642,27 +642,7 @@
     filter: none;
     box-shadow: none;
 }
-/* 头像框右缘状态 LED（类型角标在左上、未读数字在右下，三者互不重叠） */
-:root[data-theme="va11"] .acct .av-ring::after {
-    content: "";
-    position: absolute;
-    right: 2px;
-    top: 50%;
-    z-index: 5;
-    width: 7px;
-    height: 7px;
-    margin-top: -3px;
-    border: 1px solid #0b0712;
-    border-radius: 1px;
-    background: var(--va-led, transparent);
-    box-shadow: none;
-    pointer-events: none;
-}
-:root[data-theme="va11"] .acct.mode-online { --va-led: #9cc3a4; }
-:root[data-theme="va11"] .acct.mode-half { --va-led: #ffb26b; }
-:root[data-theme="va11"] .acct.mode-full { --va-led: #a294b4; }
-:root[data-theme="va11"] .acct.mode-offline { --va-led: #ff6f7f; }
-/* 选中账号：左侧一根像素刻度条，与运行状态（LED/框色）分工 */
+/* 选中账号：左侧一根像素刻度条，与运行状态（框色）分工 */
 :root[data-theme="va11"] .acct.active::before {
     content: "";
     position: absolute;
