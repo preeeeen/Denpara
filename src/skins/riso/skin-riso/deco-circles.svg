@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216" viewBox="0 0 216 216">
+  <defs>
+    <pattern id="halftone" width="5" height="5" patternUnits="userSpaceOnUse">
+      <circle cx="1.2" cy="1.2" r="1" fill="#fffdf7" opacity=".55"/>
+    </pattern>
+    <clipPath id="clipPink"><circle cx="86" cy="132" r="68"/></clipPath>
+  </defs>
+  <circle cx="147" cy="84" r="68" fill="#0b78bd"/>
+  <circle cx="147" cy="84" r="68" fill="url(#halftone)"/>
+  <circle cx="86" cy="132" r="68" fill="#ff4fa3" opacity=".96"/>
+  <circle cx="86" cy="132" r="68" fill="url(#halftone)"/>
+  <g clip-path="url(#clipPink)">
+    <circle cx="147" cy="84" r="68" fill="#4a2a78"/>
+  </g>
+  <g fill="none" stroke="#1c1b19" stroke-width="1.5">
+    <path d="M2 8h14M9 1v14"/>
+    <path d="M194 187h14M201 180v14"/>
+  </g>
+  <text x="2" y="209" font-family="Cascadia Mono, Consolas, monospace" font-size="9.5" font-weight="700" letter-spacing="1.1" fill="#1c1b19">RISO / 02 INK</text>
+  <text x="214" y="209" text-anchor="end" font-family="Cascadia Mono, Consolas, monospace" font-size="8.5" font-weight="700" letter-spacing=".8" fill="#3f3a33">ISSUE 12 / 2026</text>
+</svg>

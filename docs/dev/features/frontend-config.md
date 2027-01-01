@@ -20,3 +20,7 @@
 
 - 名单与成员权限（2026-12-29）：`buildListSection(st,isBot)` 顶部保留 `.bot-autosave-bar` + `#listsAutosaveState`（只用于封禁名单 `#cfgBanlist`）；`bindListsAutoSave(root,isBot)` 只监听 `#cfgBanlist`，`readListSectionPayload('banlist') → {text}`，`flushListsAutoSave` POST `/api/banlist {action:'set'}`，成功后 `syncListSectionAfterSave` 回填 `S.state.banlist` 与文本框。bot 的成员权限区由 `bindMembersSection(root,isBot)` 绑定（气泡点击/添加按钮/`#cfgMusicAuthOnly`/`#cfgAiReplyOnly`）；两个开关分别 POST `/api/ai {action:'save', payload:{ai:{musicAuthOnly|replyOnly}}}` 并同步 `S.state.ai`。旧 `#cfgWhitelist`/`#cfg-owner`、`whitelist`/`owner` 自动保存作用域、`parseCombinedWhitelist`/`combinedWhitelistToLines`/`whitelistToLines`/`parseWhitelistLines` 全部移除。
 - AI 配置 → 触发不再渲染 `#cfg-reply-only`；`readRulesPayload` 不再收集 `replyOnly`，保存 AI 配置不会改它（开关只在名单 → 成员权限区即时保存）。AI 预设仍由服务端 `_preparePresetAi` 从当前账号带出 `replyOnly`，应用预设时生效。
+
+## 被 @ / 私聊专属提示音开关（2027-01-02）
+
+- 全局设置 → 音效小节新增 `#cfg-sound-mention`（`被 @ 或私聊时播放专属提示音`，回填 `st.client.mentionSound !== false`），位于消息效果音总开关与静音敲门声之间；`onchange` 立即 `POST /api/client/config {mentionSound}`，成功后合并 `S.state.client` 并 toast（开启时在总开关允许下试听 `mention` 音）；保存失败回滚勾选。旧配置缺字段按开启处理。该开关只控制专属声音：关闭后 @/私聊恢复普通消息音，视觉提醒（提醒条/账号标记/气泡高亮）不受影响；仍受全局总开关与按账号提示音开关约束，详见 [`frontend-chat.md`](frontend-chat.md) 与 [`config-storage.md`](config-storage.md)。

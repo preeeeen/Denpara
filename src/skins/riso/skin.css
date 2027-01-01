@@ -1,0 +1,3040 @@
+/* ============================================================
+   Denpara 客户端面板 —— 「孔版套色 / Riso」皮肤（theme id: riso）
+   设计语言：米色纸 + 墨黑 + 蓝 #0B78BD / 粉 #FF4FA3 双色错位印刷
+   · 纯 CSS 皮肤包：不执行脚本、不改 DOM、不依赖外部网络资源
+   · 图标与叠印圆为 skin-riso/ 内的原创 SVG，经 CSS mask / background 引用
+   · 所有规则限定在 :root[data-theme="riso"] 下（@keyframes / @font-face 除外）
+   · 动效：压印 / 套准。短、硬、不弹跳；prefers-reduced-motion 时停用位移
+   · 大圆装饰：固定在聊天区右缘、缩进 256px 抽屉覆盖区；抽屉滑入即盖住
+   ============================================================ */
+
+/* ---------- 设计令牌 ---------- */
+:root[data-theme="riso"] {
+    color-scheme: light;
+
+    /* 覆盖基础主题变量 */
+    --bg: #f2ecdf;
+    --bg-glow-1: rgba(255, 253, 247, .85);
+    --bg-glow-2: rgba(235, 227, 211, .88);
+    --panel: #fffdf7;
+    --panel-2: #ebe3d3;
+    --panel-solid: #fffdf7;
+    --input-bg: #fffdf7;
+    --hover: rgba(28, 27, 25, .06);
+    --line: rgba(28, 27, 25, .32);
+    --line-strong: #1c1b19;
+    --txt: #1c1b19;
+    --dim: #4b463f;
+    --muted: #6b6255;
+    --soft: #3f3a33;
+    --acc: #0b78bd;
+    --acc2: #0a5f96;
+    --acc3: #ff4fa3;
+    --acc-rgb: 11, 120, 189;
+    --ok: #0b78bd;
+    --ok-rgb: 11, 120, 189;
+    --warn: #b3286d;
+    --bad: #b3286d;
+    --bad-rgb: 179, 40, 109;
+    --nick: #0a5f96;
+    --bubble: #fffdf7;
+    --bubble-border: #1c1b19;
+    --bubble-self: #0b78bd;
+    --bubble-self-border: #1c1b19;
+    --sys-bg: #fffdf7;
+    --chip-bg: #fffdf7;
+    --chip-border: #1c1b19;
+    --np-bg: #f2ecdf;
+    --shadow: 6px 6px 0 rgba(28, 27, 25, .9);
+    --scroll: rgba(28, 27, 25, .42);
+
+    /* Riso 专用令牌 */
+    --riso-paper: #f2ecdf;
+    --riso-paper2: #fffdf7;
+    --riso-paper3: #f7f1e4;
+    --riso-side: #ebe3d3;
+    --riso-ink: #1c1b19;
+    --riso-blue: #0b78bd;
+    --riso-pink: #ff4fa3;
+    --riso-violet: #4a2a78;
+    --riso-pale-blue: #d9eaf4;
+    --riso-pale-pink: #fbdcec;
+    --riso-pink-deep: #b3286d;
+    --riso-dim: #4b463f;
+    --riso-muted: #6b6255;
+    --riso-mono: "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    --riso-dot: radial-gradient(rgba(28, 27, 25, .11) .65px, transparent .75px);
+    --riso-dot-soft: radial-gradient(rgba(28, 27, 25, .08) .65px, transparent .75px);
+    --riso-ease: cubic-bezier(.2, .8, .25, 1);
+    --riso-hover: 120ms;
+    --riso-press: 80ms;
+    --riso-out: 150ms;
+    --riso-pop: 140ms;
+}
+
+/* ---------- 关键帧（riso- 前缀） ---------- */
+@keyframes riso-stamp {
+    from { opacity: 0; transform: translateY(3px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@keyframes riso-pop {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@keyframes riso-toast-in {
+    from { opacity: 0; transform: translate(-50%, 8px); }
+    to { opacity: 1; transform: translate(-50%, 0); }
+}
+@keyframes riso-load-step {
+    0%, 100% { transform: rotate(0deg); background-color: var(--riso-blue); }
+    50% { transform: rotate(90deg); background-color: var(--riso-pink); }
+}
+
+/* ---------- 基础画布：纸色 + 网点 ---------- */
+:root[data-theme="riso"] body {
+    background-color: var(--riso-paper);
+    background-image:
+        var(--riso-dot),
+        radial-gradient(900px 520px at 86% -8%, rgba(255, 253, 247, .85), transparent 62%),
+        radial-gradient(700px 480px at 6% 106%, rgba(235, 227, 211, .85), transparent 62%);
+    background-size: 6px 6px, auto, auto;
+    background-attachment: fixed;
+    color: var(--riso-ink);
+    letter-spacing: .01em;
+    -webkit-font-smoothing: antialiased;
+    transition: none;
+}
+:root[data-theme="riso"] ::selection { background: var(--riso-pink); color: var(--riso-ink); }
+:root[data-theme="riso"] ::-webkit-scrollbar { width: 8px; height: 8px; }
+:root[data-theme="riso"] ::-webkit-scrollbar-track { background: transparent; }
+:root[data-theme="riso"] ::-webkit-scrollbar-thumb { background: rgba(28, 27, 25, .38); border-radius: 0; }
+:root[data-theme="riso"] ::-webkit-scrollbar-thumb:hover { background: var(--riso-ink); }
+:root[data-theme="riso"] a { color: var(--riso-blue); }
+:root[data-theme="riso"] code { background: var(--riso-paper3); border: 1.5px solid var(--riso-ink); border-radius: 0; color: var(--riso-ink); }
+:root[data-theme="riso"] :focus-visible { outline: 2px solid var(--riso-blue); outline-offset: 2px; }
+:root[data-theme="riso"] button:focus-visible,
+:root[data-theme="riso"] a:focus-visible,
+:root[data-theme="riso"] input:focus-visible,
+:root[data-theme="riso"] select:focus-visible,
+:root[data-theme="riso"] textarea:focus-visible {
+    outline: 2px solid var(--riso-blue);
+    outline-offset: 2px;
+}
+
+/* ---------- 通用按钮：纸签 + 墨框 + 硬投影 ---------- */
+:root[data-theme="riso"] button,
+:root[data-theme="riso"] .btn {
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-family: inherit;
+    font-weight: 700;
+    transition:
+        transform var(--riso-hover) var(--riso-ease),
+        box-shadow var(--riso-hover) var(--riso-ease),
+        background-color var(--riso-hover) steps(2, end),
+        color var(--riso-hover) steps(2, end),
+        border-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] button:hover,
+:root[data-theme="riso"] .btn:hover {
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+    filter: none;
+}
+:root[data-theme="riso"] button:active,
+:root[data-theme="riso"] .btn:active {
+    transform: translate(2px, 2px);
+    box-shadow: 0 0 0 var(--riso-ink);
+    transition-duration: var(--riso-press);
+}
+:root[data-theme="riso"] button:disabled,
+:root[data-theme="riso"] .btn:disabled {
+    opacity: .42;
+    cursor: not-allowed;
+    transform: none !important;
+    box-shadow: none;
+}
+:root[data-theme="riso"] button.primary,
+:root[data-theme="riso"] .btn.primary {
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+    font-weight: 800;
+}
+:root[data-theme="riso"] button.primary:hover,
+:root[data-theme="riso"] .btn.primary:hover {
+    background: #2b2722;
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-pink);
+    transform: translate(-1px, -1px);
+    filter: none;
+}
+:root[data-theme="riso"] button.primary:active,
+:root[data-theme="riso"] .btn.primary:active {
+    transform: translate(2px, 2px);
+    box-shadow: 0 0 0 var(--riso-ink);
+}
+:root[data-theme="riso"] button.on {
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    border-color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] button.off {
+    background: transparent;
+    color: var(--riso-soft);
+    border-style: dashed;
+    border-color: var(--riso-ink);
+    box-shadow: none;
+}
+
+/* 菜单项 / 页签 / 折叠头：不参与按钮抬升，避免整行位移 */
+:root[data-theme="riso"] .ctx-menu button,
+:root[data-theme="riso"] .mention-item,
+:root[data-theme="riso"] .tray-tab,
+:root[data-theme="riso"] .cfg-mod-head,
+:root[data-theme="riso"] .cfg-ai-tab,
+:root[data-theme="riso"] .music-tab,
+:root[data-theme="riso"] .log-err-head {
+    background: transparent;
+    color: var(--riso-ink);
+    border: 1.5px solid transparent;
+    border-radius: 0;
+    box-shadow: none;
+    transform: none !important;
+}
+:root[data-theme="riso"] .ctx-menu button:hover,
+:root[data-theme="riso"] .mention-item:hover,
+:root[data-theme="riso"] .mention-item.active,
+:root[data-theme="riso"] .tray-tab:hover,
+:root[data-theme="riso"] .cfg-mod-head:hover,
+:root[data-theme="riso"] .cfg-ai-tab:hover,
+:root[data-theme="riso"] .music-tab:hover,
+:root[data-theme="riso"] .log-err-head:hover {
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    border-color: var(--riso-ink);
+    box-shadow: none;
+    transform: none !important;
+}
+:root[data-theme="riso"] .tray-tab.on,
+:root[data-theme="riso"] .cfg-ai-tab.active,
+:root[data-theme="riso"] .music-tab.active {
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    font-weight: 800;
+}
+
+/* ---------- 输入框 / 表单通用 ---------- */
+:root[data-theme="riso"] .field input[type=text],
+:root[data-theme="riso"] .field input[type=password],
+:root[data-theme="riso"] .field input[type=number],
+:root[data-theme="riso"] .field select,
+:root[data-theme="riso"] .field textarea,
+:root[data-theme="riso"] .row-inline input[type=text],
+:root[data-theme="riso"] input[type=text],
+:root[data-theme="riso"] input[type=password],
+:root[data-theme="riso"] input[type=number],
+:root[data-theme="riso"] select,
+:root[data-theme="riso"] textarea {
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+}
+:root[data-theme="riso"] .field input:focus,
+:root[data-theme="riso"] .field textarea:focus,
+:root[data-theme="riso"] .field select:focus,
+:root[data-theme="riso"] .row-inline input:focus,
+:root[data-theme="riso"] input[type=text]:focus,
+:root[data-theme="riso"] input[type=password]:focus,
+:root[data-theme="riso"] input[type=number]:focus,
+:root[data-theme="riso"] select:focus,
+:root[data-theme="riso"] textarea:focus {
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+    transition: box-shadow var(--riso-press) steps(2, end);
+}
+:root[data-theme="riso"] input::placeholder,
+:root[data-theme="riso"] textarea::placeholder { color: #8a8274; opacity: 1; }
+:root[data-theme="riso"] input[type=checkbox],
+:root[data-theme="riso"] input[type=radio],
+:root[data-theme="riso"] input[type=range],
+:root[data-theme="riso"] .checks input,
+:root[data-theme="riso"] .host-opt-chk input[type=checkbox] { accent-color: var(--riso-blue); }
+:root[data-theme="riso"] input[type=file]::file-selector-button {
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-family: inherit;
+    font-weight: 700;
+}
+:root[data-theme="riso"] .checks label,
+:root[data-theme="riso"] .host-opt-chk {
+    background: var(--riso-paper2);
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    color: var(--riso-ink);
+    font-weight: 600;
+}
+:root[data-theme="riso"] .host-opt-chk:has(input:checked),
+:root[data-theme="riso"] .checks label:has(input:checked) {
+    background: var(--riso-pale-blue);
+    border-color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+    color: var(--riso-ink);
+}
+:root[data-theme="riso"] .capsule-box {
+    background: var(--riso-paper2);
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+}
+:root[data-theme="riso"] .capsule {
+    background: var(--riso-pale-blue);
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    color: var(--riso-ink);
+}
+:root[data-theme="riso"] .capsule button { color: var(--riso-pink-deep); background: transparent; border: 0; box-shadow: none; padding: 0 3px; }
+:root[data-theme="riso"] .capsule-input { background: transparent; border: 0; box-shadow: none; }
+
+/* ---------- 左侧账号栏 ---------- */
+:root[data-theme="riso"] #acctRail {
+    width: 60px;
+    background-color: var(--riso-side);
+    background-image: var(--riso-dot-soft);
+    background-size: 6px 6px;
+    border-right: 2px solid var(--riso-ink);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    padding: 10px 0 8px;
+}
+:root[data-theme="riso"] #acctList { gap: 10px; padding: 2px 0; }
+:root[data-theme="riso"] .acct {
+    position: relative;
+    width: 46px;
+    height: 46px;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+    transform: none !important;
+    transition: none;
+}
+:root[data-theme="riso"] .acct:hover { background: transparent; box-shadow: none; transform: none; }
+:root[data-theme="riso"] .acct .av-ring {
+    width: 44px;
+    height: 44px;
+    padding: 3px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+    transition: transform var(--riso-hover) var(--riso-ease), box-shadow var(--riso-hover) var(--riso-ease), background-color var(--riso-hover) steps(2, end), border-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] .acct.type-chat .av-ring { border-radius: 50%; }
+:root[data-theme="riso"] .acct .avatar {
+    width: 34px;
+    height: 34px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    font-size: 14px;
+    font-weight: 800;
+    text-shadow: none !important;
+    transition: filter var(--riso-hover) steps(2, end), opacity var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] .acct.type-chat .avatar { border-radius: 50%; }
+:root[data-theme="riso"] .acct.type-chat .av-ring .avatar.has-native-avatar { border-width: 0 !important; background-size: 114% 114% !important; }
+:root[data-theme="riso"] .acct:not(.active):hover .av-ring { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--riso-ink); }
+:root[data-theme="riso"] .acct.mode-online .av-ring { background: var(--riso-blue); box-shadow: 2px 2px 0 var(--riso-ink); }
+:root[data-theme="riso"] .acct.mode-half .av-ring {
+    background: linear-gradient(135deg, var(--riso-blue) 0 50%, var(--riso-paper2) 50% 100%);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .acct.mode-full .av-ring {
+    background: repeating-linear-gradient(45deg, var(--riso-ink) 0 1.5px, var(--riso-paper2) 1.5px 5px);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .acct.mode-full .avatar { filter: saturate(.3); opacity: .86; }
+:root[data-theme="riso"] .acct.mode-offline .av-ring {
+    background: var(--riso-paper2);
+    border-style: dotted;
+    border-color: #7a7163;
+    box-shadow: 2px 2px 0 #b8afa0;
+}
+:root[data-theme="riso"] .acct.mode-offline .avatar { filter: grayscale(.85); opacity: .55; border-color: #7a7163; }
+:root[data-theme="riso"] .acct.active .av-ring {
+    outline: 2px solid var(--riso-pink);
+    outline-offset: 2px;
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="riso"] .acct.active .type-badge { display: none; }
+:root[data-theme="riso"] .acct.active .avatar-text,
+:root[data-theme="riso"] .acct.active:hover .avatar-text {
+    transform: none !important;
+    font-weight: 800;
+    -webkit-text-stroke: 0 !important;
+}
+:root[data-theme="riso"] .acct.just-selected .av-ring,
+:root[data-theme="riso"] .acct.just-selected .avatar-text { animation: none; }
+:root[data-theme="riso"] .acct .type-badge {
+    left: -4px;
+    top: -4px;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 1.5px 1.5px 0 var(--riso-pink);
+    font-size: 0 !important;
+    line-height: 0;
+    opacity: 1;
+}
+:root[data-theme="riso"] .acct.type-chat .type-badge { display: none; }
+:root[data-theme="riso"] .acct.type-bot .type-badge::after {
+    content: "B";
+    font: 800 8.5px/1 var(--riso-mono);
+}
+:root[data-theme="riso"] .acct .unread {
+    right: -7px;
+    bottom: -6px;
+    min-width: 20px;
+    height: 19px;
+    padding: 0 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+    font: 800 10px/1 var(--riso-mono);
+    text-shadow: none;
+}
+:root[data-theme="riso"] .rail-bottom {
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 2px solid var(--riso-ink);
+}
+:root[data-theme="riso"] .rail-bottom button {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-family: inherit;
+    font-size: 0 !important;
+    line-height: 0;
+}
+:root[data-theme="riso"] .rail-bottom button::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 18px;
+    height: 18px;
+    background: currentColor;
+    -webkit-mask: var(--riso-ico) center / contain no-repeat;
+    mask: var(--riso-ico) center / contain no-repeat;
+}
+/* 四个底部按钮统一为“纸签 + 墨框 + 蓝版投影”，只用交替的粉/蓝角标与图标区分 */
+:root[data-theme="riso"] .rail-bottom button::after {
+    content: "";
+    position: absolute;
+    right: -5px;
+    top: -5px;
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-mark, var(--riso-pink));
+}
+:root[data-theme="riso"] .rail-bottom button:nth-of-type(odd) { --riso-mark: var(--riso-pink); }
+:root[data-theme="riso"] .rail-bottom button:nth-of-type(even) { --riso-mark: var(--riso-blue); }
+:root[data-theme="riso"] #btnAddAcct { --riso-ico: url("skin-riso/ic-plus.svg"); }
+:root[data-theme="riso"] #btnWatch { --riso-ico: url("skin-riso/ic-tv.svg"); }
+:root[data-theme="riso"] #btnTempLog { --riso-ico: url("skin-riso/ic-notes.svg"); }
+:root[data-theme="riso"] #btnAppearance { --riso-ico: url("skin-riso/ic-palette.svg"); }
+:root[data-theme="riso"] .rail-bottom button:hover {
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] .rail-bottom button:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+
+/* ---------- 顶栏 ---------- */
+:root[data-theme="riso"] #content > header {
+    background-color: var(--riso-paper2);
+    background-image: var(--riso-dot);
+    background-size: 6px 6px;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-bottom: 2px solid var(--riso-ink);
+    padding: 9px 16px;
+    gap: 11px;
+}
+:root[data-theme="riso"] #dot {
+    width: 10px;
+    height: 10px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-blue);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    transition: none;
+}
+:root[data-theme="riso"] #dot.st-online { background: var(--riso-blue); border-color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] #dot.st-half { background: linear-gradient(135deg, var(--riso-blue) 0 50%, var(--riso-paper2) 50% 100%); border-color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-ink); }
+:root[data-theme="riso"] #dot.st-full { background: repeating-linear-gradient(45deg, var(--riso-ink) 0 1.5px, var(--riso-paper2) 1.5px 4px); border-color: var(--riso-ink); box-shadow: none; }
+:root[data-theme="riso"] #dot.st-offline { background: var(--riso-paper2); border-style: dotted; border-color: #7a7163; box-shadow: none; }
+:root[data-theme="riso"] #dot.st-warn { background: var(--riso-pink); border-color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-ink); }
+:root[data-theme="riso"] #dot.st-bad { background: var(--riso-ink); border-color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] #profileName {
+    padding: 2px 7px 3px;
+    border: 2px solid var(--riso-ink);
+    background: var(--riso-pink);
+    color: var(--riso-ink) !important;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 14px;
+    font-weight: 800;
+    line-height: 1.1;
+    gap: 4px;
+    white-space: nowrap;
+}
+:root[data-theme="riso"] #profileName .ptc { color: var(--riso-ink); font-size: 10px; font-weight: 700; }
+:root[data-theme="riso"] #roomName { color: var(--riso-soft); font-size: 12px; }
+:root[data-theme="riso"] #roomName b,
+:root[data-theme="riso"] #roomName .top-rname { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] .top-actions { gap: 10px; }
+:root[data-theme="riso"] .top-actions button {
+    height: 34px;
+    padding: 0 13px 0 6px;
+    gap: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: .02em;
+    white-space: nowrap;
+}
+:root[data-theme="riso"] .top-actions .tb-ico {
+    position: relative;
+    width: 22px;
+    height: 22px;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper);
+    color: var(--riso-ink);
+    font-size: 0 !important;
+    line-height: 0;
+}
+:root[data-theme="riso"] .top-actions .tb-ico::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 13px;
+    height: 13px;
+    background: currentColor;
+    -webkit-mask: var(--riso-ico) center / contain no-repeat;
+    mask: var(--riso-ico) center / contain no-repeat;
+}
+:root[data-theme="riso"] #btnMusic { box-shadow: 2px 2px 0 var(--riso-blue); }
+:root[data-theme="riso"] #btnMusic .tb-ico { background: var(--riso-blue); color: var(--riso-paper2); --riso-ico: url("skin-riso/ic-music.svg"); }
+:root[data-theme="riso"] #btnLounge { box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] #btnLounge .tb-ico { background: var(--riso-pink); color: var(--riso-ink); --riso-ico: url("skin-riso/ic-globe.svg"); }
+:root[data-theme="riso"] #btnConfig.primary {
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] #btnConfig.primary .tb-ico { background: var(--riso-pink); color: var(--riso-ink); --riso-ico: url("skin-riso/ic-sliders.svg"); }
+:root[data-theme="riso"] #btnConfig.primary:hover { background: #2b2722; color: var(--riso-paper2); box-shadow: 3px 3px 0 var(--riso-pink); transform: translate(-1px, -1px); }
+:root[data-theme="riso"] .top-actions button:hover {
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] .top-actions button:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+
+/* ---------- 聊天区顶部走马条 + 叠印大圆（纯装饰） ---------- */
+:root[data-theme="riso"] #chatPane {
+    position: relative;
+    background-color: var(--riso-paper);
+    background-image: var(--riso-dot);
+    background-size: 6px 6px;
+}
+:root[data-theme="riso"] #chatPane::before {
+    content: "RISOGRAPH  ·  双色套印  ·  TWO INKS / ONE SHEET  ·  孔版印刷  ·  RISOGRAPH  ·  双色套印  ·  TWO INKS / ONE SHEET  ·  孔版印刷  ·  RISOGRAPH  ·  双色套印  ·  TWO INKS / ONE SHEET  ·  孔版印刷";
+    flex: 0 0 24px;
+    height: 24px;
+    display: block;
+    overflow: hidden;
+    align-items: center;
+    padding-left: 14px;
+    background: var(--riso-ink);
+    color: var(--riso-paper);
+    font: 600 9.5px/24px var(--riso-mono);
+    letter-spacing: .2em;
+    white-space: nowrap;
+    text-overflow: clip;
+}
+/* 叠印双圆：固定不动，缩进 256px 抽屉覆盖区（right 32 + width 216），抽屉滑入直接盖住 */
+:root[data-theme="riso"] #chatPane::after {
+    content: "";
+    position: absolute;
+    z-index: 0;
+    top: 70px;
+    right: 32px;
+    width: 216px;
+    height: 216px;
+    background: url("skin-riso/deco-circles.svg") center / contain no-repeat;
+    pointer-events: none;
+    user-select: none;
+    transition: none !important;
+    animation: none !important;
+}
+:root[data-theme="riso"] #chatPane > #chatBar,
+:root[data-theme="riso"] #chatPane > #talksWrap,
+:root[data-theme="riso"] #chatPane > #npBar,
+:root[data-theme="riso"] #chatPane > #trays,
+:root[data-theme="riso"] #chatPane > .composer {
+    position: relative;
+    z-index: 1;
+}
+
+/* ---------- 聊天栏 ---------- */
+:root[data-theme="riso"] #chatBar {
+    gap: 8px;
+    padding: 6px 18px;
+    background: transparent;
+    border-bottom: 1.5px solid var(--riso-ink);
+    color: #3f3a33;
+    font-size: 11.5px;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] #chatBar button {
+    height: 26px;
+    padding: 0 10px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: .02em;
+    line-height: 1;
+}
+:root[data-theme="riso"] #chatBar #btnChatBottom { box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] #chatBar button:hover {
+    background: var(--riso-paper3);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #chatBar #btnChatBottom:hover { box-shadow: 3px 3px 0 var(--riso-pink); }
+:root[data-theme="riso"] #chatBar button:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] #chatBar button:disabled { opacity: .42; box-shadow: none; transform: none; }
+:root[data-theme="riso"] #chatMeta { color: #4b463f; font-size: 11.5px; letter-spacing: .01em; }
+:root[data-theme="riso"] #acctModeHint { color: #6b6255; font-size: 11px; }
+:root[data-theme="riso"] #chatBar #chatMeta,
+:root[data-theme="riso"] #chatBar #acctModeHint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 消息列表 ---------- */
+:root[data-theme="riso"] #talksWrap { background: transparent; transition: none; }
+:root[data-theme="riso"] #talks { padding: 8px 0 12px; gap: 2px; background: transparent; }
+:root[data-theme="riso"] .talk {
+    padding: 5px 14px;
+    grid-template-columns: 40px minmax(0, 1fr);
+    column-gap: 12px;
+    background: transparent;
+    animation: none;
+}
+:root[data-theme="riso"] .talk:hover { background: transparent; }
+:root[data-theme="riso"] #talksWrap.bg-color .talk:hover { background: transparent; }
+:root[data-theme="riso"] .talk:last-child {
+    animation: riso-stamp var(--riso-pop) steps(3, end) both;
+}
+
+/* 消息头像：方章 + 角色投影 */
+:root[data-theme="riso"] .talk .msg-av {
+    width: 38px;
+    height: 38px;
+    margin-top: 1px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 15px;
+    font-weight: 800;
+    text-shadow: none !important;
+    overflow: hidden;
+}
+:root[data-theme="riso"] .talk.self .msg-av { box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] .talk.dm .msg-av { box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] .talk .msg-av.has-native-avatar { background-size: 118% 118% !important; }
+
+/* 署名行 */
+:root[data-theme="riso"] .talk .who {
+    align-items: center;
+    gap: 7px;
+    row-gap: 4px;
+    margin-bottom: 4px;
+    color: var(--riso-dim, #4b463f);
+    font-size: 12px;
+}
+:root[data-theme="riso"] .talk .who .nm {
+    font-size: calc(var(--ui-font-size) + 1.5px);
+    font-weight: 800;
+    letter-spacing: .01em;
+    line-height: 1.35;
+}
+:root[data-theme="riso"] .talk.self .who .nm { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .talk .who .dev {
+    padding: 1px 5px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    font: 700 9px/1.5 var(--riso-mono);
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .talk .who .dev.dev-icon {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--riso-soft);
+    font-size: 12px;
+    opacity: .8;
+}
+:root[data-theme="riso"] .talk .who .dmto {
+    padding: 1px 6px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pale-pink);
+    color: var(--riso-pink-deep);
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1.5;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .talk .who .qt {
+    color: var(--riso-muted, #6b6255);
+    font-style: normal;
+    font-size: 10px;
+    letter-spacing: .04em;
+}
+:root[data-theme="riso"] .talk .tstamp {
+    color: #6b6255;
+    font: 600 10px/1.4 var(--riso-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: .02em;
+}
+
+/* 气泡：普通消息 = 白纸 + 蓝版硬投影 */
+:root[data-theme="riso"] .talk .bubble {
+    position: relative;
+    width: fit-content;
+    max-width: min(640px, 100%);
+    padding: 7px 12px 8px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-blue);
+    font-size: calc(var(--ui-font-size) + 1.5px);
+    font-weight: 500;
+    line-height: 1.68;
+    letter-spacing: .01em;
+    overflow: visible;
+}
+:root[data-theme="riso"] .talk .bubble::before {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    left: -8px;
+    top: -8px;
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-blue);
+}
+:root[data-theme="riso"] .talk.self .bubble {
+    border-color: var(--riso-ink);
+    background: var(--riso-blue);
+    color: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] .talk.self .bubble::before { background: var(--riso-pink); }
+:root[data-theme="riso"] .talk.self .bubble .chat-link {
+    color: var(--riso-paper2);
+    background: none;
+    box-shadow: inset 0 -2px 0 var(--riso-pink);
+    text-decoration: none;
+}
+:root[data-theme="riso"] .talk.self .bubble .chat-quote {
+    border-left-color: var(--riso-pink);
+    background: rgba(255, 253, 247, .14);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 rgba(28, 27, 25, .55);
+}
+
+/* 轻言轻语 / /me：网点纸 + 虚线框 + 淡蓝错位影（自己为淡粉影），不抢主次 */
+:root[data-theme="riso"] .talk.quiet .bubble,
+:root[data-theme="riso"] .talk.me .bubble {
+    padding: 5px 10px 6px;
+    border: 1.5px dashed var(--riso-ink);
+    border-radius: 0;
+    background-color: var(--riso-paper3);
+    background-image: radial-gradient(rgba(28, 27, 25, .16) .6px, transparent .75px);
+    background-size: 4px 4px;
+    box-shadow: 3px 3px 0 rgba(11, 120, 189, .32);
+    color: #3f3a33;
+    font-size: calc(var(--ui-font-size) + .5px);
+    font-style: normal;
+    line-height: 1.58;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .talk.quiet .bubble::before,
+:root[data-theme="riso"] .talk.me .bubble::before { display: none; }
+:root[data-theme="riso"] .talk.self.quiet .bubble,
+:root[data-theme="riso"] .talk.self.me .bubble {
+    background-color: var(--riso-blue);
+    background-image: radial-gradient(rgba(255, 253, 247, .25) .6px, transparent .75px);
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 rgba(255, 79, 163, .34);
+    color: var(--riso-paper2);
+}
+
+/* 私聊：粉票根 + 竖排“私” + 右缘虚线撕口 + 蓝版投影 */
+:root[data-theme="riso"] .talk.dm .bubble {
+    margin-top: 1px;
+    padding: 7px 12px 8px 34px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pale-pink);
+    color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-blue);
+    font-size: calc(var(--ui-font-size) + 1.5px);
+    font-style: normal;
+    line-height: 1.68;
+}
+:root[data-theme="riso"] .talk.dm .bubble::before {
+    content: "私";
+    position: absolute;
+    z-index: 2;
+    left: -2px;
+    top: -2px;
+    bottom: -2px;
+    width: 22px;
+    height: auto;
+    display: grid;
+    place-items: center;
+    border: 2px solid var(--riso-ink);
+    border-right-style: dashed;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    font: 800 12px/1 var(--ui-font);
+    writing-mode: vertical-rl;
+    letter-spacing: .1em;
+}
+:root[data-theme="riso"] .talk.dm .bubble::after {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    right: -8px;
+    top: -8px;
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper2);
+}
+:root[data-theme="riso"] .talk.dm .bubble .chat-link { color: #0a5f96; }
+:root[data-theme="riso"] .talk.dm .bubble .chat-url-chip { background: var(--riso-paper2); color: var(--riso-ink); border-color: var(--riso-ink); }
+
+/* 气泡内富内容 */
+:root[data-theme="riso"] .talk .x .chat-link {
+    padding: 0 2px;
+    color: #0a5f96;
+    font-weight: 800;
+    text-decoration: none;
+    background: linear-gradient(transparent 58%, rgba(255, 79, 163, .55) 58%, rgba(255, 79, 163, .55) 90%, transparent 90%);
+    word-break: break-all;
+}
+:root[data-theme="riso"] .talk .x .chat-link:hover {
+    color: var(--riso-ink);
+    background: var(--riso-pink);
+}
+:root[data-theme="riso"] .talk .x .chat-url-chip {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 7px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font: 700 10.5px/1.65 var(--riso-mono);
+    text-decoration: none;
+    vertical-align: baseline;
+}
+:root[data-theme="riso"] .talk .x .chat-url-chip:hover {
+    color: var(--riso-ink);
+    border-color: var(--riso-ink);
+    background: var(--riso-pale-blue);
+}
+:root[data-theme="riso"] .talk .x .chat-quote {
+    margin: 4px 0 6px;
+    padding: 6px 9px 6px 11px;
+    border: 1.5px solid var(--riso-ink);
+    border-left: 5px solid var(--riso-blue);
+    border-radius: 0;
+    background: var(--riso-pale-blue);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 rgba(28, 27, 25, .85);
+    font-size: 12px;
+    font-style: normal;
+    line-height: 1.6;
+}
+:root[data-theme="riso"] .talk .x .chat-img-link { margin: 6px 0 2px; }
+:root[data-theme="riso"] .talk .x .chat-img {
+    max-width: min(100%, 320px);
+    max-height: 200px;
+    padding: 3px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .talk .x .chat-img.broken { border: 0; box-shadow: none; padding: 0; }
+:root[data-theme="riso"] .talk .x code { font-family: var(--riso-mono); }
+
+/* 系统消息：入场券纸条 */
+:root[data-theme="riso"] .talk.system { padding: 3px 16px; }
+:root[data-theme="riso"] .talk.system .sysline {
+    position: relative;
+    display: inline-block;
+    max-width: 92%;
+    padding: 4px 10px 3px 12px;
+    border: 2px solid var(--riso-ink);
+    border-left: 6px solid var(--riso-blue);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .02em;
+    line-height: 1.35;
+    text-align: center;
+    transform: rotate(-.35deg);
+}
+:root[data-theme="riso"] .talk.system .sysline::before {
+    display: none;
+}
+:root[data-theme="riso"] .talk.system .sysline .sys-user {
+    padding: 0 1px;
+    color: #0a5f96;
+    font: inherit;
+    font-weight: 800;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    transform: none !important;
+}
+:root[data-theme="riso"] .talk.system .sysline .sys-user:hover,
+:root[data-theme="riso"] .talk.system .sysline .sys-user.open {
+    color: var(--riso-paper2);
+    background: var(--riso-ink);
+    text-decoration: none;
+}
+:root[data-theme="riso"] .talk.system.command-feedback .sysline {
+    border: 1.5px dashed var(--riso-ink);
+    border-left: 6px solid var(--riso-blue);
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 rgba(28, 27, 25, .75);
+    text-align: left;
+}
+:root[data-theme="riso"] .talk.system.command-feedback .sysline::before { display: none; }
+:root[data-theme="riso"] .talk.system.command-feedback .cmd-echo { color: #0a5f96; font-weight: 800; }
+
+/* 日期：墨底票面 + 两侧圆孔 + 粉版投影 */
+:root[data-theme="riso"] .talk.date-sep {
+    gap: 14px;
+    padding: 8px 16px 5px;
+}
+:root[data-theme="riso"] .talk.date-sep::before,
+:root[data-theme="riso"] .talk.date-sep::after {
+    content: "";
+    flex: 1 1 0;
+    height: 0;
+    max-width: 220px;
+    border-top: 2px dashed rgba(28, 27, 25, .38);
+}
+:root[data-theme="riso"] .talk.date-sep .date-sep-line {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 18px 3px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: .08em;
+    line-height: 1.3;
+    opacity: 1;
+    transform: rotate(-.4deg);
+}
+:root[data-theme="riso"] .talk.date-sep .date-sep-line::before,
+:root[data-theme="riso"] .talk.date-sep .date-sep-line::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    width: 8px;
+    height: 8px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 50%;
+    background: var(--riso-paper);
+    transform: translateY(-50%);
+}
+:root[data-theme="riso"] .talk.date-sep .date-sep-line::before { left: -5px; }
+:root[data-theme="riso"] .talk.date-sep .date-sep-line::after { right: -5px; }
+
+/* 换房 / 自己加入 / 加载中 */
+:root[data-theme="riso"] .talk.room-sep { padding: 8px 16px; }
+:root[data-theme="riso"] .talk.room-sep .room-sep-line {
+    gap: 8px;
+    padding: 4px 14px 3px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 11.5px;
+    font-weight: 800;
+    letter-spacing: .03em;
+}
+:root[data-theme="riso"] .talk.room-sep .room-sep-line::before,
+:root[data-theme="riso"] .talk.room-sep .room-sep-line::after {
+    width: 22px;
+    height: 2px;
+    border-radius: 0;
+    background: var(--riso-pink);
+}
+:root[data-theme="riso"] .talk.self-join { padding: 6px 16px; }
+:root[data-theme="riso"] .talk.self-join .self-join-line {
+    padding: 3px 14px;
+    border: 1.5px dashed var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+:root[data-theme="riso"] .talk.history-loading { color: var(--riso-soft); }
+:root[data-theme="riso"] .talk.history-loading .history-loading-line {
+    color: #4b463f;
+    font-size: 11.5px;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .talk.history-loading .history-loading-line::before {
+    width: 11px;
+    height: 11px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-blue);
+    animation: riso-load-step .8s steps(1, end) infinite;
+}
+
+/* 新消息悬浮票 */
+:root[data-theme="riso"] #btnChatNew.chat-new {
+    min-width: 40px;
+    height: 40px;
+    padding: 0 10px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-ink);
+    text-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    font-size: 13px;
+    font-weight: 800;
+    transition: transform var(--riso-hover) var(--riso-ease), box-shadow var(--riso-hover) var(--riso-ease), background-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] #btnChatNew.chat-new:hover {
+    background: #ff6bb2;
+    border-color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #btnChatNew.chat-new:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+
+/* 用户名卡片 */
+:root[data-theme="riso"] .user-pop-card {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 5px 5px 0 var(--riso-ink);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    color: var(--riso-ink);
+    animation: riso-pop var(--riso-pop) steps(3, end) both;
+}
+:root[data-theme="riso"] .user-pop-card .uc-av {
+    width: 38px;
+    height: 38px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    text-shadow: none;
+}
+:root[data-theme="riso"] .user-pop-card .uc-tc {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pale-blue);
+    color: var(--riso-ink);
+    font-family: var(--riso-mono);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .user-pop-card .uc-copy { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper2); box-shadow: 2px 2px 0 var(--riso-blue); }
+:root[data-theme="riso"] .user-pop-card .uc-copy:hover { color: var(--riso-ink); border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .user-pop-card .uc-tag { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper3); color: var(--riso-ink); box-shadow: 1.5px 1.5px 0 rgba(28, 27, 25, .55); }
+:root[data-theme="riso"] .user-pop-card .uc-tag-ok { background: var(--riso-pale-blue); border-color: var(--riso-ink); color: var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-tag-bad { background: var(--riso-pale-pink); border-color: var(--riso-ink); color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .user-pop-card .uc-tag-acc { background: var(--riso-paper3); border-color: var(--riso-ink); color: #0a5f96; }
+:root[data-theme="riso"] .user-pop-card .uc-tag-warn { color: var(--riso-pink-deep); border-color: var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-tag-muted { color: #6b6255; }
+:root[data-theme="riso"] .user-pop-card .uc-actions { border-top: 1.5px dashed rgba(28, 27, 25, .35); }
+:root[data-theme="riso"] .user-pop-card .uc-act {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    font-weight: 700;
+    box-shadow: 1.5px 1.5px 0 var(--riso-blue);
+    transition: transform var(--riso-hover) var(--riso-ease), box-shadow var(--riso-hover) var(--riso-ease), background-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] .user-pop-card .uc-act:hover:not(:disabled) { background: var(--riso-paper3); border-color: var(--riso-ink); color: var(--riso-ink); transform: translate(-1px, -1px); box-shadow: 2px 2px 0 var(--riso-blue); }
+:root[data-theme="riso"] .user-pop-card .uc-act:active:not(:disabled) { transform: translate(1px, 1px); box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-ban { color: var(--riso-pink-deep); border-color: var(--riso-ink); background: var(--riso-pale-pink); }
+:root[data-theme="riso"] .user-pop-card .uc-ban:hover:not(:disabled) { color: var(--riso-pink-deep); background: #f9cfe2; border-color: var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-whitelist { color: var(--riso-ink); border-color: var(--riso-ink); background: var(--riso-pale-blue); }
+:root[data-theme="riso"] .user-pop-card .uc-whitelist:hover:not(:disabled) { color: var(--riso-ink); background: #cbe3f0; border-color: var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-kick { color: var(--riso-pink-deep); border-color: var(--riso-ink); background: transparent; }
+:root[data-theme="riso"] .user-pop-card .uc-kick:hover:not(:disabled) { color: var(--riso-pink-deep); background: var(--riso-pale-pink); border-color: var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-history { color: #0a5f96; border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .user-pop-card .uc-history:hover:not(:disabled) { color: #0a5f96; background: var(--riso-pale-blue); border-color: var(--riso-ink); }
+:root[data-theme="riso"] .user-pop-card .uc-foot { border-top: 1.5px dashed rgba(28, 27, 25, .35); color: #6b6255; }
+:root[data-theme="riso"] .talk .who .nm.uc-trigger:hover { text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--riso-pink); text-underline-offset: 3px; }
+
+/* 图片查看器 basics */
+:root[data-theme="riso"] .img-viewer { background: rgba(28, 27, 25, .94); }
+:root[data-theme="riso"] .img-viewer .iv-img { border: 3px solid var(--riso-ink); background: var(--riso-paper2); box-shadow: 6px 6px 0 var(--riso-pink); }
+:root[data-theme="riso"] .img-viewer .iv-bar { background: var(--riso-paper2); border-top: 2px solid var(--riso-ink); }
+:root[data-theme="riso"] .img-viewer .iv-bar button { border: 2px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper2); color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-blue); font-family: inherit; font-weight: 700; }
+:root[data-theme="riso"] .img-viewer .iv-bar button:hover { background: var(--riso-paper3); color: var(--riso-ink); box-shadow: 3px 3px 0 var(--riso-blue); }
+:root[data-theme="riso"] .img-viewer .iv-scale { color: #4b463f; font-family: var(--riso-mono); }
+:root[data-theme="riso"] .img-viewer .iv-hint { color: rgba(255, 253, 247, .72); }
+:root[data-theme="riso"] .img-viewer .iv-bad { color: var(--riso-ink); background: var(--riso-paper2); border: 2px solid var(--riso-ink); }
+
+/* ---------- 同步听 ---------- */
+:root[data-theme="riso"] #npBar {
+    gap: 9px;
+    padding: 8px 18px;
+    border-top: 2px solid var(--riso-ink);
+    background: var(--riso-paper);
+    color: var(--riso-ink);
+    font-size: 12px;
+}
+:root[data-theme="riso"] #npBar #npRoomLock {
+    height: 25px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: .01em;
+}
+:root[data-theme="riso"] #npBar #npRoomLock .np-lock-ico {
+    width: 12px;
+    height: 12px;
+    flex: none;
+    display: inline-block;
+    background: currentColor;
+    -webkit-mask: url("skin-riso/ic-lock.svg") center / contain no-repeat;
+    mask: url("skin-riso/ic-lock.svg") center / contain no-repeat;
+    font-size: 0 !important;
+    color: inherit;
+    line-height: 0;
+}
+:root[data-theme="riso"] #npBar #npRoomLock:hover {
+    border-color: var(--riso-ink);
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #npBar #npRoomLock.locked {
+    border-color: var(--riso-ink);
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] #npRoomLock:disabled { opacity: .45; box-shadow: none; transform: none; }
+:root[data-theme="riso"] #npTitle {
+    color: var(--riso-ink);
+    font-size: 12.5px;
+    font-weight: 800;
+    letter-spacing: .01em;
+}
+:root[data-theme="riso"] #npTime {
+    color: #4b463f;
+    font: 600 10.5px/1 var(--riso-mono);
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] #npRoomNow {
+    padding: 2px 8px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 10.5px;
+}
+:root[data-theme="riso"] #npRoomNow .np-room-label { color: #4b463f; }
+:root[data-theme="riso"] #npRoomNow .np-room-title { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] #npBar #npSwitchViewed {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-blue);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+    font-weight: 800;
+}
+:root[data-theme="riso"] #npBar #npSwitchViewed:hover {
+    background: #0a6aa6;
+    border-color: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 3px 3px 0 var(--riso-ink);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #npBar #npSwitchViewed:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] #npPlay {
+    height: 28px;
+    padding: 0 11px;
+    gap: 5px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-blue);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: .03em;
+}
+:root[data-theme="riso"] #npPlay:hover:not(:disabled) {
+    background: #0a6aa6;
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #npPlay:active:not(:disabled) { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] #npPlay:disabled { opacity: .45; box-shadow: none; transform: none; }
+:root[data-theme="riso"] #npPlay .np-ico { font-size: 10px; line-height: 1; }
+:root[data-theme="riso"] #npVol {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 84px;
+    height: 16px;
+    margin: 0 2px;
+    background: transparent;
+    accent-color: var(--riso-blue);
+    cursor: pointer;
+}
+:root[data-theme="riso"] #npVol::-webkit-slider-runnable-track {
+    height: 7px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+}
+:root[data-theme="riso"] #npVol::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4.5px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-blue);
+    box-shadow: 1px 1px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] #npVol::-moz-range-track {
+    height: 7px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+}
+:root[data-theme="riso"] #npVol::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-blue);
+    box-shadow: 1px 1px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .npvol-val {
+    color: #4b463f;
+    font: 600 10.5px/1 var(--riso-mono);
+    letter-spacing: .01em;
+}
+:root[data-theme="riso"] #npOpen {
+    padding: 2px 8px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 10.5px;
+    font-weight: 800;
+    text-decoration: none;
+    white-space: nowrap;
+}
+:root[data-theme="riso"] #npOpen:hover { text-decoration: none; background: var(--riso-pale-blue); color: var(--riso-ink); }
+
+/* 空闲折叠态：虚线纸签；覆盖基础样式的高权重规则 */
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle {
+    background: transparent;
+    box-shadow: none;
+    border-top: 1.5px dashed var(--riso-ink);
+}
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle.np-idle-collapsed {
+    padding: 3px 18px;
+    min-height: 26px;
+    gap: 0;
+}
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle #npIdleToggle,
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle #npIdleToggle.np-idle-toggle,
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle.np-idle-collapsed #npIdleToggle,
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle.np-idle-collapsed #npIdleToggle.np-idle-toggle {
+    min-height: 26px;
+    height: auto;
+    padding: 2px 8px;
+    border: 1.5px dashed var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    transition: background-color var(--riso-hover) steps(2, end), box-shadow var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle #npIdleToggle:hover,
+:root[data-theme="riso"] #content #chatPane #npBar.np-idle #npIdleToggle:focus-visible {
+    border-color: var(--riso-ink);
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    outline: none;
+}
+:root[data-theme="riso"] .np-idle-ico { color: var(--riso-blue); }
+:root[data-theme="riso"] #npIdleText { color: var(--riso-ink); }
+:root[data-theme="riso"] .np-idle-end { color: var(--riso-ink); font-weight: 800; letter-spacing: .02em; }
+:root[data-theme="riso"] .np-idle-chev { color: var(--riso-pink-deep); transition: transform var(--riso-hover) var(--riso-ease); }
+:root[data-theme="riso"] #npBar.np-idle:not(.np-idle-collapsed) .np-idle-end { color: #4b463f; font-weight: 700; }
+
+/* 房间音乐锁信息框 */
+:root[data-theme="riso"] .np-lock-popover {
+    padding: 12px 13px 11px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+    font-size: 12px;
+    line-height: 1.55;
+}
+:root[data-theme="riso"] #npLockPopoverTitle { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] .np-lock-popover .np-lock-pop-close {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    font-size: 12px;
+    box-shadow: 1.5px 1.5px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .np-lock-pop-name {
+    margin: 8px 0 5px;
+    padding: 6px 8px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    font-weight: 700;
+}
+:root[data-theme="riso"] .np-lock-pop-status { color: #3f3a33; }
+:root[data-theme="riso"] .np-lock-pop-actions { border-top: 1.5px dashed rgba(28, 27, 25, .35); }
+:root[data-theme="riso"] .np-lock-popover #npLockPopoverUnlock {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 800;
+}
+:root[data-theme="riso"] .np-lock-popover #npLockPopoverUnlock:hover {
+    background: #ff6bb2;
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-ink);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] .np-lock-pop-note { color: #6b6255; font-size: 10px; }
+
+/* ---------- 思考与日志 ---------- */
+:root[data-theme="riso"] #trays {
+    border-top: 2px solid var(--riso-ink);
+    background: var(--riso-paper);
+}
+:root[data-theme="riso"] #traysToggle {
+    height: 32px;
+    padding: 0 18px;
+    gap: 7px;
+    color: #3f3a33;
+    font-size: 11.5px;
+    transition: background-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] #traysToggle:hover { background: transparent; color: var(--riso-ink); }
+:root[data-theme="riso"] #traysToggle .tr-title { color: var(--riso-ink); font-weight: 800; letter-spacing: .02em; }
+:root[data-theme="riso"] #traysToggle .tr-arrow {
+    width: 16px;
+    height: 16px;
+    display: inline-grid;
+    place-items: center;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-blue);
+    color: var(--riso-paper2);
+    font-size: 8px;
+    line-height: 1;
+    transition: transform var(--riso-hover) var(--riso-ease), background-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] #trays.open #traysToggle .tr-arrow { background: var(--riso-pink); color: var(--riso-ink); }
+:root[data-theme="riso"] #traysToggle .tr-summary { color: #6b6255; font-size: 11px; letter-spacing: .01em; }
+:root[data-theme="riso"] #traysToggle .tr-badge {
+    height: 19px;
+    padding: 0 5px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 1.5px 1.5px 0 var(--riso-ink);
+    font: 800 9px/1 var(--riso-mono);
+}
+:root[data-theme="riso"] #traysToggle::after {
+    content: "LOG / 01";
+    margin-left: 8px;
+    color: #6b6255;
+    font: 600 9px/1 var(--riso-mono);
+    letter-spacing: .12em;
+    white-space: nowrap;
+}
+:root[data-theme="riso"] #traysBody { gap: 6px; padding: 0 18px 7px; }
+:root[data-theme="riso"] #trayTabs { gap: 6px; height: 24px; }
+:root[data-theme="riso"] button.tray-tab {
+    height: 23px;
+    padding: 0 9px;
+    gap: 5px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+}
+:root[data-theme="riso"] button.tray-tab:hover { background: var(--riso-paper3); color: var(--riso-ink); border-color: var(--riso-ink); }
+:root[data-theme="riso"] button.tray-tab.on {
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    font-weight: 800;
+}
+:root[data-theme="riso"] .tray-tab-count {
+    min-width: 16px;
+    height: 16px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    font: 800 9px/1 var(--riso-mono);
+}
+:root[data-theme="riso"] #ailog,
+:root[data-theme="riso"] #ailogErr {
+    padding: 5px 8px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper2);
+    color: #3f3a33;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-family: var(--riso-mono);
+    font-size: 10.5px;
+    line-height: 1.55;
+}
+:root[data-theme="riso"] #ailogErr { box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] #ailog .warnline { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] #ailog .errline { color: var(--riso-pink-deep); font-weight: 700; }
+:root[data-theme="riso"] .log-err-head { padding: 1px 4px; font-family: var(--riso-mono); }
+:root[data-theme="riso"] .log-err-head:hover { background: var(--riso-paper3); border-color: transparent; }
+:root[data-theme="riso"] .log-err-group.is-err > .log-err-head { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .log-err-group.is-warn > .log-err-head { color: #8a5a00; }
+:root[data-theme="riso"] .log-err-detail { border-left: 1.5px dashed var(--riso-ink); }
+:root[data-theme="riso"] .log-err-empty { color: #6b6255; }
+
+/* ---------- 输入区 ---------- */
+:root[data-theme="riso"] .composer {
+    gap: 9px;
+    padding: 10px 18px 14px;
+    background: var(--riso-paper);
+    border-top: 2px solid var(--riso-ink);
+}
+:root[data-theme="riso"] .composer textarea {
+    margin: 0 3px 3px 0;
+    padding: 8px 12px 9px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    font-size: calc(var(--ui-font-size) + .5px);
+    line-height: 1.5;
+    min-height: 40px;
+    max-height: 132px;
+    caret-color: var(--riso-ink);
+    transition: box-shadow var(--riso-press) steps(2, end), border-color var(--riso-press) steps(2, end);
+}
+:root[data-theme="riso"] .composer textarea:focus {
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+    outline: none;
+}
+:root[data-theme="riso"] .composer textarea::placeholder { color: #8a8274; }
+:root[data-theme="riso"] .composer .composer-input-wrap.me-on textarea,
+:root[data-theme="riso"] .composer .composer-input-wrap.has-me-btn textarea {
+    padding-left: 42px;
+}
+:root[data-theme="riso"] .composer #btnMeMode.me-mode-btn {
+    left: 8px;
+    bottom: 10px;
+    width: 28px;
+    height: 28px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    opacity: .9;
+    font-size: 11.5px;
+    font-weight: 800;
+    transform: none !important;
+    transition: background-color var(--riso-hover) steps(2, end), box-shadow var(--riso-hover) steps(2, end), color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] .composer #btnMeMode.me-mode-btn.on {
+    border-color: var(--riso-ink);
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+    opacity: 1;
+}
+:root[data-theme="riso"] .composer #btnMeMode.me-mode-btn:hover,
+:root[data-theme="riso"] .composer #btnMeMode.me-mode-btn.on:hover {
+    border-color: var(--riso-ink);
+    background: #ff6bb2;
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .composer #btnMeMode.me-mode-btn:active { transform: translate(1px, 1px) !important; box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] .dm-chip {
+    padding: 3px 4px 3px 8px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pale-blue);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 11.5px;
+    font-weight: 700;
+}
+:root[data-theme="riso"] .dm-chip button {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--riso-ink);
+    box-shadow: none;
+    transform: none !important;
+    font-size: 14px;
+    line-height: 1;
+}
+:root[data-theme="riso"] .dm-chip button:hover { background: var(--riso-pink); color: var(--riso-ink); box-shadow: none; }
+:root[data-theme="riso"] .composer .media-toggle,
+:root[data-theme="riso"] .composer #btnImage.media-toggle,
+:root[data-theme="riso"] .composer #btnMedia.media-toggle {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    min-width: 0;
+    flex: none;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 0 !important;
+    line-height: 0;
+    cursor: pointer;
+}
+:root[data-theme="riso"] .composer .media-toggle::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 17px;
+    height: 17px;
+    background: currentColor;
+    -webkit-mask: var(--riso-ico) center / contain no-repeat;
+    mask: var(--riso-ico) center / contain no-repeat;
+}
+:root[data-theme="riso"] .composer #btnImage.media-toggle { --riso-ico: url("skin-riso/ic-image.svg"); }
+:root[data-theme="riso"] .composer #btnMedia.media-toggle {
+    --riso-ico: url("skin-riso/ic-link.svg");
+    background: var(--riso-blue);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .composer #btnImage.media-toggle.configured { background: var(--riso-pale-blue); color: var(--riso-ink); }
+:root[data-theme="riso"] .composer .media-toggle:hover,
+:root[data-theme="riso"] .composer #btnImage.media-toggle:hover,
+:root[data-theme="riso"] .composer #btnMedia.media-toggle:hover {
+    border-color: var(--riso-ink);
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] .composer #btnMedia.media-toggle:hover { background: #0a6aa6; color: var(--riso-paper2); box-shadow: 3px 3px 0 var(--riso-ink); }
+:root[data-theme="riso"] .composer .media-toggle:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] .composer #btnMedia.media-toggle.open,
+:root[data-theme="riso"] .composer #btnMedia.media-toggle.has-url {
+    border-color: var(--riso-ink);
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .composer #btnSend.primary {
+    height: 40px;
+    padding: 0 20px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: .12em;
+    text-indent: .12em;
+    white-space: nowrap;
+}
+:root[data-theme="riso"] .composer #btnSend.primary:hover {
+    background: #ff6bb2;
+    color: var(--riso-ink);
+    border-color: var(--riso-ink);
+    box-shadow: 5px 5px 0 var(--riso-ink);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] .composer #btnSend.primary:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--riso-ink); }
+:root[data-theme="riso"] .composer #btnSend.primary:disabled { opacity: .45; box-shadow: none; background: var(--riso-paper3); color: #6b6255; transform: none; }
+:root[data-theme="riso"] .composer-media {
+    gap: 7px;
+    padding: 6px 7px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .composer-media .cm-icon { color: var(--riso-blue); }
+:root[data-theme="riso"] .composer-media input {
+    padding: 6px 9px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    font-size: 12px;
+    box-shadow: none;
+}
+:root[data-theme="riso"] .composer-media input:focus { border-color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-pink); }
+:root[data-theme="riso"] .composer-media button { padding: 5px 9px; font-size: 11px; }
+:root[data-theme="riso"] .image-queue {
+    padding: 6px 8px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .image-queue .iq-item img,
+:root[data-theme="riso"] .image-queue .iq-ph {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .image-queue .iq-bar { height: 6px; border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper3); }
+:root[data-theme="riso"] .image-queue .iq-bar i { background: var(--riso-pink); }
+:root[data-theme="riso"] .composer.img-drop { outline: 2px dashed var(--riso-blue); outline-offset: -4px; border-radius: 0; background: var(--riso-pale-blue); }
+:root[data-theme="riso"] .send-status {
+    padding: 1px 6px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pale-pink);
+    color: var(--riso-pink-deep);
+    font: 700 10px/1.5 var(--riso-mono);
+}
+:root[data-theme="riso"] .send-status.ok { background: var(--riso-pale-blue); color: #0a5f96; }
+
+/* ---------- 右侧房间栏（覆盖式抽屉） ---------- */
+:root[data-theme="riso"] aside#side {
+    background-color: var(--riso-side);
+    background-image: var(--riso-dot-soft);
+    background-size: 6px 6px;
+    border-left: 2px solid var(--riso-ink);
+    box-shadow: -8px 0 0 rgba(28, 27, 25, .1);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    transition: transform 220ms var(--riso-ease);
+}
+:root[data-theme="riso"] #sideEdge {
+    width: 27px;
+    min-height: 82px;
+    padding: 10px 2px;
+    border: 2px solid var(--riso-ink);
+    border-right: none;
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: -4px 4px 0 var(--riso-blue);
+    font-size: 11px;
+    font-weight: 800;
+    transition: right 220ms var(--riso-ease), background-color var(--riso-hover) steps(2, end), color var(--riso-hover) steps(2, end), box-shadow var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] #sideEdge:hover {
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    border-color: var(--riso-ink);
+    box-shadow: -4px 4px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] #sideEdge .se-text { letter-spacing: .14em; font-weight: 800; }
+:root[data-theme="riso"] #sideEdge .se-arrow { color: var(--riso-pink-deep); font-size: 10px; line-height: 1; transition: transform 220ms var(--riso-ease); }
+:root[data-theme="riso"] #sideEdge:hover .se-arrow { color: var(--riso-ink); }
+:root[data-theme="riso"] .side-sec,
+:root[data-theme="riso"] .side-head {
+    padding: 11px 14px;
+    border-bottom: 1.5px dashed rgba(28, 27, 25, .35);
+}
+:root[data-theme="riso"] .side-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 8px;
+    color: var(--riso-ink);
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: .16em;
+    line-height: 1.3;
+}
+:root[data-theme="riso"] .side-title::before {
+    content: "";
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-blue);
+}
+:root[data-theme="riso"] .side-head .side-title { margin-bottom: 0; }
+:root[data-theme="riso"] .side-head .side-title::before { background: var(--riso-pink); }
+:root[data-theme="riso"] #roomInfo {
+    color: #3f3a33;
+    font-size: 12px;
+    line-height: 1.65;
+}
+:root[data-theme="riso"] #roomInfo b { color: var(--riso-ink); }
+:root[data-theme="riso"] #roomInfo .rname {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-bottom: 2px;
+    color: var(--riso-ink);
+    font-size: 17px;
+    font-weight: 800;
+    line-height: 1.42;
+    letter-spacing: .01em;
+}
+:root[data-theme="riso"] #roomInfo .rdesc { color: #3f3a33; }
+:root[data-theme="riso"] #roomInfo .copy-room-id {
+    padding: 1px 7px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.5;
+}
+:root[data-theme="riso"] #roomInfo .copy-room-id:hover {
+    border-color: var(--riso-ink);
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #roomInfo .hostline b { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] #roomInfo .host-edit,
+:root[data-theme="riso"] #roomInfo .rdesc.host-edit { border-radius: 0; }
+:root[data-theme="riso"] #roomInfo .host-edit:hover,
+:root[data-theme="riso"] #roomInfo .rdesc.host-edit:hover {
+    background: var(--riso-pale-blue);
+    box-shadow: 0 0 0 1.5px var(--riso-ink);
+}
+:root[data-theme="riso"] #roomInfo .host-inline-input,
+:root[data-theme="riso"] #roomInfo .rdesc .host-inline-textarea {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    outline: none;
+    font-family: inherit;
+}
+:root[data-theme="riso"] .hint { color: #6b6255; font-size: 11px; line-height: 1.55; }
+:root[data-theme="riso"] .hint.skin-hint-warn { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] aside#side button {
+    border-radius: 0;
+    font-weight: 700;
+}
+:root[data-theme="riso"] #botControls .bot-grid button,
+:root[data-theme="riso"] aside#side .btn-row button,
+:root[data-theme="riso"] .host-opts-row > button {
+    height: 30px;
+    padding: 3px 6px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.25;
+}
+:root[data-theme="riso"] #botControls .bot-grid button:hover,
+:root[data-theme="riso"] aside#side .btn-row button:hover,
+:root[data-theme="riso"] .host-opts-row > button:hover {
+    background: var(--riso-paper3);
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] #botControls .bot-grid button.primary,
+:root[data-theme="riso"] aside#side .btn-row button.primary {
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] #botControls .bot-grid button.primary:hover,
+:root[data-theme="riso"] aside#side .btn-row button.primary:hover {
+    background: #2b2722;
+    color: var(--riso-paper2);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] #roomInfo .room-host-tools { gap: 6px; margin-top: 7px; }
+:root[data-theme="riso"] #roomInfo .room-host-tools .room-preset-open,
+:root[data-theme="riso"] #roomInfo .room-host-tools .room-greeting-toggle,
+:root[data-theme="riso"] #roomInfo .room-host-tools .room-forbidden-open {
+    padding: 3px 6px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.5;
+}
+:root[data-theme="riso"] #roomInfo .room-host-tools button:hover,
+:root[data-theme="riso"] #roomInfo .room-host-tools button.open {
+    background: var(--riso-pale-blue);
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+    transform: none;
+}
+:root[data-theme="riso"] .host-greeting-panel,
+:root[data-theme="riso"] .host-forbidden-panel {
+    background: var(--riso-pale-blue);
+    border-bottom: 1.5px dashed rgba(28, 27, 25, .35);
+}
+:root[data-theme="riso"] #hostGreeting .greeting-title,
+:root[data-theme="riso"] #hostForbidden .forbidden-title { color: #0a5f96; font-weight: 800; }
+:root[data-theme="riso"] #hostGreeting textarea,
+:root[data-theme="riso"] #hostForbidden input[type=text] {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] #hostGreeting textarea:focus,
+:root[data-theme="riso"] #hostForbidden input[type=text]:focus {
+    border-color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] #hostGreeting #welcomeSave,
+:root[data-theme="riso"] #hostForbidden #forbiddenSave {
+    padding: 4px 10px;
+    font-size: 11px;
+}
+:root[data-theme="riso"] .host-opt-chk {
+    padding: 3px 6px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: none;
+    color: var(--riso-ink);
+    font-size: 10.5px;
+}
+:root[data-theme="riso"] .host-opt-chk:hover { border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .host-opt-chk:has(input:checked) {
+    background: var(--riso-pale-blue);
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: 1.5px 1.5px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] #users { padding: 6px 8px 12px; }
+:root[data-theme="riso"] .userrow {
+    min-height: 29px;
+    gap: 5px;
+    padding: 4px 6px;
+    border: 1.5px solid transparent;
+    border-radius: 0;
+    color: var(--riso-ink);
+    font-size: 12.5px;
+}
+:root[data-theme="riso"] .userrow:hover {
+    background: rgba(255, 253, 247, .55);
+    border-color: rgba(28, 27, 25, .18);
+}
+:root[data-theme="riso"] .userrow .uname { font-weight: 700; }
+:root[data-theme="riso"] .userrow .udev { color: #6b6255; font-size: 10.5px; }
+:root[data-theme="riso"] .userrow .dev.tc {
+    padding: 0 5px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    font: 600 9.5px/1.5 var(--riso-mono);
+}
+:root[data-theme="riso"] .userrow .tag {
+    flex: none;
+    padding: 1px 5px;
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 1.5px 1.5px 0 var(--riso-ink);
+    font-size: 9px;
+    font-weight: 800;
+    line-height: 1.5;
+}
+:root[data-theme="riso"] .userrow .ops {
+    gap: 3px;
+    padding: 2px 3px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 3px 3px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .userrow .ops button {
+    padding: 1px 5px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 10px;
+    font-weight: 700;
+    transform: none !important;
+}
+:root[data-theme="riso"] .userrow .ops button:hover { background: var(--riso-ink); color: var(--riso-paper2); border-color: var(--riso-ink); box-shadow: none; }
+:root[data-theme="riso"] .userrow .ops .op-tc { color: #0a5f96; }
+:root[data-theme="riso"] .userrow .ops .op-tc:hover { background: var(--riso-blue); color: var(--riso-paper2); }
+:root[data-theme="riso"] .userrow .ops .danger { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .userrow .ops .danger:hover { background: var(--riso-pink-deep); color: var(--riso-paper2); }
+:root[data-theme="riso"] .userrow .ops .op-green { background: var(--riso-pale-blue); color: #0a5f96; font-weight: 800; }
+:root[data-theme="riso"] .userrow .ops .op-green:hover { background: var(--riso-blue); color: var(--riso-paper2); }
+
+/* ---------- 抽屉 ---------- */
+:root[data-theme="riso"] .drawer {
+    background-color: var(--riso-paper2);
+    background-image: var(--riso-dot-soft);
+    background-size: 6px 6px;
+    border-left: 2px solid var(--riso-ink);
+    box-shadow: -8px 8px 0 rgba(28, 27, 25, .18);
+    transition: right 220ms var(--riso-ease);
+}
+:root[data-theme="riso"] .drawer-head {
+    padding: 13px 16px;
+    border-bottom: 2px solid var(--riso-ink);
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+}
+:root[data-theme="riso"] .drawer-head b {
+    color: var(--riso-paper2);
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: .03em;
+}
+:root[data-theme="riso"] .drawer-head button {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1.5px solid var(--riso-paper2);
+    border-radius: 0;
+    background: transparent;
+    color: var(--riso-paper2);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+}
+:root[data-theme="riso"] .drawer-head button:hover {
+    background: var(--riso-pink);
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: none;
+    transform: none;
+}
+:root[data-theme="riso"] .drawer-body { gap: 12px; padding: 14px 16px 28px; }
+:root[data-theme="riso"] .cfg-sec,
+:root[data-theme="riso"] .cfg-mod {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .cfg-mod { background: var(--riso-paper2); overflow: hidden; }
+:root[data-theme="riso"] .cfg-sec { padding: 11px 12px 13px; gap: 9px; }
+:root[data-theme="riso"] .cfg-sec > .cfg-title {
+    color: var(--riso-ink);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .cfg-sec > .cfg-title .num,
+:root[data-theme="riso"] .cfg-mod-head .cfg-num {
+    width: 22px;
+    height: 22px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    font: 800 10px/1 var(--riso-mono);
+}
+:root[data-theme="riso"] .cfg-sec.chat-sec > .cfg-title { color: #0a5f96; }
+:root[data-theme="riso"] .sec-title { color: var(--riso-ink); font-size: 12px; font-weight: 800; }
+:root[data-theme="riso"] .cfg-mod-head {
+    width: 100%;
+    gap: 8px;
+    padding: 11px 13px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 800;
+    text-align: left;
+}
+:root[data-theme="riso"] .cfg-mod-head:hover { background: var(--riso-paper3); border-color: transparent; }
+:root[data-theme="riso"] .cfg-mod.open { box-shadow: 3px 3px 0 var(--riso-blue); }
+:root[data-theme="riso"] .cfg-mod.open .cfg-mod-head { background: var(--riso-paper3); border-bottom: 1.5px dashed rgba(28, 27, 25, .35); }
+:root[data-theme="riso"] .cfg-mod-body { padding: 2px 13px 13px; gap: 9px; }
+:root[data-theme="riso"] .cfg-global-group + .cfg-global-group { border-top: 1.5px dashed rgba(28, 27, 25, .35); }
+:root[data-theme="riso"] .feat-bar {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .feat-light {
+    width: 17px;
+    height: 17px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: none;
+}
+:root[data-theme="riso"] .feat-light.on {
+    background: var(--riso-pink);
+    border-color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .feat-edit { border-top: 1.5px dashed rgba(28, 27, 25, .35); }
+:root[data-theme="riso"] .cfg-ai-tabs,
+:root[data-theme="riso"] .music-tabs {
+    gap: 6px;
+    padding: 4px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .cfg-ai-tab,
+:root[data-theme="riso"] .music-tab {
+    padding: 6px 8px;
+    border: 1.5px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: #3f3a33;
+    font-size: 12px;
+    font-weight: 700;
+}
+:root[data-theme="riso"] .cfg-ai-tab:hover,
+:root[data-theme="riso"] .music-tab:hover {
+    background: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+}
+:root[data-theme="riso"] .cfg-ai-tab.active,
+:root[data-theme="riso"] .music-tab.active {
+    background: var(--riso-ink);
+    border-color: var(--riso-ink);
+    color: var(--riso-paper2);
+    font-weight: 800;
+}
+:root[data-theme="riso"] .music-tab-count { color: #6b6255; font-family: var(--riso-mono); }
+:root[data-theme="riso"] .cfg-ai-tab.active .music-tab-count,
+:root[data-theme="riso"] .music-tab.active .music-tab-count { color: var(--riso-paper); }
+:root[data-theme="riso"] .ai-card,
+:root[data-theme="riso"] .preset-row,
+:root[data-theme="riso"] .songrow,
+:root[data-theme="riso"] .lrow,
+:root[data-theme="riso"] .font-item,
+:root[data-theme="riso"] .export-room,
+:root[data-theme="riso"] .bg-mode,
+:root[data-theme="riso"] .music-auth-row,
+:root[data-theme="riso"] .music-auth-details,
+:root[data-theme="riso"] .music-queue-current,
+:root[data-theme="riso"] .music-queue-row,
+:root[data-theme="riso"] .npbox {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+}
+:root[data-theme="riso"] .ai-card { padding: 10px; box-shadow: 3px 3px 0 var(--riso-blue); }
+:root[data-theme="riso"] .ai-card + .ai-card { margin-top: 8px; }
+:root[data-theme="riso"] .ai-index {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 2px 2px 0 var(--riso-pink);
+    font-family: var(--riso-mono);
+    font-weight: 800;
+}
+:root[data-theme="riso"] .ai-del,
+:root[data-theme="riso"] .ai-tools button,
+:root[data-theme="riso"] .preset-ops button,
+:root[data-theme="riso"] .font-item button { border-radius: 0; }
+:root[data-theme="riso"] .ai-card-head .ai-name,
+:root[data-theme="riso"] .preset-row .preset-name { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] .preset-row { padding: 8px 10px; }
+:root[data-theme="riso"] .preset-row:hover { border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .songrow { padding: 8px 10px; margin-bottom: 6px; }
+:root[data-theme="riso"] .songrow:hover { border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .songrow .badge.ne,
+:root[data-theme="riso"] .songrow .badge.qq,
+:root[data-theme="riso"] .songrow .badge.vip {
+    padding: 1px 6px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+    font: 700 9px/1.5 var(--riso-mono);
+}
+:root[data-theme="riso"] .songrow .badge.ne { background: var(--riso-pale-pink); color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .songrow .badge.qq { background: var(--riso-pale-blue); color: #0a5f96; }
+:root[data-theme="riso"] .music-star {
+    padding: 4px 8px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 13px;
+}
+:root[data-theme="riso"] .music-star:hover { background: var(--riso-pale-blue); border-color: var(--riso-ink); color: var(--riso-ink); }
+:root[data-theme="riso"] .music-star.on {
+    border-color: var(--riso-ink);
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    box-shadow: 2px 2px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .fm-btn.on { background: var(--riso-pale-blue); border-color: var(--riso-ink); color: #0a5f96; }
+:root[data-theme="riso"] .fm-btn.off { background: var(--riso-paper2); border-color: var(--riso-ink); color: var(--riso-ink); }
+:root[data-theme="riso"] .fm-btn.off:hover { background: var(--riso-paper3); }
+:root[data-theme="riso"] .songrow .badge.ne:hover,
+:root[data-theme="riso"] .songrow .badge.qq:hover,
+:root[data-theme="riso"] .songrow .badge.vip:hover { box-shadow: 2px 2px 0 var(--riso-ink); transform: translate(-1px, -1px); }
+:root[data-theme="riso"] .npbox { border-left: 6px solid var(--riso-blue); padding: 8px 10px; }
+:root[data-theme="riso"] .music-auth-details { overflow: hidden; }
+:root[data-theme="riso"] .music-auth-details > summary { padding: 6px 9px; }
+:root[data-theme="riso"] .music-auth-row { margin-bottom: 6px; }
+:root[data-theme="riso"] .music-auth-state {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: var(--riso-ink);
+}
+:root[data-theme="riso"] .music-auth-state.on { border-color: var(--riso-ink); background: var(--riso-pale-blue); color: #0a5f96; }
+:root[data-theme="riso"] .music-queue-current { padding: 8px 10px; border-left: 5px solid var(--riso-blue); }
+:root[data-theme="riso"] .music-queue-row { padding: 6px 9px; gap: 8px; }
+:root[data-theme="riso"] .music-queue-row + .music-queue-row { margin-top: 6px; }
+:root[data-theme="riso"] .music-queue-tag { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper3); color: var(--riso-ink); font: 700 9px/1.5 var(--riso-mono); }
+:root[data-theme="riso"] .music-queue-tag.fm { color: #0a5f96; }
+:root[data-theme="riso"] .music-queue-idx { font-family: var(--riso-mono); color: #6b6255; }
+:root[data-theme="riso"] .music-queue-empty { color: #6b6255; }
+:root[data-theme="riso"] #mBody .music-qr-box img { border: 2px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper2); padding: 8px; image-rendering: auto; }
+:root[data-theme="riso"] .font-item { padding: 6px 9px; }
+:root[data-theme="riso"] .font-preview {
+    margin-top: 4px;
+    padding: 10px 12px;
+    border: 1.5px dashed var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+}
+:root[data-theme="riso"] .bg-mode { padding: 8px 10px; }
+:root[data-theme="riso"] .bg-mode:hover { background: var(--riso-paper3); border-color: var(--riso-ink); }
+:root[data-theme="riso"] .bg-mode:has(input:checked) {
+    border-color: var(--riso-ink);
+    background: var(--riso-pale-blue);
+    box-shadow: 2px 2px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .bg-color-row input[type=color] {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+}
+:root[data-theme="riso"] .bg-preview {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .export-room { padding: 8px 10px; }
+:root[data-theme="riso"] .export-room:hover { border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .export-room:has(input:checked) { border-color: var(--riso-ink); background: var(--riso-pale-blue); box-shadow: 2px 2px 0 var(--riso-blue); }
+:root[data-theme="riso"] .badge-act { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-pale-blue); color: #0a5f96; font-weight: 800; }
+
+/* 主题选择器：方形纸卡；Riso 自己的缩略图用双圆叠印 + 网点纸 */
+:root[data-theme="riso"] .theme-grid { gap: 9px; }
+:root[data-theme="riso"] .theme-card {
+    padding: 5px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    box-shadow: none;
+}
+:root[data-theme="riso"] .theme-card:hover {
+    background: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+    transform: translate(-1px, -1px);
+}
+:root[data-theme="riso"] .theme-card.active {
+    border-color: var(--riso-ink);
+    background: var(--riso-paper2);
+    outline: 2px solid var(--riso-pink);
+    outline-offset: 2px;
+    box-shadow: 3px 3px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .theme-card .theme-swatch {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+}
+:root[data-theme="riso"] .theme-card[data-theme-id="riso"] .theme-swatch {
+    background-color: #f2ecdf !important;
+    background-image:
+        radial-gradient(circle at 62% 38%, #0b78bd 0 22%, transparent 23%),
+        radial-gradient(circle at 43% 61%, #ff4fa3 0 22%, transparent 23%),
+        radial-gradient(rgba(28, 27, 25, .2) .65px, transparent .75px) !important;
+    background-size: auto, auto, 5px 5px !important;
+    background-repeat: no-repeat, no-repeat, repeat !important;
+    border: 1.5px solid var(--riso-ink) !important;
+    border-radius: 0 !important;
+}
+
+/* 头像 / 字体 / 颜色选择器等设置弹窗内的通用卡片 */
+:root[data-theme="riso"] .av-picker-preview,
+:root[data-theme="riso"] .hue-selector-trigger,
+:root[data-theme="riso"] .hue-selector-menu,
+:root[data-theme="riso"] .palette-card,
+:root[data-theme="riso"] .capsule-box {
+    border-radius: 0;
+}
+:root[data-theme="riso"] .av-picker-preview {
+    border: 2px solid var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+    background-color: var(--riso-paper2);
+}
+:root[data-theme="riso"] .hue-selector-trigger {
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+}
+:root[data-theme="riso"] .hue-selector-trigger:hover { background: var(--riso-paper3); border-color: var(--riso-ink); }
+:root[data-theme="riso"] .hue-selector.open .hue-selector-trigger { border-color: var(--riso-ink); box-shadow: 2px 2px 0 var(--riso-blue); }
+:root[data-theme="riso"] .hue-selector-trigger .count { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper3); color: var(--riso-ink); font-family: var(--riso-mono); }
+:root[data-theme="riso"] .hue-selector-menu {
+    padding: 5px;
+    border: 2px solid var(--riso-ink);
+    background: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .hue-menu-item { border-radius: 0; color: var(--riso-ink); }
+:root[data-theme="riso"] .hue-menu-item:hover { background: var(--riso-paper3); }
+:root[data-theme="riso"] .hue-menu-item.selected { background: var(--riso-pale-blue); }
+:root[data-theme="riso"] .palette-card {
+    border: 1.5px solid var(--riso-ink);
+    background: var(--riso-paper2);
+    border-radius: 0;
+}
+:root[data-theme="riso"] .palette-card:hover { border-color: var(--riso-ink); background: var(--riso-paper3); box-shadow: 2px 2px 0 var(--riso-blue); transform: translate(-1px, -1px); }
+:root[data-theme="riso"] .palette-card.selected {
+    border-color: var(--riso-ink);
+    outline: 2px solid var(--riso-pink);
+    outline-offset: 1px;
+    box-shadow: 2px 2px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .bg-preview-label { color: var(--riso-ink); text-shadow: none; }
+
+/* ---------- 模态 / 对话框 ---------- */
+:root[data-theme="riso"] .modal-mask,
+:root[data-theme="riso"] .ui-dialog-mask {
+    background: rgba(28, 27, 25, .55);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+:root[data-theme="riso"] .modal,
+:root[data-theme="riso"] .ui-dialog {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 8px 8px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .modal .mhead {
+    padding: 12px 16px;
+    border-bottom: 2px solid var(--riso-ink);
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    font-size: 13.5px;
+    font-weight: 800;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .modal .mx {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+    border: 1.5px solid var(--riso-paper2);
+    border-radius: 0;
+    background: transparent;
+    color: var(--riso-paper2);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+    transform: none !important;
+}
+:root[data-theme="riso"] .modal .mx:hover {
+    background: var(--riso-pink);
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: none;
+    transform: none !important;
+}
+:root[data-theme="riso"] .modal .mbody {
+    padding: 15px 18px 18px;
+    background: var(--riso-paper2);
+    color: #3f3a33;
+    font-family: var(--ui-font);
+    font-size: calc(var(--ui-font-size) + .5px);
+    line-height: 1.68;
+}
+:root[data-theme="riso"] #appearanceBody { gap: 10px; }
+:root[data-theme="riso"] .ui-dialog {
+    padding: 16px 18px 14px;
+    gap: 10px;
+}
+:root[data-theme="riso"] .ui-dialog-title {
+    color: var(--riso-ink);
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: .02em;
+}
+:root[data-theme="riso"] .ui-dialog-msg { color: #3f3a33; font-size: 13px; line-height: 1.68; }
+:root[data-theme="riso"] .ui-dialog-input {
+    padding: 8px 10px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    font-family: inherit;
+}
+:root[data-theme="riso"] .ui-dialog-input:focus { border-color: var(--riso-ink); box-shadow: 3px 3px 0 var(--riso-pink); }
+:root[data-theme="riso"] .ui-dialog-actions { gap: 10px; }
+:root[data-theme="riso"] .ui-dialog-actions button { min-width: 82px; }
+:root[data-theme="riso"] .ui-dialog-actions button.ui-dialog-ok {
+    background: var(--riso-ink);
+    border-color: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 3px 3px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] .ui-dialog-actions button.ui-dialog-ok:hover {
+    background: #2b2722;
+    color: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] .ui-dialog-actions button.ui-dialog-ok.danger {
+    background: var(--riso-pink);
+    border: 2px solid var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .ui-dialog-actions button.ui-dialog-ok.danger:hover {
+    background: #ff6bb2;
+    border-color: var(--riso-ink);
+    color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+    filter: none;
+}
+:root[data-theme="riso"] .diary-auto-row { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-pale-blue); }
+:root[data-theme="riso"] .diary-auto-title { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] .diary-auto-desc { color: #3f3a33; }
+:root[data-theme="riso"] .diary-switch-track {
+    width: 38px;
+    height: 22px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .diary-switch-track::after {
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: none;
+    transition: transform var(--riso-hover) var(--riso-ease), background-color var(--riso-hover) steps(2, end);
+}
+:root[data-theme="riso"] .diary-switch input:checked + .diary-switch-track { border-color: var(--riso-ink); background: var(--riso-blue); }
+:root[data-theme="riso"] .diary-switch input:checked + .diary-switch-track::after { transform: translateX(16px); background: var(--riso-pink); border-color: var(--riso-ink); }
+:root[data-theme="riso"] .diary-text {
+    padding: 12px 13px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: #3f3a33;
+    font-family: var(--riso-mono);
+}
+:root[data-theme="riso"] .av-picker-toolbar { background: var(--riso-paper2); }
+:root[data-theme="riso"] .av-picker-name { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] .av-picker-sub,
+:root[data-theme="riso"] .av-picker-hint,
+:root[data-theme="riso"] .av-picker-stat { color: #6b6255; }
+
+/* ---------- 菜单 / @ 提及 / Toast ---------- */
+:root[data-theme="riso"] .ctx-menu {
+    padding: 5px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+    gap: 2px;
+}
+:root[data-theme="riso"] .ctx-menu button {
+    padding: 7px 10px;
+    border: 1.5px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--riso-ink);
+    box-shadow: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 600;
+    transform: none !important;
+}
+:root[data-theme="riso"] .ctx-menu button:hover {
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    border-color: var(--riso-ink);
+    box-shadow: none;
+    transform: none !important;
+}
+:root[data-theme="riso"] .ctx-menu button.danger { color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .ctx-menu button.danger:hover { background: var(--riso-pink); color: var(--riso-ink); }
+:root[data-theme="riso"] .ctx-menu button.current { color: #0a5f96; font-weight: 800; }
+:root[data-theme="riso"] .ctx-menu button.current:hover { color: var(--riso-paper2); }
+:root[data-theme="riso"] .ctx-menu .ctx-sep { height: 1.5px; margin: 4px 4px; background: rgba(28, 27, 25, .28); }
+:root[data-theme="riso"] .ctx-menu .ctx-head { padding: 5px 9px 3px; color: #6b6255; font: 600 9.5px/1.4 var(--riso-mono); letter-spacing: .05em; }
+
+:root[data-theme="riso"] .mention-popup {
+    padding: 5px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .mention-item {
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 1.5px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: calc(var(--ui-font-size) + .5px);
+    line-height: 1.35;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    transform: none !important;
+}
+:root[data-theme="riso"] .mention-item:hover,
+:root[data-theme="riso"] .mention-item.active {
+    background: var(--riso-ink);
+    border-color: var(--riso-ink);
+    color: var(--riso-paper2);
+    transform: none !important;
+}
+:root[data-theme="riso"] .mention-av {
+    width: 24px;
+    height: 24px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: #6b7280;
+    color: #fff;
+    box-shadow: 1.5px 1.5px 0 var(--riso-pink);
+    font-size: 11px;
+    font-weight: 800;
+    text-shadow: none;
+}
+:root[data-theme="riso"] .mention-item:hover .mention-av,
+:root[data-theme="riso"] .mention-item.active .mention-av { border-color: var(--riso-paper2); }
+:root[data-theme="riso"] .mention-name { font-weight: 700; }
+:root[data-theme="riso"] .mention-tc { color: #6b6255; font: 600 10px/1.2 var(--riso-mono); }
+:root[data-theme="riso"] .mention-item:hover .mention-tc,
+:root[data-theme="riso"] .mention-item.active .mention-tc { color: var(--riso-paper); }
+
+:root[data-theme="riso"] .toast {
+    padding: 9px 14px;
+    border: 2px solid var(--riso-ink);
+    border-left: 7px solid var(--riso-pink);
+    border-radius: 0;
+    background: var(--riso-ink);
+    color: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-pink);
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: .01em;
+    max-width: 80vw;
+    animation: riso-toast-in var(--riso-pop) steps(3, end) both;
+}
+
+/* ---------- 大厅 / 语言筛选 / 更新 / 其他 ---------- */
+:root[data-theme="riso"] .lounge-lang-menu {
+    padding: 8px;
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .lounge-lang-clear { border: 1.5px solid var(--riso-ink); border-radius: 0; padding: 1px 7px; font-size: 10.5px; }
+:root[data-theme="riso"] .lang-cap {
+    padding: 2px 9px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: none;
+    font-size: 11.5px;
+}
+:root[data-theme="riso"] .lang-cap:hover { border-color: var(--riso-ink); background: var(--riso-paper3); color: var(--riso-ink); }
+:root[data-theme="riso"] .lang-cap.on { background: var(--riso-ink); border-color: var(--riso-ink); color: var(--riso-paper2); font-weight: 800; }
+:root[data-theme="riso"] .lrow { padding: 8px 10px; }
+:root[data-theme="riso"] .lrow:hover { border-color: var(--riso-ink); background: var(--riso-paper3); box-shadow: 2px 2px 0 var(--riso-blue); transform: none; }
+:root[data-theme="riso"] .llang {
+    padding: 0 5px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-pale-blue);
+    color: #0a5f96;
+    font: 700 9px/1.5 var(--riso-mono);
+}
+:root[data-theme="riso"] .lname { font-weight: 800; color: var(--riso-ink); }
+:root[data-theme="riso"] .luser .luname { font-weight: 700; }
+:root[data-theme="riso"] .lfloor { color: var(--riso-ink); }
+
+:root[data-theme="riso"] .update-box { gap: 10px; }
+:root[data-theme="riso"] .update-status {
+    padding: 8px 10px;
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+    color: #3f3a33;
+}
+:root[data-theme="riso"] .update-status.has-update { border-color: var(--riso-ink); background: var(--riso-pale-blue); color: #0a5f96; }
+:root[data-theme="riso"] .update-status.error { border-color: var(--riso-ink); background: var(--riso-pale-pink); color: var(--riso-pink-deep); }
+:root[data-theme="riso"] .update-actions .update-install { background: var(--riso-pink); color: var(--riso-ink); border-color: var(--riso-ink); box-shadow: 3px 3px 0 var(--riso-ink); }
+:root[data-theme="riso"] .update-actions .update-install:hover { background: #ff6bb2; color: var(--riso-ink); }
+:root[data-theme="riso"] .update-detail { color: #4b463f; }
+:root[data-theme="riso"] .modal.update-modal .mx { border: 1.5px solid var(--riso-paper2); background: transparent; box-shadow: none; }
+:root[data-theme="riso"] .modal.update-modal .mx:hover { background: var(--riso-pink); color: var(--riso-ink); border-color: var(--riso-ink); }
+
+/* 配置：AI / 预设 / 技能等小块 */
+:root[data-theme="riso"] .bot-event-check { color: var(--riso-ink); }
+:root[data-theme="riso"] .bot-event-actions button { font-size: 11.5px; }
+:root[data-theme="riso"] .preset-ops button { padding: 5px 9px; font-size: 11px; }
+:root[data-theme="riso"] .preset-meta { color: #6b6255; font-family: var(--riso-mono); font-size: 10px; }
+:root[data-theme="riso"] .feat-name:hover { color: #0a5f96; }
+:root[data-theme="riso"] .cfg-sub-section { gap: 9px; }
+:root[data-theme="riso"] .cfg-actions button,
+:root[data-theme="riso"] .cfg-mod-actions button { font-weight: 700; }
+
+/* ---------- 登录门 ---------- */
+:root[data-theme="riso"] .login-gate {
+    background-color: var(--riso-paper);
+    background-image: var(--riso-dot), radial-gradient(900px 520px at 85% -10%, rgba(255, 253, 247, .9), transparent 62%);
+    background-size: 6px 6px, auto;
+}
+:root[data-theme="riso"] .login-card {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    box-shadow: 8px 8px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .login-brand-text b { color: var(--riso-ink); letter-spacing: .08em; }
+:root[data-theme="riso"] .login-brand-text span { color: #6b6255; }
+:root[data-theme="riso"] .login-title { color: var(--riso-ink); font-weight: 800; letter-spacing: .02em; }
+:root[data-theme="riso"] .login-sub { color: #4b463f; }
+:root[data-theme="riso"] .login-field label { color: #4b463f; font-weight: 600; }
+:root[data-theme="riso"] .login-field input {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 3px 3px 0 var(--riso-blue);
+}
+:root[data-theme="riso"] .login-field input:focus { border-color: var(--riso-ink); box-shadow: 3px 3px 0 var(--riso-pink); }
+:root[data-theme="riso"] .login-settings-toggle {
+    color: var(--riso-ink);
+    border: 1.5px dashed var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .login-settings-panel {
+    border: 1.5px solid var(--riso-ink);
+    border-radius: 0;
+    background: var(--riso-paper3);
+}
+:root[data-theme="riso"] .login-avatar-preview {
+    border: 2px solid var(--riso-ink);
+    border-radius: 0;
+    box-shadow: 3px 3px 0 var(--riso-pink);
+}
+:root[data-theme="riso"] .login-palette-name { color: #4b463f; }
+:root[data-theme="riso"] .login-icon-btn { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper2); box-shadow: none; }
+:root[data-theme="riso"] .login-icon-btn:hover { border-color: var(--riso-ink); background: var(--riso-paper3); }
+:root[data-theme="riso"] .login-icon-btn.selected { border-color: var(--riso-ink); outline: 2px solid var(--riso-pink); outline-offset: 1px; box-shadow: 2px 2px 0 var(--riso-blue); }
+:root[data-theme="riso"] .login-submit.primary {
+    border-radius: 0;
+    background: var(--riso-pink);
+    color: var(--riso-ink);
+    border: 2px solid var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-ink);
+}
+:root[data-theme="riso"] .login-submit.primary:hover { background: #ff6bb2; color: var(--riso-ink); box-shadow: 5px 5px 0 var(--riso-ink); }
+:root[data-theme="riso"] .login-hint { color: #6b6255; }
+
+/* ---------- 一起看：方形化，颜色继承 Riso 变量 ---------- */
+:root[data-theme="riso"] [class^="wt-"],
+:root[data-theme="riso"] [class*=" wt-"] { border-radius: 0 !important; }
+:root[data-theme="riso"] .img-viewer .iv-bar { border-radius: 0; }
+
+/* ---------- 920px 以下：装饰让位 ---------- */
+@media (max-width: 1119px) {
+    :root[data-theme="riso"] #chatPane::after { display: none; }
+}
+
+/* ---------- 移动端：尺寸与触控按基础样式回填，字体不小于 16px ---------- */
+@media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
+    :root[data-theme="riso"] #chatPane::before,
+    :root[data-theme="riso"] #chatPane::after { display: none; }
+
+    /* 顶栏 */
+    :root[data-theme="riso"] #content > header { padding: 5px 8px; gap: 3px 5px; }
+    :root[data-theme="riso"] #profileName { padding: 1px 5px 2px; border-width: 1.5px; box-shadow: 1.5px 1.5px 0 var(--riso-blue); font-size: 13px; gap: 3px; }
+    :root[data-theme="riso"] #roomName { font-size: 11.5px; }
+    :root[data-theme="riso"] .top-actions { gap: 4px; }
+
+    /* 账号栏（rail-mobile 的高权重基础规则需要同权重覆盖） */
+    :root[data-theme="riso"] #app.rail-mobile #acctRail { background-color: var(--riso-side); border-right-width: 2px; }
+    :root[data-theme="riso"] #app.rail-mobile #acctRail .acct .av-ring { width: 42px; height: 42px; padding: 2px; border-radius: 0; }
+    :root[data-theme="riso"] #app.rail-mobile #acctRail .acct.type-chat .av-ring { border-radius: 50%; }
+    :root[data-theme="riso"] #app.rail-mobile #acctRail .acct .avatar { border-radius: 0; }
+    :root[data-theme="riso"] #app.rail-mobile #acctRail .acct.type-chat .avatar { border-radius: 50%; }
+    :root[data-theme="riso"] #app.rail-mobile .rail-bottom { border-top: 2px solid var(--riso-ink); }
+    :root[data-theme="riso"] #app.rail-mobile .rail-bottom button { width: 44px; height: 44px; border-radius: 0; }
+    :root[data-theme="riso"] #app.rail-mobile .rail-bottom button::before { width: 19px; height: 19px; }
+    :root[data-theme="riso"] #app.rail-mobile .rail-bottom button::after { right: -3px; top: -3px; width: 8px; height: 8px; }
+
+    /* 聊天栏 */
+    :root[data-theme="riso"] #chatBar { gap: 6px; padding: 4px 10px; }
+    :root[data-theme="riso"] #chatBar #chatMeta { max-width: 50%; font-size: 12px; }
+
+    /* 消息列表：字号、头像、间距跟随基础移动端层级 */
+    :root[data-theme="riso"] .talk { grid-template-columns: 38px minmax(0, 1fr); column-gap: 9px; padding: 6px 12px 6px 10px; }
+    :root[data-theme="riso"] .talk .msg-av { width: 36px; height: 36px; font-size: 15px; }
+    :root[data-theme="riso"] .talk .who { gap: 6px; margin-bottom: 3px; font-size: 13px; }
+    :root[data-theme="riso"] .talk .who .nm { font-size: clamp(16px, calc(var(--ui-font-size) + 1.5px + var(--ui-font-boost)), 20px); line-height: 1.4; }
+    :root[data-theme="riso"] .talk .who .dev,
+    :root[data-theme="riso"] .talk .who .dmto,
+    :root[data-theme="riso"] .talk .who .qt { font-size: 11px; }
+    :root[data-theme="riso"] .talk .who .dev { padding: 1px 5px; font-size: 10px; }
+    :root[data-theme="riso"] .talk .tstamp { font-size: 11.5px; }
+    :root[data-theme="riso"] .talk .bubble,
+    :root[data-theme="riso"] .talk.self .bubble,
+    :root[data-theme="riso"] .talk.dm .bubble {
+        font-size: clamp(17px, calc(var(--ui-font-size) + 2px + var(--ui-font-boost)), 21px);
+        line-height: 1.62;
+    }
+    :root[data-theme="riso"] .talk .bubble { padding: 8px 13px 9px; }
+    :root[data-theme="riso"] .talk.dm .bubble { padding: 8px 13px 9px 34px; }
+    :root[data-theme="riso"] .talk.quiet .bubble,
+    :root[data-theme="riso"] .talk.me .bubble {
+        padding: 6px 11px 7px;
+        font-size: clamp(15px, calc(var(--ui-font-size) + .5px + var(--ui-font-boost)), 19px);
+        line-height: 1.55;
+    }
+    :root[data-theme="riso"] .talk.system .sysline { padding: 5px 11px 4px 12px; font-size: 13px; }
+    :root[data-theme="riso"] .talk.date-sep .date-sep-line { padding: 5px 16px 4px; font-size: 12.5px; }
+    :root[data-theme="riso"] .talk.room-sep .room-sep-line,
+    :root[data-theme="riso"] .talk.self-join .self-join-line,
+    :root[data-theme="riso"] .talk.history-loading .history-loading-line { font-size: 13px; }
+    :root[data-theme="riso"] .talk .x .chat-url-chip { font-size: 12px; }
+    :root[data-theme="riso"] .talk .x .chat-quote { font-size: 14px; }
+    :root[data-theme="riso"] #btnChatNew.chat-new { min-width: 44px; height: 44px; right: 10px; bottom: 8px; font-size: 14px; }
+
+    /* 同步听 */
+    :root[data-theme="riso"] #npBar { min-height: 42px; padding: 5px 10px; gap: 6px; font-size: 12px; }
+    :root[data-theme="riso"] #npTitle { font-size: 12.5px; }
+    :root[data-theme="riso"] #npTime { font-size: 11px; }
+    :root[data-theme="riso"] #npVol { width: 56px; height: 16px; margin: 0; }
+    :root[data-theme="riso"] #npBar #npPlay { padding: 0 9px; box-shadow: 2px 2px 0 var(--riso-pink); }
+    :root[data-theme="riso"] #npOpen { padding: 2px 6px; font-size: 11px; }
+    :root[data-theme="riso"] #content #chatPane #npBar.np-idle.np-idle-collapsed { padding: 3px 10px; min-height: 26px; }
+    :root[data-theme="riso"] #content #chatPane #npBar.np-idle #npIdleToggle,
+    :root[data-theme="riso"] #content #chatPane #npBar.np-idle #npIdleToggle.np-idle-toggle,
+    :root[data-theme="riso"] #content #chatPane #npBar.np-idle.np-idle-collapsed #npIdleToggle,
+    :root[data-theme="riso"] #content #chatPane #npBar.np-idle.np-idle-collapsed #npIdleToggle.np-idle-toggle {
+        min-height: 28px;
+        padding: 2px 8px;
+        font-size: 12px;
+    }
+
+    /* 思考与日志 */
+    :root[data-theme="riso"] #traysToggle { height: 34px; font-size: 12.5px; padding: 0 12px; }
+    :root[data-theme="riso"] #traysToggle .tr-summary { font-size: 11.5px; }
+    :root[data-theme="riso"] #traysToggle::after { display: none; }
+    :root[data-theme="riso"] #traysBody { gap: 6px; padding: 0 12px 7px; }
+    :root[data-theme="riso"] #trayTabs { height: 25px; gap: 5px; }
+    :root[data-theme="riso"] button.tray-tab { height: 24px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
+    :root[data-theme="riso"] #ailog,
+    :root[data-theme="riso"] #ailogErr { height: 86px; font-size: 12px; }
+
+    /* 输入区：软键盘不缩放（≥16px）与触控尺寸 */
+    :root[data-theme="riso"] .composer { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); gap: 6px; }
+    :root[data-theme="riso"] .composer textarea {
+        margin: 0 3px 3px 0;
+        padding: 10px 12px;
+        min-height: 44px;
+        max-height: 148px;
+        font-size: clamp(16px, calc(var(--ui-font-size) + .5px + var(--ui-font-boost)), 20px);
+        line-height: 1.5;
+    }
+    :root[data-theme="riso"] .composer .composer-input-wrap.me-on textarea,
+    :root[data-theme="riso"] .composer .composer-input-wrap.has-me-btn textarea { padding-left: 44px; }
+    :root[data-theme="riso"] .composer #btnMeMode.me-mode-btn {
+        left: 6px;
+        bottom: 9px;
+        width: 30px;
+        height: 28px;
+        font-size: 11px;
+    }
+    :root[data-theme="riso"] .composer .media-toggle,
+    :root[data-theme="riso"] .composer #btnImage.media-toggle,
+    :root[data-theme="riso"] .composer #btnMedia.media-toggle {
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        padding: 0;
+        font-size: 0 !important;
+    }
+    :root[data-theme="riso"] .composer .media-toggle::before { width: 19px; height: 19px; }
+    :root[data-theme="riso"] .composer #btnSend.primary {
+        height: 44px;
+        min-height: 44px;
+        padding: 0 14px;
+        font-size: 13px;
+        letter-spacing: .08em;
+        text-indent: .08em;
+    }
+    :root[data-theme="riso"] .dm-chip { padding: 5px 5px 5px 9px; font-size: 12px; }
+    :root[data-theme="riso"] .dm-chip button { width: 28px; height: 28px; font-size: 14px; }
+    :root[data-theme="riso"] .composer-media { padding: 6px; gap: 6px; }
+    :root[data-theme="riso"] .composer-media input { font-size: 16px; min-height: 44px; padding: 8px 10px; }
+    :root[data-theme="riso"] .composer-media button { min-height: 44px; padding: 8px 12px; font-size: 12px; }
+
+    /* 右侧房间栏 */
+    :root[data-theme="riso"] aside#side { box-shadow: none; transition: transform 220ms var(--riso-ease); }
+    :root[data-theme="riso"] #sideEdge {
+        width: 24px;
+        min-height: 52px;
+        padding: 6px 2px;
+        border-radius: 0;
+        box-shadow: none;
+        transition: right 220ms var(--riso-ease), background-color var(--riso-hover) steps(2, end);
+    }
+    :root[data-theme="riso"] .side-sec,
+    :root[data-theme="riso"] .side-head { padding: 12px 14px; }
+    :root[data-theme="riso"] .side-title { font-size: 11.5px; }
+    :root[data-theme="riso"] #roomInfo { font-size: 13.5px; line-height: 1.68; }
+    :root[data-theme="riso"] #roomInfo .rname { font-size: 16px; }
+    :root[data-theme="riso"] #roomInfo .hint,
+    :root[data-theme="riso"] #memberCount { font-size: 12px; }
+    :root[data-theme="riso"] #users { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+    :root[data-theme="riso"] .userrow { min-height: 44px; padding: 6px 8px; font-size: 14px; }
+    :root[data-theme="riso"] .userrow .udev,
+    :root[data-theme="riso"] .userrow .tag { font-size: 12px; }
+    :root[data-theme="riso"] .userrow .ops { gap: 2px; padding: 2px 3px; box-shadow: 3px 3px 0 var(--riso-ink); }
+    :root[data-theme="riso"] .userrow .ops button { min-height: 24px; height: 24px; padding: 1px 6px; font-size: 11px; }
+
+    /* 抽屉：保留基础的“收起后延迟隐藏”，避免关闭时瞬移 */
+    :root[data-theme="riso"] .drawer {
+        box-shadow: none;
+        transition: right 220ms var(--riso-ease), visibility 0s linear 220ms;
+    }
+    :root[data-theme="riso"] .drawer.open { transition: right 220ms var(--riso-ease); }
+    :root[data-theme="riso"] .drawer-head { padding: 12px 14px; }
+    :root[data-theme="riso"] .drawer-head b { font-size: 15px; }
+    :root[data-theme="riso"] .drawer-head button { width: 44px; height: 44px; font-size: 15px; }
+    :root[data-theme="riso"] .drawer-body { padding: 14px 14px 24px; }
+    :root[data-theme="riso"] .drawer .field input[type=text],
+    :root[data-theme="riso"] .drawer .field input[type=password],
+    :root[data-theme="riso"] .drawer .field input[type=number],
+    :root[data-theme="riso"] .drawer .field select,
+    :root[data-theme="riso"] .drawer .row-inline input[type=text],
+    :root[data-theme="riso"] .drawer .capsule-input { font-size: 16px; min-height: 44px; padding: 10px 12px; }
+    :root[data-theme="riso"] .drawer .field textarea { font-size: 15px; }
+    :root[data-theme="riso"] .drawer .checks label { min-height: 44px; padding: 8px 12px; }
+    :root[data-theme="riso"] .cfg-mod-head { padding: 12px 14px; font-size: 14px; }
+    :root[data-theme="riso"] .music-tab { padding: 9px 8px; font-size: 13px; }
+
+    /* 弹窗 / 菜单 / toast */
+    :root[data-theme="riso"] .modal,
+    :root[data-theme="riso"] .ui-dialog { box-shadow: 4px 4px 0 var(--riso-ink); }
+    :root[data-theme="riso"] .modal .mhead { padding: 12px 14px; font-size: 14px; }
+    :root[data-theme="riso"] .modal .mx { width: 40px; height: 40px; font-size: 15px; }
+    :root[data-theme="riso"] .modal .mbody { padding: 14px; font-size: 14px; line-height: 1.65; }
+    :root[data-theme="riso"] .ui-dialog-title { font-size: 16px; }
+    :root[data-theme="riso"] .ui-dialog-msg { font-size: 14.5px; line-height: 1.65; }
+    :root[data-theme="riso"] .ui-dialog-input { font-size: 16px; min-height: 44px; padding: 10px 12px; }
+    :root[data-theme="riso"] .ui-dialog-actions button { min-height: 44px; min-width: 96px; font-size: 14px; }
+    :root[data-theme="riso"] .ctx-menu button { min-height: 44px; padding: 10px 12px; font-size: 13.5px; }
+    :root[data-theme="riso"] .toast {
+        max-width: calc(100vw - 32px);
+        font-size: 13px;
+        bottom: calc(26px + env(safe-area-inset-bottom));
+    }
+    :root[data-theme="riso"] .theme-card { padding: 5px; }
+    :root[data-theme="riso"] .login-card { box-shadow: 4px 4px 0 var(--riso-ink); }
+}
+
+/* ---------- 手机窄屏（≤520px）：输入框独占一行；图床 / URL 改为扁平纸签，保留方形墨框但去掉硬投影 ---------- */
+@media (max-width: 520px) {
+    :root[data-theme="riso"] .composer .composer-input-wrap { flex: 1 0 100%; width: 100%; }
+    :root[data-theme="riso"] .composer #btnSend.primary { margin-left: auto; }
+    :root[data-theme="riso"] .composer #btnImage.media-toggle,
+    :root[data-theme="riso"] .composer #btnMedia.media-toggle {
+        flex: 0 0 44px;
+        width: 44px;
+        min-width: 44px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0;
+        border: 1.5px solid var(--riso-ink);
+        border-radius: 0;
+        background: var(--riso-paper2);
+        color: var(--riso-ink);
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="riso"] .composer #btnMedia.media-toggle {
+        background: var(--riso-pale-blue);
+        color: var(--riso-blue);
+    }
+    :root[data-theme="riso"] .composer .media-toggle::before { width: 17px; height: 17px; }
+    :root[data-theme="riso"] .composer .media-toggle:hover {
+        border-color: var(--riso-ink);
+        background: var(--riso-paper3);
+        color: var(--riso-ink);
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="riso"] .composer #btnMedia.media-toggle:hover {
+        background: var(--riso-paper3);
+        color: var(--riso-blue);
+    }
+    :root[data-theme="riso"] .composer .media-toggle:active {
+        box-shadow: none;
+        transform: none;
+    }
+}
+
+/* ---------- 减少动态效果：停用位移与入场动画，保留即时颜色 / 描边反馈 ---------- */
+@media (prefers-reduced-motion: reduce) {
+    :root[data-theme="riso"] *,
+    :root[data-theme="riso"] *::before,
+    :root[data-theme="riso"] *::after {
+        animation-duration: .001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .001ms !important;
+        scroll-behavior: auto !important;
+    }
+    :root[data-theme="riso"] button,
+    :root[data-theme="riso"] .btn,
+    :root[data-theme="riso"] .acct,
+    :root[data-theme="riso"] .acct .av-ring,
+    :root[data-theme="riso"] .acct:hover .av-ring,
+    :root[data-theme="riso"] .theme-card,
+    :root[data-theme="riso"] #btnChatNew.chat-new,
+    :root[data-theme="riso"] .rail-bottom button,
+    :root[data-theme="riso"] .rail-bottom button:hover,
+    :root[data-theme="riso"] #chatBar button,
+    :root[data-theme="riso"] .top-actions button,
+    :root[data-theme="riso"] #npBar button,
+    :root[data-theme="riso"] #npPlay,
+    :root[data-theme="riso"] .composer .media-toggle,
+    :root[data-theme="riso"] .composer #btnSend.primary,
+    :root[data-theme="riso"] #btnChatNew.chat-new:hover { transform: none !important; }
+    :root[data-theme="riso"] .talk:last-child { animation: none !important; }
+    :root[data-theme="riso"] .talk.history-loading .history-loading-line::before { animation: none !important; }
+}
+
+/* ---------- 被 @ / 私聊提醒（2027-01-02）：纸票 + 墨框 + 硬投影，与 Riso 一致 ---------- */
+:root[data-theme="riso"] .chat-alert {
+    border: 2px solid var(--riso-ink);
+    border-left: 7px solid var(--riso-blue);
+    border-radius: 0;
+    background: var(--riso-paper2);
+    color: var(--riso-ink);
+    box-shadow: 4px 4px 0 var(--riso-blue);
+    animation: none;
+}
+:root[data-theme="riso"] .chat-alert-dm { border-left-color: var(--riso-pink); box-shadow: 4px 4px 0 var(--riso-pink); }
+:root[data-theme="riso"] .chat-alert-title { color: var(--riso-ink); font-weight: 800; }
+:root[data-theme="riso"] .chat-alert-meta { color: #5b544a; font-family: var(--riso-mono); }
+:root[data-theme="riso"] .chat-alert-ico { border-radius: 0; background: var(--riso-blue); color: var(--riso-paper2); font-family: var(--riso-mono); }
+:root[data-theme="riso"] .chat-alert-dm .chat-alert-ico { background: var(--riso-pink); }
+:root[data-theme="riso"] .chat-alert { --chat-alert-close-color: var(--riso-ink); --chat-alert-close-hover-bg: rgba(28, 27, 25, .08); --chat-alert-close-hover-color: var(--riso-ink); }
+:root[data-theme="riso"] .chat-alert-more { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-paper2); color: var(--riso-ink); font-family: var(--riso-mono); }
+:root[data-theme="riso"] .talk .who .chat-alert-tag { border: 1.5px solid var(--riso-ink); border-radius: 0; background: var(--riso-pink); color: var(--riso-paper2); font-family: var(--riso-mono); }
+:root[data-theme="riso"] .talk.chat-alert-marked .bubble { outline: 2px solid var(--riso-blue); outline-offset: 4px; }
+:root[data-theme="riso"] .talk.chat-alert-marked-dm .bubble { outline-color: var(--riso-pink); }
+:root[data-theme="riso"] .acct .acct-alert { border-radius: 0; border: 1.5px solid var(--riso-ink); background: var(--riso-blue); color: var(--riso-paper2); font-family: var(--riso-mono); }
+:root[data-theme="riso"] .acct .acct-alert.dm { background: var(--riso-pink); }

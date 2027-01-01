@@ -3801,6 +3801,7 @@ class AccountRuntime {
                 syncListen: rootClient.syncListen !== false,
                 soundEffects: rootClient.soundEffects !== false,
                 muteKnockSound: rootClient.muteKnockSound === true,
+                mentionSound: rootClient.mentionSound !== false,
                 chatQuote: rootClient.chatQuote !== false,
                 useDenparaAvatar: rootClient.useDenparaAvatar === true,
                 // 图床配置（全局）：给配置页回填表单用；只有本机面板可见。
@@ -4017,6 +4018,7 @@ class AccountManager {
                 type: a.type || 'bot',
                 label: a.label || a.account.name || a.id,
                 name: a.account.name || '',
+                profileId: rt && rt.client && rt.client.profile && rt.client.profile.id ? String(rt.client.profile.id) : '',
                 icon: a.account.icon || 'kanra',
                 mode: rt ? rt.mode : 'online',
                 loggedIn: !!(rt && rt.client.profile && rt.client.sessionValid),

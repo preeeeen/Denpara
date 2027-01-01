@@ -1,0 +1,11 @@
+{
+  "id": "riso",
+  "name": "孔版套色",
+  "desc": "米色纸 · 蓝粉双色 · 错位油墨",
+  "colors": ["#0B78BD", "#FF4FA3", "#1C1B19"],
+  "bg": "#F2ECDF",
+  "css": "skin.css",
+  "order": 6,
+  "author": "Denpara",
+  "version": "1.0.0"
+}

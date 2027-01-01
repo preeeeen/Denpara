@@ -1726,3 +1726,66 @@
         scroll-behavior: auto !important;
     }
 }
+
+/* ---------- 手机窄屏（≤520px）：图床 / URL 降为平板细边键，关闭果冻高光与反光扫过 ---------- */
+@media (max-width: 520px) {
+    :root[data-theme="y2k"] .composer #btnImage.media-toggle,
+    :root[data-theme="y2k"] .composer #btnMedia.media-toggle {
+        flex: 0 0 44px;
+        width: 44px;
+        min-width: 44px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid rgba(141, 234, 255, .28);
+        border-radius: 9px;
+        background: rgba(141, 234, 255, .055);
+        color: #bfeeff;
+        box-shadow: none;
+        text-shadow: none;
+        font-size: 17px;
+        filter: none;
+        transform: none;
+    }
+    :root[data-theme="y2k"] .composer #btnImage.media-toggle::before,
+    :root[data-theme="y2k"] .composer #btnMedia.media-toggle::before { content: none; }
+    :root[data-theme="y2k"] .composer #btnImage.media-toggle:hover:not(:disabled),
+    :root[data-theme="y2k"] .composer #btnMedia.media-toggle:hover:not(:disabled) {
+        background: rgba(0, 191, 255, .12);
+        border-color: rgba(141, 234, 255, .55);
+        color: #ffffff;
+        box-shadow: none;
+        filter: none;
+        transform: none;
+    }
+    :root[data-theme="y2k"] .composer #btnImage.media-toggle:active:not(:disabled),
+    :root[data-theme="y2k"] .composer #btnMedia.media-toggle:active:not(:disabled) {
+        background: rgba(0, 191, 255, .18);
+        border-color: rgba(141, 234, 255, .70);
+        color: #ffffff;
+        box-shadow: none;
+        filter: none;
+        transform: none;
+    }
+}
+
+/* ---------- 被 @ / 私聊提醒（2027-01-02）：深蓝玻璃 + 冰蓝细边 ---------- */
+:root[data-theme="y2k"] .chat-alert {
+    border: 1px solid rgba(198, 203, 210, .28);
+    border-left: 3px solid var(--y2k-gel-blue);
+    border-radius: 10px;
+    background: #0d1a30;
+    color: var(--txt);
+    box-shadow: 0 16px 36px rgba(0, 0, 0, .60), inset 0 1px 0 rgba(255, 255, 255, .08);
+    font-family: var(--y2k-display);
+    animation: none;
+}
+:root[data-theme="y2k"] .chat-alert-title { color: var(--txt); }
+:root[data-theme="y2k"] .chat-alert-meta { color: var(--muted); }
+:root[data-theme="y2k"] .chat-alert-ico { background: rgba(0, 191, 255, .20); color: #ffffff; }
+:root[data-theme="y2k"] .chat-alert { --chat-alert-close-color: var(--muted); --chat-alert-close-hover-bg: rgba(0, 191, 255, .16); --chat-alert-close-hover-color: #ffffff; }
+:root[data-theme="y2k"] .chat-alert-more { border: 1px solid rgba(198, 203, 210, .24); border-radius: 10px; background: #0d1a30; color: var(--muted); font-family: var(--y2k-display); }
+:root[data-theme="y2k"] .talk .who .chat-alert-tag { border: 1px solid rgba(141, 234, 255, .55); border-radius: 6px; background: rgba(0, 191, 255, .18); color: #ffffff; font-family: var(--y2k-display); }

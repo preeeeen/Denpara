@@ -49,6 +49,34 @@ VA-11 HALL-A / Night Shift skin assets
   --va-glass-filter（透明渐变 + blur(16px) saturate(1.45) brightness(1.15)）；
   抽屉里的 .cfg-mod / .music-tabs / #npBox 同步减淡底色，大厅遮罩压暗由 .62
   降为 .34，让背景雨夜透出来。
+- 2026-12-31 显示优化：--muted 提亮至 #a99ab9；普通消息时间戳加深色小徽标，
+  时间戳与设备 TC 使用 12px Fusion Pixel（不再用偏细的 Silver）；≤520px
+  输入区改为“全宽输入框 + 下一行图片/链接/发送（44px 触控高度）”；顶栏标语
+  改挂在 header 的弹性 .spacer 上靠右贴近音乐键（间距 18px）并做 Silver 字形视觉居中，1179px 以下
+  继续显示（761px 起，14–18px），仅手机布局（≤760px）隐藏；账号栏原生头像
+  由公共 style.css 统一去掉内层描边并放大到 114% 裁掉 DRRR SVG 自带浅边
+  （所有皮肤生效），外圈状态环保留。
+- 2026-12-31 吧台终端版：账号栏头像框改为方角像素杯垫（右上/左下切角），
+  状态只用 1px 内描边，选中账号用左侧 3px 竖条，类型/未读方角；
+  对话窗改为硬边对切角面板，长消息最大宽度 760px，普通/自己/私聊分别用
+  琥珀/粉/青内描边，名字前加 4px 像素方格。≤520px 气泡沿用该切角，不再补圆角。
+- 2026-12-31 对话区收口：消息头像同步为切角像素牌（普通 1px 细边、自己 2px 粉边、
+  无投影；原生消息头像由公共 style.css 统一 118% 裁切铺满，所有皮肤生效）；
+  日期/系统/换房/加入房间改为 4px 切角低矮终端条，系统行加 4px 琥珀像素点并
+  移除 backdrop-filter，历史加载转圈改 2px 方角。
+- 2026-12-31 音乐时间与在线色：#npTime 改为 13px Fusion Pixel 的方角小徽标；
+  账号栏在线态改为低饱和鼠尾草绿内描边 rgba(148,186,157,.52)，
+  选中账号仍为粉→橙渐变。
+- 2027-01-01 聊天区悬浮拉条：本皮肤包只提供样式（skin.css）。#talksWrap 内的
+  #chatScrollRail.chat-scroll-rail / .chat-scroll-rail-thumb 由公共 app.js 的
+  bindChatScrollRail() 创建，成功后才给 #app 加 .chat-rail-ready。
+  · 仅桌面精细指针且宽度 >760px 时，皮肤才隐藏 #talks 原生滚动条并显示
+    悬浮拉条；≤760px、触屏、其它主题或 JS 未就绪时继续使用原生滚动条。
+  · 滚轮唤起 .is-visible，约 1.4s 无操作后淡出；指针悬停、拖动和键盘焦点
+    期间保持。滑块可拖动，轨道可点击跳转，键盘支持 ↑/↓、PageUp/PageDown、
+    Home/End，aria-valuenow 同步百分比。
+  · 拉条 right:calc(var(--va-side, 0px) + 2px)，侧栏展开时停在侧栏左侧；
+    #sideEdge 只在 .chat-rail-ready 下右移 20px 并补右边框/圆角，不能撤销门控。
 
 官方素材（版权归 Sukeban Games，非本项目许可范围）
 - logo-main.png      VA-11 HALL-A 官方 Logo 的主标裁切版（旧裁切素材，不完整）；

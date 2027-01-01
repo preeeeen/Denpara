@@ -1942,3 +1942,56 @@
         width: 30px; height: 30px; min-width: 30px; min-height: 30px; padding: 4px;
     }
 }
+
+/* ---------- 手机窄屏（≤520px）：图床 / URL 降为 44px 次要圆键，去掉投影与抬起 ---------- */
+@media (max-width: 520px) {
+    :root[data-theme="island"] .composer #btnImage.media-toggle,
+    :root[data-theme="island"] .composer #btnMedia.media-toggle {
+        flex: 0 0 44px;
+        width: 44px;
+        min-width: 44px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0;
+        border-radius: 50%;
+        background: var(--island-card);
+        color: var(--island-teal-deep);
+        border: 1.5px solid var(--island-border);
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="island"] .composer #btnImage.media-toggle:hover:not(:disabled),
+    :root[data-theme="island"] .composer #btnMedia.media-toggle:hover:not(:disabled) {
+        background: var(--island-teal-soft);
+        color: var(--island-teal-deep);
+        border-color: var(--island-teal-border);
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="island"] .composer #btnImage.media-toggle:active:not(:disabled),
+    :root[data-theme="island"] .composer #btnMedia.media-toggle:active:not(:disabled) {
+        background: var(--island-teal-soft);
+        color: var(--island-teal-deep);
+        border-color: var(--island-teal);
+        box-shadow: none;
+        transform: none;
+    }
+}
+
+/* ---------- 被 @ / 私聊提醒（2027-01-02）：圆角小木牌，与岛系卡片一致 ---------- */
+:root[data-theme="island"] .chat-alert {
+    border: 2px solid #5f3d1d;
+    border-left: 6px solid #5f3d1d;
+    border-radius: 16px;
+    background: var(--island-title);
+    color: #fffdf7;
+    box-shadow: 0 5px 0 #5f3d1d, 0 12px 26px rgba(61, 52, 40, .22);
+    animation: none;
+}
+:root[data-theme="island"] .chat-alert-title { color: #fffdf7; }
+:root[data-theme="island"] .chat-alert-meta { color: #f4e8d2; }
+:root[data-theme="island"] .chat-alert-ico { background: rgba(255, 255, 255, .18); color: #fffdf7; }
+:root[data-theme="island"] .chat-alert { --chat-alert-close-color: #fffdf7; --chat-alert-close-hover-bg: rgba(255, 255, 255, .12); --chat-alert-close-hover-color: #fffdf7; }
+:root[data-theme="island"] .chat-alert-more { border: 2px solid #5f3d1d; border-radius: 12px; background: var(--island-title); color: #fffdf7; }
+:root[data-theme="island"] .talk .who .chat-alert-tag { border: 1.5px solid #5f3d1d; border-radius: 999px; background: #fffdf7; color: #5f3d1d; }
+:root[data-theme="island"] .talk.chat-alert-marked .bubble { outline: 2px solid var(--island-title); outline-offset: 3px; }

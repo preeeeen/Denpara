@@ -1127,3 +1127,56 @@
         transition-duration: .001ms !important;
     }
 }
+
+/* ---------- 手机窄屏（≤520px）：图床 / URL 保留手绘形，去掉贴纸投影与倾斜抬起 ---------- */
+@media (max-width: 520px) {
+    :root[data-theme="naive"] .composer #btnImage.media-toggle,
+    :root[data-theme="naive"] .composer #btnMedia.media-toggle {
+        flex: 0 0 44px;
+        width: 44px;
+        min-width: 44px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0;
+        border: 2px solid var(--nv-ink);
+        border-radius: var(--nv-hand-xs);
+        background: var(--nv-card);
+        color: var(--nv-ink-2);
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="naive"] .composer #btnImage.media-toggle:hover,
+    :root[data-theme="naive"] .composer #btnMedia.media-toggle:hover {
+        background: var(--nv-yellow-2);
+        border-color: var(--nv-ink);
+        color: var(--nv-ink);
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="naive"] .composer #btnImage.media-toggle:active,
+    :root[data-theme="naive"] .composer #btnMedia.media-toggle:active {
+        background: var(--nv-yellow);
+        border-color: var(--nv-ink);
+        color: var(--nv-ink);
+        box-shadow: none;
+        transform: none;
+    }
+}
+
+/* ---------- 被 @ / 私聊提醒（2027-01-02）：手绘卡纸 + 墨水框 ---------- */
+:root[data-theme="naive"] .chat-alert {
+    border: 2.5px solid var(--nv-ink);
+    border-left: 7px solid var(--nv-ink);
+    border-radius: 12px 14px 12px 16px;
+    background: var(--nv-card);
+    color: var(--nv-ink);
+    box-shadow: 5px 6px 0 rgba(42, 33, 26, .35);
+    font-family: var(--nv-font);
+    animation: none;
+}
+:root[data-theme="naive"] .chat-alert-title { color: var(--nv-ink); font-family: var(--nv-font); }
+:root[data-theme="naive"] .chat-alert-meta { color: rgba(42, 33, 26, .72); font-family: var(--nv-font); }
+:root[data-theme="naive"] .chat-alert-ico { border: 1.5px solid var(--nv-ink); background: var(--nv-yellow); color: var(--nv-ink); }
+:root[data-theme="naive"] .chat-alert { --chat-alert-close-color: var(--nv-ink); --chat-alert-close-hover-bg: var(--nv-yellow); --chat-alert-close-hover-color: var(--nv-ink); }
+:root[data-theme="naive"] .chat-alert-more { border: 2px solid var(--nv-ink); border-radius: 10px; background: var(--nv-yellow); color: var(--nv-ink); font-family: var(--nv-font); }
+:root[data-theme="naive"] .talk .who .chat-alert-tag { border: 1.5px solid var(--nv-ink); border-radius: 8px; background: var(--nv-yellow); color: var(--nv-ink); font-family: var(--nv-font); }

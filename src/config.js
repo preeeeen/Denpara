@@ -263,7 +263,7 @@ function defaultRootConfig() {
     return {
         version: 2,
         client: {
-            pollIntervalMs: DEFAULT_POLL_INTERVAL_MS, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, chatQuote: true, useDenparaAvatar: false,
+            pollIntervalMs: DEFAULT_POLL_INTERVAL_MS, panelPort: 5151, panelHost: '127.0.0.1', syncListen: true, soundEffects: true, muteKnockSound: false, mentionSound: true, chatQuote: true, useDenparaAvatar: false,
             // 全局网络代理：默认直连；mode = off / system（跟随系统代理）/ manual（手动，url 如 http://127.0.0.1:7890）
             proxy: { mode: 'off', url: '' },
             // 局域网分享：默认关闭；开启后在独立内网端口反代面板，访客只读白名单+脱敏；credential 只存 scrypt 哈希

@@ -28,6 +28,21 @@ const FM_SONG_KEY_PREFIX = 'fm-song|';
 const QUEUE_ECHO_TIMEOUT_MS = 12000;
 const QUEUE_RESERVATION_TTL_MS = 2 * 60 * 1000;
 const QUEUE_ITEM_MAX = 200;
+// 官方队列失败自动换源重试 / FM 兜底（2026-12-30）
+const QUEUE_RETRY_MAX = 2;
+const QUEUE_RETRY_WINDOW_MS = 10 * 60 * 1000;
+const QUEUE_RETRY_DEBOUNCE_MS = 1500;
+const QUEUE_LEDGER_TTL_MS = 15 * 60 * 1000;
+const QUEUE_LEDGER_MAX = 60;
+const QUEUE_FM_WATCH_MS = 10000;
+const QUEUE_FM_WATCH_REARM_MS = 2000;
+const QUEUE_FM_RECOVERY_COOLDOWN_MS = 8000;
+const QUEUE_DEFERRED_START_TTL_MS = 10 * 60 * 1000;
+const QUEUE_MISSING_INFO_RE = /(?:Song from play queue is missing information\.?|播放队列中的歌曲缺少信息)/i;
+const QUEUE_DEFERRED_RE = /(?:A miracle happened,\s*a song has been deferred\.?|歌曲已被延后|已延后)/i;
+// DJ 模式（dj_mode）下仅房主可点歌：官方对非房主的 add-to-playlist 回 HTTP 200 +「无房主权限。」且不广播 playlist-add。
+const QUEUE_PERMISSION_DENIED_TEXT = '无房主权限。';
+const QUEUE_PERMISSION_WARNING_RE = /无房主权限|只有房主|仅房主|房主才|没有权限|权限不足|permission|only\s+(?:the\s+)?(?:host|owner|room\s*owner)|host\s+only/i;
 const PROBE_CACHE_MS = 5 * 60 * 1000;
 // 收藏/历史重播：lastUrl 只是快速通道缓存。超过 TTL 没再确认过就不探测、直接重新找源；
 // 每次探测与“旧链接快播”的 np 确认都用短预算，避免失效链接拖慢回退到搜索结果。
@@ -1668,6 +1683,39 @@ function queuePageUrlForSong(song) {
     return '';
 }
 
+// 队列失败重试/延后标记用的歌曲身份。只信任「歌名 + 歌手」，source/id/shareURL 仅作为解析提示。
+function queueSongIdentity(song) {
+    if (!song || typeof song !== 'object') return null;
+    const entry = normalizeLibraryEntry(song) || {};
+    const name = String(entry.name || queueSongTitle(song) || '').trim();
+    const artist = String(entry.artist || '').trim();
+    if (!name) return null;
+    const src = normQueueSource(entry.source || song.source);
+    const id = entry.id != null ? String(entry.id)
+        : (song.id != null && (src === 'netease' || src === 'qqmusic') ? String(song.id) : '');
+    return {
+        name,
+        artist,
+        source: src,
+        id,
+        shareURL: String(song.shareURL || '').trim()
+    };
+}
+
+function queueIdentityKey(song) {
+    const s = queueSongIdentity(song);
+    if (!s || !s.name || !s.artist) return '';
+    return librarySongKey({ name: s.name, artist: s.artist });
+}
+
+// 队列事件里的 name 常是「歌名 - 歌手」而原歌曲对象只有歌名；优先按归一化身份比较，缺歌手时退回原有匹配。
+function queueSongsSame(a, b) {
+    const ka = queueIdentityKey(a);
+    const kb = queueIdentityKey(b);
+    if (ka && kb && ka === kb) return true;
+    return queueMusicMatches(a, b);
+}
+
 class MusicManager {
     constructor(opts) {
         this.client = opts.client;
@@ -1701,6 +1749,30 @@ class MusicManager {
         this._queueSeq = 0;
         this._enqueueChain = Promise.resolve();
         this._userEnqueueDepth = 0;
+        // 官方队列失败处理：只记录本机最近入队的歌曲/链接，用于“缺少信息”换源重试与“已延后”的 FM 兜底。
+        const failTiming = (opts.queueFailureTiming && typeof opts.queueFailureTiming === 'object') ? opts.queueFailureTiming : {};
+        const timingMs = (v, fallback, min) => {
+            const n = Number(v);
+            return Number.isFinite(n) && n > 0 ? Math.max(min, n) : fallback;
+        };
+        this._queueRetryDebounceMs = timingMs(failTiming.retryDebounceMs, QUEUE_RETRY_DEBOUNCE_MS, 20);
+        this._queueDeferredGraceMs = timingMs(failTiming.deferredGraceMs, QUEUE_FM_WATCH_MS, 40);
+        this._queueFmWatchMs = timingMs(failTiming.fmWatchMs, QUEUE_FM_WATCH_MS, 40);
+        this._queueFmWatchRearmMs = timingMs(failTiming.fmWatchRearmMs, QUEUE_FM_WATCH_REARM_MS, 10);
+        this._queueFmRecoveryCooldownMs = timingMs(failTiming.fmRecoveryCooldownMs, QUEUE_FM_RECOVERY_COOLDOWN_MS, 50);
+        this._queueLedger = [];
+        this._queueLedgerSeq = 0;
+        this._queueEpoch = 0;
+        this._queueRetryTimers = new Map();
+        this._queueRetryInFlight = new Set();
+        this._queueRetries = new Map();
+        this._pendingDeferred = new Map();
+        this._lastQueueClear = { at: 0, head: null };
+        this._lastQueueFailureAt = 0;
+        this._lastQueueFailureSong = null;
+        this._musicStartSeq = 0;
+        this._fmFailureWatch = null;
+        this._fmRecoveryAt = 0;
         this.fm = {
             enabled: false, seed: null, timer: null, failCount: 0, playedHistory: [],
             adding: false, addedForNpSig: '', lastNpSig: ''
@@ -2479,6 +2551,15 @@ class MusicManager {
     /** 离房/换房时清空本机镜像；官方队列本身由房间服务器持有，不受影响。 */
     resetRoomQueue() {
         this._clearFmTimer();
+        this._queueEpoch++;
+        this._clearQueueFailureTimers();
+        this._clearFmFailureWatch();
+        this._queueRetries.clear();
+        this._queueRetryInFlight.clear();
+        this._pendingDeferred.clear();
+        this._queueLedger = [];
+        this._lastQueueClear = { at: 0, head: null };
+        this._lastQueueFailureSong = null;
         this.queue.items = [];
         this.queue.serverCount = null;
         this.queue.updatedAt = Date.now();
@@ -2504,7 +2585,10 @@ class MusicManager {
         const type = String(talk.type || '');
         if (type === 'playlist-add') this._observeQueueAdd(talk);
         else if (type === 'music') this._handleCurrentMusic(talk.music, { source: 'music-event', playlist: talk.playlist });
-        else if (type === 'system') this._observeQueueSystem(talk);
+        else if (type === 'system') {
+            this._observeQueueSystem(talk);
+            this._observeQueueFailure(talk);
+        }
         else if (type === 'playlist') this._observeQueueMeta(talk);
     }
 
@@ -2611,6 +2695,11 @@ class MusicManager {
             this._removeReservation(res);
             this._resolveQueueWaiter(res, { kind: 'playlist-add', item });
         }
+        if (res && res.ledger) {
+            res.ledger.uid = item.uid;
+            res.ledger.echoedAt = Date.now();
+            if (res.ledger.outcome === 'pending') res.ledger.outcome = 'queued';
+        }
         this.queue.items.push(item);
         if (this.queue.items.length > QUEUE_ITEM_MAX) this.queue.items.splice(0, this.queue.items.length - QUEUE_ITEM_MAX);
         this._pushQueueState();
@@ -2627,13 +2716,26 @@ class MusicManager {
     _observeQueueSystem(talk) {
         const msg = String(talk && (talk.message || talk.rawMessage) || '');
         if (!msg) return;
+        const skipped = /已跳到下一首歌|跳到下一首歌|Skipped to next song|Skipped\s+\d+\s+songs/i.test(msg);
+        if (skipped) {
+            this._onQueueSkipObserved();
+            return;
+        }
         const cleared = /播放列表已清空|播放列表清空|播放队列已清空|playlist\s+(?:cleared|has been cleared)/i.test(msg);
         const ended = /播放列表已结束|播放列表结束|playlist\s+(?:ended|has ended)/i.test(msg);
         if (!cleared && !ended) return;
+        if (ended) {
+            // 清空前记住“下一步本应起播”的队首，供紧随其后的 deferred 消息定位歌曲。
+            const headItem = this.queue.items && this.queue.items[0];
+            this._lastQueueClear = { at: Date.now(), head: headItem ? Object.assign({}, headItem) : null };
+        }
         this.queue.items = [];
         this.queue.serverCount = 0;
         this.queue.updatedAt = Date.now();
         if (cleared) {
+            this._queueEpoch++;
+            this._cancelPendingQueueRetries('clear', { clearDeferred: true });
+            this._lastQueueClear = { at: 0, head: null };
             // 清空后若 FM 仍在运行，当前歌仍可在接近结尾时重新补一首。
             this.fm.addedForNpSig = '';
             this._scheduleFmCheck(this._currentNp());
@@ -2646,10 +2748,12 @@ class MusicManager {
     _handleCurrentMusic(music, opts = {}) {
         if (!music || typeof music !== 'object') return;
         const sig = this._npSig(music);
+        const prevSig = this.queue.currentSig;
         let matched = null;
         const idx = this.queue.items.findIndex(it => queueMusicMatches(it, music));
         if (idx >= 0) {
             matched = this.queue.items.splice(idx, 1)[0];
+            this._markLedgerStartedByUid(matched.uid, sig);
         } else {
             const res = this._matchReservation(music);
             if (res) {
@@ -2657,6 +2761,7 @@ class MusicManager {
                 res.consumed = true;
                 this._removeReservation(res);
                 this._resolveQueueWaiter(res, { kind: 'music', item: matched });
+                this._markLedgerStarted(res.ledger, matched.uid, sig);
             }
         }
         const pl = opts.playlist;
@@ -2667,15 +2772,569 @@ class MusicManager {
         }
         this.queue.currentSig = sig;
         this.queue.updatedAt = Date.now();
+        const newMusic = sig !== prevSig;
+        if (newMusic) {
+            this._musicStartSeq++;
+            this._clearFmFailureWatch();
+        }
         this._observeFmNp(music);
         if (matched && matched.origin === 'fm' && !matched.fmStopped && this.fm.enabled && !matched.announced) {
             matched.announced = true;
             this._announceFm(music, matched);
         }
+        if (newMusic && opts.source === 'music-event') this._onDeferredMusicStarted(music, matched);
         try { this.emit('state'); } catch { }
     }
 
+    // ================= 官方队列失败：同歌换源重试 & FM 兜底（2026-12-30） =================
+    _noteQueueAttempt(song, res, attempt, opts, displayName) {
+        const ident = queueSongIdentity(song) || {
+            name: queueSongTitle(song) || '未知歌曲',
+            artist: String((song && song.artist) || '').trim(),
+            source: normQueueSource(song && song.source),
+            id: song && song.id != null ? String(song.id) : '',
+            shareURL: String((song && song.shareURL) || '').trim()
+        };
+        const rec = {
+            seq: ++this._queueLedgerSeq,
+            uid: '',
+            resId: res ? String(res.id || '') : '',
+            song: ident,
+            key: queueIdentityKey(ident),
+            displayName: String(displayName || ident.name || ''),
+            url: String((attempt && attempt.url) || ''),
+            direct: !!(attempt && attempt.direct),
+            kind: String((attempt && attempt.kind) || 'other'),
+            origin: opts && opts.origin === 'fm' ? 'fm' : 'user',
+            addedBy: String((opts && opts.addedBy) || ''),
+            at: Date.now(),
+            echoedAt: 0,
+            startedAt: 0,
+            outcome: 'pending'
+        };
+        this._queueLedger.push(rec);
+        this._pruneQueueLedger();
+        return rec;
+    }
+
+    _pruneQueueLedger(now = Date.now()) {
+        this._queueLedger = (this._queueLedger || []).filter(e => e && now - (e.at || 0) <= QUEUE_LEDGER_TTL_MS);
+        if (this._queueLedger.length > QUEUE_LEDGER_MAX) this._queueLedger = this._queueLedger.slice(-QUEUE_LEDGER_MAX);
+        for (const [k, d] of this._pendingDeferred) {
+            if (!d || now - (d.at || 0) > QUEUE_DEFERRED_START_TTL_MS) this._pendingDeferred.delete(k);
+        }
+        for (const [k, st] of this._queueRetries) {
+            if (!st) { this._queueRetries.delete(k); continue; }
+            st.times = (st.times || []).filter(t => now - t < QUEUE_RETRY_WINDOW_MS);
+            if (!st.times.length) this._queueRetries.delete(k);
+        }
+    }
+
+    _findLedgerByUid(uid) {
+        const id = String(uid || '');
+        if (!id) return null;
+        for (let i = this._queueLedger.length - 1; i >= 0; i--) {
+            if (this._queueLedger[i] && this._queueLedger[i].uid === id) return this._queueLedger[i];
+        }
+        return null;
+    }
+
+    _markLedgerStarted(entry, uid, sig) {
+        if (!entry) return;
+        if (uid) entry.uid = String(uid);
+        // 失败/延后条目留给重试与判重使用，不因后来起播而抹掉它的尝试记录。
+        if (entry.outcome === 'failed' || entry.outcome === 'deferred') return;
+        entry.outcome = 'playing';
+        entry.startedAt = Date.now();
+        entry.startedSig = String(sig || '');
+    }
+
+    _markLedgerStartedByUid(uid, sig) {
+        this._markLedgerStarted(this._findLedgerByUid(uid), uid, sig);
+    }
+
+    _queueRetryState(key) {
+        const now = Date.now();
+        let st = this._queueRetries.get(key);
+        if (!st) { st = { times: [] }; this._queueRetries.set(key, st); }
+        st.times = (st.times || []).filter(t => now - t < QUEUE_RETRY_WINDOW_MS);
+        return st;
+    }
+
+    _queueRetryAllowed(key) {
+        return this._queueRetryState(key).times.length < QUEUE_RETRY_MAX;
+    }
+
+    _markQueueRetryAttempt(key) {
+        this._queueRetryState(key).times.push(Date.now());
+    }
+
+    _retryCount(key) {
+        return this._queueRetryState(key).times.length;
+    }
+
+    _triedQueueTargets(key) {
+        const now = Date.now();
+        return (this._queueLedger || []).filter(e => e && e.key === key
+            && now - (e.at || 0) < QUEUE_RETRY_WINDOW_MS
+            && (e.outcome === 'failed' || e.outcome === 'deferred'))
+            .map(e => ({ kind: e.kind || '', url: String(e.url || '') }));
+    }
+
+    _pickMissingInfoLedger(now = Date.now()) {
+        this._pruneQueueLedger(now);
+        const active = this._queueLedger.filter(e => e
+            && (e.outcome === 'pending' || e.outcome === 'queued' || e.outcome === 'playing'));
+        const curNp = this._currentNp();
+        let curEntry = null;
+        if (curNp) {
+            for (const e of active) {
+                if (!e.song || !queueSongsSame(e.song, curNp)) continue;
+                if (!curEntry || (e.startedAt || e.at || 0) > (curEntry.startedAt || curEntry.at || 0)) curEntry = e;
+            }
+        }
+        const curRecent = !!(curEntry && (now - (curEntry.startedAt || curEntry.at || 0) <= 20 * 1000));
+        const headItem = this.queue.items && this.queue.items[0];
+        let headEntry = headItem ? this._findLedgerByUid(headItem.uid) : null;
+        if (headEntry && !active.includes(headEntry)) headEntry = null;
+        if (curEntry && curRecent) return curEntry;
+        if (headEntry) return headEntry;
+        if (curEntry) return curEntry;
+        return null;
+    }
+
+    _observeQueueFailure(talk) {
+        const raw = String((talk && talk.rawMessage) || '');
+        const disp = String((talk && (talk.message || talk.text)) || '');
+        const text = raw + '\n' + disp;
+        if (!text.trim()) return;
+        const missing = QUEUE_MISSING_INFO_RE.test(text);
+        const deferred = !missing && QUEUE_DEFERRED_RE.test(text);
+        if (!missing && !deferred) return;
+        const now = Date.now();
+        this._lastQueueFailureAt = now;
+        this._pruneQueueLedger(now);
+        const fmOn = !!(this.fm.enabled && this.fmRoamAllowed);
+
+        if (missing) {
+            const entry = this._pickMissingInfoLedger(now);
+            let watchDelay = fmOn ? this._queueFmWatchMs : 0;
+            if (entry) {
+                entry.outcome = 'failed';
+                entry.failedAt = now;
+                entry.failedSeq = this._musicStartSeq;
+                this._lastQueueFailureSong = Object.assign({}, entry.song);
+                if (entry.origin === 'fm' && !fmOn) {
+                    watchDelay = 0; // FM 已关闭：不再自动重试它的歌
+                } else if (entry.key && this._queueRetryAllowed(entry.key)) {
+                    this._scheduleSameSongRetry(entry, 'missing-info');
+                } else {
+                    if (!entry.key) this.log(`⚠️ 队列歌曲缺少歌手信息，不自动换源重试：${entry.displayName || entry.song.name}`);
+                    else this.log(`⚠️ 同一首歌自动换源已达上限，不再重试：${entry.displayName || entry.song.name}`);
+                    if (fmOn) watchDelay = Math.min(watchDelay || 1000, 1000);
+                }
+            }
+            if (fmOn && watchDelay) {
+                this._armFmFailureWatch('missing-info', watchDelay, { song: entry ? entry.song : null, seq: this._musicStartSeq });
+            }
+            return;
+        }
+
+        // deferred：原歌仍留在官方播放列表里，不再加同一首；FM 开启时只在迟迟不起播时补一首不同的相似歌。
+        const recentClear = this._lastQueueClear && (now - this._lastQueueClear.at <= 5000) ? this._lastQueueClear : null;
+        const head = recentClear ? recentClear.head : null;
+        const entry = head ? this._findLedgerByUid(head.uid) : null;
+        const song = entry ? entry.song : (head ? queueSongIdentity(head) : null);
+        const item = head ? Object.assign({}, head) : null;
+        if (entry) {
+            entry.outcome = 'deferred';
+            entry.deferredAt = now;
+        }
+        const key = entry && entry.key ? entry.key : (item ? queueIdentityKey(item) : '');
+        if (key) {
+            this._pendingDeferred.set(key, {
+                key,
+                at: now,
+                song: song || null,
+                item,
+                origin: entry ? entry.origin : ((item && item.origin) || 'external'),
+                addedBy: entry ? entry.addedBy : ((item && item.addedBy) || ''),
+                announced: false,
+                ledger: entry || null
+            });
+        }
+        if (song) this._lastQueueFailureSong = Object.assign({}, song);
+        if (entry && entry.song && entry.song.artist) {
+            try { this._rememberFmSong(entry.song); } catch { }
+        }
+        if (fmOn) {
+            this._armFmFailureWatch('deferred', this._queueDeferredGraceMs, { song: song || null, seq: this._musicStartSeq });
+        }
+    }
+
+    /** 用户手动再点一首正处于“已延后”等待中的歌时提示可能播两遍（只写日志，不阻止入队）。 */
+    _warnDeferredReAdd(song, opts, displayName) {
+        try {
+            if (!opts || opts.origin === 'fm' || opts.forceTarget) return;
+            const key = queueIdentityKey(song);
+            if (!key) return;
+            const d = this._pendingDeferred.get(key);
+            if (!d || Date.now() - (d.at || 0) > QUEUE_DEFERRED_START_TTL_MS) return;
+            this.log(`⚠️ 这首歌仍在官方播放列表里等待延后起播，再次加入可能会播放两遍：${displayName || (d.song && d.song.name) || ''}`);
+        } catch { /* 提示失败不影响入队 */ }
+    }
+
+    _scheduleSameSongRetry(entry, label) {
+        if (!entry || !entry.key) return;
+        const key = entry.key;
+        if (this._queueRetryTimers.has(key) || this._queueRetryInFlight.has(key)) return;
+        const epoch = this._queueEpoch;
+        const timer = setTimeout(() => {
+            this._queueRetryTimers.delete(key);
+            if (epoch !== this._queueEpoch) return;
+            this._serializeEnqueue(() => this._withUserEnqueue(() => this._performSameSongRetry(entry, label, epoch))).catch(() => { });
+        }, this._queueRetryDebounceMs);
+        if (timer.unref) timer.unref();
+        this._queueRetryTimers.set(key, timer);
+    }
+
+    _removeFailedMirrorItem(entry) {
+        if (!entry || !entry.uid) return;
+        const idx = this.queue.items.findIndex(it => it && it.uid === entry.uid);
+        if (idx < 0) return;
+        this.queue.items.splice(idx, 1);
+        this.queue.updatedAt = Date.now();
+        try { this.emit('state'); } catch { }
+    }
+
+    async _performSameSongRetry(entry, label, epoch) {
+        if (!entry || !entry.key) return { ok: false, skipped: true };
+        if (epoch !== undefined && epoch !== this._queueEpoch) return { ok: false, skipped: true };
+        if (entry.origin === 'fm' && !(this.fm.enabled && this.fmRoamAllowed)) return { ok: false, skipped: true };
+        if (this._queueRetryInFlight.has(entry.key)) return { ok: false, skipped: true };
+        if (entry.failedSeq != null && this._musicStartSeq !== entry.failedSeq) return { ok: false, skipped: true };
+        if (!this._queueRetryAllowed(entry.key)) {
+            if (this.fm.enabled && this.fmRoamAllowed) this._armFmFailureWatch('missing-info', 600, { song: entry.song, seq: this._musicStartSeq });
+            return { ok: false, skipped: true };
+        }
+        this._queueRetryInFlight.add(entry.key);
+        try {
+            this._removeFailedMirrorItem(entry);
+            const target = await this._findAlternateQueueTarget(entry);
+            if (epoch !== undefined && epoch !== this._queueEpoch) return { ok: false, skipped: true };
+            if (entry.failedSeq != null && this._musicStartSeq !== entry.failedSeq) return { ok: false, skipped: true };
+            if (!target) {
+                this.log(`⚠️ 未找到同一首歌的可用备用链接：${entry.displayName || entry.song.name}`);
+                if (this.fm.enabled && this.fmRoamAllowed) this._armFmFailureWatch('missing-info', 600, { song: entry.song, seq: this._musicStartSeq });
+                return { ok: false, error: '没有备用链接' };
+            }
+            this._markQueueRetryAttempt(entry.key);
+            this.log(`🔁 官方提示队列歌曲缺少信息，换源重试同一首（${this._retryCount(entry.key)}/${QUEUE_RETRY_MAX}）：${entry.displayName || entry.song.name}（${target.label || target.kind || '备用链接'}）`);
+            const r = await this._enqueueByPageCandidate(entry.song, {
+                origin: entry.origin === 'fm' ? 'fm' : 'user',
+                addedBy: entry.addedBy || '',
+                forceTarget: target,
+                retryOf: entry.key
+            });
+            if (epoch !== undefined && epoch !== this._queueEpoch) return r || { ok: false };
+            if (entry.failedSeq != null && this._musicStartSeq !== entry.failedSeq) return r || { ok: false };
+            if (r && r.ok) {
+                if (this.fm.enabled && this.queue.currentSig) this.fm.addedForNpSig = this.queue.currentSig;
+                if (this.fm.enabled && this.fmRoamAllowed) this._armFmFailureWatch('missing-info', this._queueFmWatchMs, { song: entry.song, seq: this._musicStartSeq });
+            } else {
+                this.log(`⚠️ 自动换源重试入队失败：${(r && r.error) || '未知原因'}`);
+                if (this.fm.enabled && this.fmRoamAllowed) this._armFmFailureWatch('missing-info', 600, { song: entry.song, seq: this._musicStartSeq });
+            }
+            return r || { ok: false };
+        } catch (e) {
+            this.log(`⚠️ 自动换源重试异常：${String((e && e.message) || e)}`);
+            if (this.fm.enabled && this.fmRoamAllowed) this._armFmFailureWatch('missing-info', 600, { song: entry.song, seq: this._musicStartSeq });
+            return { ok: false, error: String((e && e.message) || e) };
+        } finally {
+            this._queueRetryInFlight.delete(entry.key);
+        }
+    }
+
+    /** 给失败歌曲找下一条“同一首歌”的备用链接：同平台官页 → 另一平台严格同歌官页 → 其他直链。 */
+    async _findAlternateQueueTarget(entry) {
+        const song = entry && entry.song;
+        if (!song || !queueSongIdentity(song) || !queueIdentityKey(song)) return null;
+        const key = entry.key || queueIdentityKey(song);
+        if (!key) return null;
+        const tried = this._triedQueueTargets(key);
+        const triedKinds = new Set(tried.map(x => x.kind).filter(Boolean));
+        const triedUrls = new Set(tried.map(x => String(x.url || '').trim()).filter(Boolean));
+        const src = normQueueSource(song.source);
+        const identity = queueSongIdentity(song);
+        const displayName = identity.name + (identity.artist ? ' - ' + identity.artist : '');
+        const mkPage = (s, kind, label) => {
+            const url = queuePageUrlForSong(s);
+            if (!url || triedUrls.has(String(url).trim()) || triedKinds.has(kind)) return null;
+            const ident = queueSongIdentity(s);
+            if (!ident || !ident.name) return null;
+            return {
+                url,
+                direct: false,
+                displayName: ident.name + (ident.artist ? ' - ' + ident.artist : ''),
+                pageUrl: url,
+                kind,
+                label
+            };
+        };
+
+        // ① 同平台官方页面
+        let target = mkPage(song, 'page:' + (src || 'other'), '同平台官方页面');
+        if (target) return target;
+
+        // ② 另一平台的严格同一首歌官方页面（只收歌名/歌手/版本一致的候选，不用同名翻唱/现场顶替）
+        if (src === 'netease') {
+            let qqs = [];
+            try { qqs = await this._findQqEquivalents(song, QQ_MAX_TRIES); } catch { qqs = []; }
+            for (const q of filterLibrarySongMatches(song, qqs || [])) {
+                target = mkPage(q, 'page:qqmusic', 'QQ 同歌官方页面');
+                if (target) return target;
+            }
+        } else if (src === 'qqmusic') {
+            let matches = [];
+            try {
+                const q = [song.name, song.artist].filter(Boolean).join(' ');
+                const lists = await Promise.all(variants(q).map(x => searchNetease(x, 0, SEARCH_LIMIT)));
+                const pool = [];
+                const seen = new Set();
+                for (const list of lists) {
+                    for (const s of (list || [])) {
+                        const id = String(s.id);
+                        if (seen.has(id)) continue;
+                        seen.add(id);
+                        pool.push(s);
+                    }
+                }
+                await enrichSongs(pool, { query: q });
+                const ranked = rankSongs(pool, q).map(x => x.song);
+                matches = filterLibrarySongMatches(song, ranked).slice(0, NET_EASE_MAX_TRIES);
+            } catch { matches = []; }
+            for (const s of matches) {
+                target = mkPage(s, 'page:netease', '网易同歌官方页面');
+                if (target) return target;
+            }
+        }
+
+        const mkDirect = (url, kind, label) => {
+            const u = String(url || '').trim();
+            if (!u || triedUrls.has(u) || triedKinds.has(kind)) return null;
+            return { url: u, direct: true, displayName, pageUrl: queuePageUrlForSong(song), kind, label };
+        };
+        // ③ 其他没试过的直链来源
+        if (src === 'netease') {
+            if (!triedKinds.has('direct:icu')) {
+                try {
+                    const icu = await resolveIcu(song);
+                    if (icu && icu.ok && icu.url) {
+                        target = mkDirect(icu.url, 'direct:icu', '.icu 直链');
+                        if (target) return target;
+                    }
+                } catch { /* 继续 GD */ }
+            }
+            if (!triedKinds.has('direct:gd')) {
+                try {
+                    const gd = await resolveGd(song);
+                    if (gd && gd.ok && gd.url) {
+                        target = mkDirect(gd.url, 'direct:gd', 'GD 直链');
+                        if (target) return target;
+                    }
+                } catch { /* 继续官方直链 */ }
+            }
+        } else if (src === 'qqmusic') {
+            if (!triedKinds.has('direct:qq')) {
+                try {
+                    const q = await resolveQQ({ id: song.id, source: 'qqmusic' });
+                    if (q && q.url) {
+                        target = mkDirect(q.url, 'direct:qq', 'QQ 直链');
+                        if (target) return target;
+                    }
+                } catch { /* 继续官方直链 */ }
+            }
+        }
+        if (!triedKinds.has('direct:provider')) {
+            try {
+                const official = await this._providerFullUrl(song);
+                if (official) {
+                    target = mkDirect(official, 'direct:provider', '官方登录直链');
+                    if (target) return target;
+                }
+            } catch { /* 无官方登录直链 */ }
+        }
+
+        const share = String(song.shareURL || '').trim();
+        if (share && !triedUrls.has(share) && !triedKinds.has('share:other')) {
+            return { url: share, direct: false, displayName, pageUrl: '', kind: 'share:other', label: '原分享链接' };
+        }
+        return null;
+    }
+
+    _clearQueueFailureTimers() {
+        for (const t of this._queueRetryTimers.values()) {
+            try { clearTimeout(t); } catch { }
+        }
+        this._queueRetryTimers.clear();
+    }
+
+    _clearFmFailureWatch() {
+        if (this._fmFailureWatch && this._fmFailureWatch.timer) {
+            try { clearTimeout(this._fmFailureWatch.timer); } catch { }
+        }
+        this._fmFailureWatch = null;
+    }
+
+    _cancelPendingQueueRetries(reason, opts = {}) {
+        this._clearQueueFailureTimers();
+        this._clearFmFailureWatch();
+        if (opts && opts.clearInFlight) this._queueRetryInFlight.clear();
+        if (opts && opts.clearDeferred) this._pendingDeferred.clear();
+    }
+
+    _onQueueSkipObserved() {
+        // “缺少信息”的一批系统消息通常先到 “Skipped to next song.” 再到 “missing information”，
+        // 同一时间簇内的 skip 不能把随后要安排的重试取消掉；只有之后真正的手动跳过才取消。
+        if (Date.now() - (this._lastQueueFailureAt || 0) < 400) return;
+        this._cancelPendingQueueRetries('skip');
+    }
+
+    _onDeferredMusicStarted(music, matched) {
+        if (!this._pendingDeferred.size) return;
+        const now = Date.now();
+        for (const [key, d] of Array.from(this._pendingDeferred.entries())) {
+            if (!d) { this._pendingDeferred.delete(key); continue; }
+            if (now - (d.at || 0) > QUEUE_DEFERRED_START_TTL_MS) { this._pendingDeferred.delete(key); continue; }
+            const item = d.item || d.song;
+            if (!item || !queueSongsSame(item, music)) continue;
+            this._pendingDeferred.delete(key);
+            if (d.ledger && d.ledger.outcome === 'deferred') d.ledger.outcome = 'playing';
+            if (d.origin === 'fm' && !d.announced && this.fm.enabled) {
+                const already = matched && matched.origin === 'fm' && matched.announced === true;
+                if (!already) {
+                    d.announced = true;
+                    try {
+                        this._announceFm(music, {
+                            name: (d.item && d.item.name) || (d.song && d.song.name) || '',
+                            artist: (d.item && d.item.artist) || (d.song && d.song.artist) || ''
+                        });
+                    } catch { /* 公告失败不影响播放 */ }
+                }
+            }
+        }
+    }
+
+    _isSongPendingOrDeferred(song) {
+        try {
+            if (!song) return false;
+            const key = queueIdentityKey(song);
+            if (key && this._pendingDeferred.has(key)) return true;
+            return (this.queue.items || []).some(it => queueSongsSame(it, song));
+        } catch { return false; }
+    }
+
+    _armFmFailureWatch(label, delayMs, opts = {}) {
+        if (!this.fm.enabled || !this.fmRoamAllowed) return;
+        this._clearFmFailureWatch();
+        const seq = Number.isFinite(opts.seq) ? opts.seq : this._musicStartSeq;
+        const tries = Number(opts.tries) || 0;
+        const delay = Math.max(40, Number(delayMs) || this._queueFmWatchMs);
+        const timer = setTimeout(() => {
+            this._fmFailureWatch = null;
+            this._runFmFailureWatch(label, seq, tries, opts).catch(() => { });
+        }, delay);
+        if (timer.unref) timer.unref();
+        this._fmFailureWatch = { timer, label, seq, tries };
+    }
+
+    async _runFmFailureWatch(label, seq, tries, opts = {}) {
+        if (seq !== this._musicStartSeq) return; // 已经有新歌起播，FM 正常调度已接手
+        if (!this.fm.enabled || !this.fmRoamAllowed) return;
+        const wait = () => {
+            if (tries >= 20) return;
+            this._armFmFailureWatch(label, this._queueFmWatchRearmMs, Object.assign({}, opts, { seq, tries: tries + 1 }));
+        };
+        if (this.fm.adding || this.albumQ || this._queueRetryInFlight.size > 0) { wait(); return; }
+        if (Date.now() - (this._fmRecoveryAt || 0) < this._queueFmRecoveryCooldownMs) { wait(); return; }
+        await this._fmRecoverAfterFailure(label, opts);
+    }
+
+    /** 失败后让 FM 继续：不依赖当前 np 的时长/剩余时间，直接让 FM 选一首不同的相似歌。 */
+    async _fmRecoverAfterFailure(label, opts = {}) {
+        if (!this.fm.enabled || !this.fmRoamAllowed || !this.client || !this.client.room) return { ok: false, skipped: true };
+        if (this.fm.adding || this.albumQ) return { ok: false, skipped: true };
+        const failed = (opts && opts.song) || this._lastQueueFailureSong;
+        const watchSeq = (opts && Number.isFinite(opts.seq)) ? opts.seq : this._musicStartSeq;
+        const seed = (failed && this._fmSeedFromNp(failed)) || this._fmSeedFromNp(this._currentNp()) || this.fm.seed;
+        if (!seed) return { ok: false, error: '没有可用的 FM 种子' };
+        // 失败/延后中的歌视为这一轮已经排过，避免兜底又选到同一首制造重复。
+        try { if (failed) this._rememberFmSong(failed); } catch { }
+        for (const d of this._pendingDeferred.values()) {
+            if (d && d.song) { try { this._rememberFmSong(d.song); } catch { } }
+        }
+        this.fm.adding = true;
+        try {
+            if (this.queue.currentSig) this.fm.addedForNpSig = this.queue.currentSig;
+            let next = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try { next = await this._fmNextProvider(seed, this.fm.playedHistory); } catch { next = null; }
+                if (!this.fm.enabled || !this.fmRoamAllowed) return { ok: false, skipped: true };
+                if (this._musicStartSeq !== watchSeq) return { ok: false, skipped: true };
+                if (!next) break;
+                if (!this._isSongPendingOrDeferred(next)) break;
+                // provider 偶尔会给出已排队/延后中的歌：记入历史后再选一次，避免制造重复。
+                this.log(`⚠️ FM 失败兜底选到了已排队的歌，改选下一首：${next.name || ''}`);
+                try { this._rememberFmSong(next); } catch { }
+                next = null;
+            }
+            if (!next) {
+                this.fm.failCount++;
+                this.log(`⚠️ FM 失败兜底未找到相似歌曲（${this.fm.failCount}/3）`);
+                if (this.fm.failCount >= 3) await this.stopFm(null, '连续 3 次找不到相似歌，FM 已自动停止');
+                return { ok: false, error: '未找到相似歌曲' };
+            }
+            const r = await this._enqueueFmSong(next);
+            if (!r || !r.ok) {
+                this.fm.failCount++;
+                this.log(`⚠️ FM 失败兜底加入队列失败（${this.fm.failCount}/3）：${(r && r.error) || ''}`);
+                if (this.fm.failCount >= 3) await this.stopFm(null, 'FM 连续失败，已自动停止');
+                return r || { ok: false };
+            }
+            this.fm.failCount = 0;
+            this._fmRecoveryAt = Date.now();
+            const nextArtist = r.artist || next.artist || '';
+            this.log(`♻️ ${label === 'deferred' ? '歌曲已延后未起播' : '队列歌曲失败'}，FM 自动补一首不同的相似歌：${r.title || r.name || next.name || ''}${nextArtist ? ' - ' + nextArtist : ''}`);
+            return r;
+        } finally {
+            this.fm.adding = false;
+        }
+    }
+
     // ---------- 入队（所有手动点播、FM 补位都走这里） ----------
+    /**
+     * DJ 模式（dj_mode）开启且明确不是房主时返回官方原文「无房主权限。」；
+     * 房间资料/身份尚未同步时返回空串，交给服务器裁决（绝不能用未知状态误拦房主或其他人）。
+     */
+    _queuePermissionError() {
+        const room = this.client && this.client.room;
+        if (!room || typeof room !== 'object') return '';
+        const djRaw = room.djMode !== undefined ? room.djMode : room.dj_mode;
+        if (!(djRaw === true || djRaw === 'true' || djRaw === 1)) return '';
+        const hostId = room.host && typeof room.host === 'object' ? room.host.id : room.host;
+        const selfId = this.client.profile && this.client.profile.id;
+        if (!hostId || !selfId) return '';
+        return String(hostId) === String(selfId) ? '' : QUEUE_PERMISSION_DENIED_TEXT;
+    }
+
+    /** 本地入队权限预检（DJ 模式 + 非房主）：直接返回官方同文案，不再搜索/解析/等待回显。 */
+    _queueAccessDenied() {
+        const error = this._queuePermissionError();
+        if (!error) return null;
+        this.log(`❌ 无法加入官方队列：${error}（房间开启了 DJ 模式，仅房主可以点歌/分享音乐）`);
+        return { ok: false, error, rejected: true };
+    }
+
     _serializeEnqueue(fn) {
         const run = this._enqueueChain.then(fn);
         this._enqueueChain = run.catch(() => { });
@@ -2725,6 +3384,7 @@ class MusicManager {
         if (queuePageUrlForSong(song)) {
             const r = await this._enqueueByPageCandidate(song, opts);
             if (r.ok) return r;
+            if (r.rejected) return r;
             lastError = r.error || '';
         }
         const query = [song.name, song.artist].filter(Boolean).join(' ');
@@ -2768,7 +3428,7 @@ class MusicManager {
         const artist = String((song && song.artist) || '').trim();
         const displayName = title + (artist ? ' - ' + artist : '');
         const source = normQueueSource(song && song.source);
-        const fallback = { url: pageUrl, direct: false, displayName, pageUrl };
+        const fallback = { url: pageUrl, direct: false, displayName, pageUrl, kind: 'page:' + (source || 'other') };
         if (!pageUrl || !song || !song.id) return fallback;
 
         if (source === 'netease') {
@@ -2780,21 +3440,21 @@ class MusicManager {
                     const icu = await resolveIcu(song);
                     if (icu && icu.ok && icu.url) {
                         this.log(`🎯 页面仅试听，入队改用完整直链(.icu)：${title}${artist ? ' - ' + artist : ''}`);
-                        return { url: icu.url, direct: true, displayName, pageUrl };
+                        return { url: icu.url, direct: true, displayName, pageUrl, kind: 'direct:icu' };
                     }
                 } catch { /* 继续 GD */ }
                 try {
                     const gd = await resolveGd(song);
                     if (gd && gd.ok && gd.url) {
                         this.log(`🎯 页面仅试听，入队改用完整直链(GD)：${title}${artist ? ' - ' + artist : ''}`);
-                        return { url: gd.url, direct: true, displayName, pageUrl };
+                        return { url: gd.url, direct: true, displayName, pageUrl, kind: 'direct:gd' };
                     }
                 } catch { /* 继续官方登录 */ }
             }
             const official = await this._providerFullUrl(song);
             if (official) {
                 this.log(`🎯 页面仅试听，入队改用官方登录直链：${title}${artist ? ' - ' + artist : ''}`);
-                return { url: official, direct: true, displayName, pageUrl };
+                return { url: official, direct: true, displayName, pageUrl, kind: 'direct:provider' };
             }
             this.log(`⚠️ 未找到完整直链，按官方页面入队（可能为试听）：${title}${artist ? ' - ' + artist : ''}`);
             return fallback;
@@ -2807,14 +3467,14 @@ class MusicManager {
                     const q = await resolveQQ({ id: song.id, source: 'qqmusic' });
                     if (q && q.url) {
                         this.log(`🎯 QQ 页面改用完整直链：${title}${artist ? ' - ' + artist : ''}`);
-                        return { url: q.url, direct: true, displayName, pageUrl };
+                        return { url: q.url, direct: true, displayName, pageUrl, kind: 'direct:qq' };
                     }
                 } catch { /* 继续官方登录/页面 */ }
             }
             const official = await this._providerFullUrl(song);
             if (official) {
                 this.log(`🎯 QQ 页面改用官方登录直链：${title}${artist ? ' - ' + artist : ''}`);
-                return { url: official, direct: true, displayName, pageUrl };
+                return { url: official, direct: true, displayName, pageUrl, kind: 'direct:provider' };
             }
             return fallback;
         }
@@ -2823,7 +3483,11 @@ class MusicManager {
     }
 
     async _enqueueByPageCandidate(song, opts = {}) {
-        const target = await this._resolveQueueTarget(song, opts);
+        const denied = this._queueAccessDenied();
+        if (denied) return denied;
+        // forceTarget 只供失败重试使用：跳过 _resolveQueueTarget，直接提交已选好的备用链接，且不再自动回退页面。
+        const forced = opts && opts.forceTarget && typeof opts.forceTarget === 'object' ? opts.forceTarget : null;
+        const target = forced || await this._resolveQueueTarget(song, opts);
         if (!target || !target.url) return { ok: false, error: '没有可加入队列的歌曲页面' };
         if (!this.client || typeof this.client.enqueueMusic !== 'function') {
             return { ok: false, error: '当前客户端不支持官方队列入队' };
@@ -2831,15 +3495,23 @@ class MusicManager {
         const title = queueSongTitle(song) || '未知歌曲';
         const artist = String(song.artist || '').trim();
         const displayName = target.displayName || (title + (artist ? ' - ' + artist : ''));
-        const attempts = [{ url: target.url, direct: target.direct === true }];
-        if (target.direct === true && target.pageUrl && target.pageUrl !== target.url) {
-            attempts.push({ url: target.pageUrl, direct: false });
+        this._warnDeferredReAdd(song, opts, displayName);
+        const source = normQueueSource(song.source);
+        const attempts = [{
+            url: target.url,
+            direct: target.direct === true,
+            kind: target.kind || (target.direct === true ? 'direct:other' : 'page:' + (source || 'other'))
+        }];
+        if (!forced && target.direct === true && target.pageUrl && target.pageUrl !== target.url) {
+            attempts.push({ url: target.pageUrl, direct: false, kind: 'page:' + (source || 'other') });
         }
         let lastError = '';
         for (const attempt of attempts) {
             // 直链入队时服务器用我们提交的 name 作为 np.name；reservation 也要用同一显示名才能匹配回显。
             const reservationSong = attempt.direct ? Object.assign({}, song, { name: displayName }) : song;
             const res = this._registerReservation(reservationSong, opts);
+            const ledger = this._noteQueueAttempt(song, res, attempt, opts, displayName);
+            res.ledger = ledger;
             const wait = this._waitQueueEcho(res, QUEUE_ECHO_TIMEOUT_MS);
             let http = null;
             try {
@@ -2850,12 +3522,16 @@ class MusicManager {
             if (!http || !http.ok) {
                 this._removeReservation(res);
                 this._resolveQueueWaiter(res, null);
+                ledger.outcome = 'enqueue-failed';
                 lastError = (http && http.error) || '加入官方队列失败';
-                if (attempt.direct && attempts.length > 1) {
+                // 官方明确拒绝（如 DJ 模式非房主「无房主权限。」）不是直链本身的问题，换页面也不会成功，直接返回官方原文。
+                const permissionReject = !!(http && http.warning && QUEUE_PERMISSION_WARNING_RE.test(lastError));
+                if (!forced && !permissionReject && attempt.direct && attempts.length > 1) {
                     this.log(`⚠️ 完整直链入队失败，回退官方页面：${title}（${lastError}）`);
                     continue;
                 }
-                return { ok: false, error: lastError };
+                this.log(`❌ 无法加入官方队列：${title}（${lastError}）`);
+                return permissionReject ? { ok: false, error: lastError, rejected: true } : { ok: false, error: lastError };
             }
             const echo = await wait;
             if (!echo) this.log(`⚠️ 已提交官方队列但未在 ${Math.round(QUEUE_ECHO_TIMEOUT_MS / 1000)} 秒内收到回显：${title}`);
@@ -2873,6 +3549,8 @@ class MusicManager {
         if (!this.client.room) return { ok: false, error: '不在房间里' };
         const query = cleanKeyword(keyword);
         if (!query) return { ok: false, error: '关键词为空' };
+        const denied = this._queueAccessDenied();
+        if (denied) return denied;
         const strict = opts.strictEntry || null;
         const wantsCoverQuery = wantsCover(query);
 
@@ -2903,6 +3581,7 @@ class MusicManager {
         for (const cand of neCandidates) {
             const r = await this._enqueueByPageCandidate(cand.song, opts);
             if (r.ok) return r;
+            if (r.rejected) return r;
             lastError = r.error || lastError;
         }
 
@@ -2913,6 +3592,7 @@ class MusicManager {
             for (const q of qqs) {
                 const r = await this._enqueueByPageCandidate(q, opts);
                 if (r.ok) return r;
+                if (r.rejected) return r;
                 lastError = r.error || lastError;
             }
         }
@@ -2937,6 +3617,7 @@ class MusicManager {
             for (const q of qq) {
                 const r = await this._enqueueByPageCandidate(q, opts);
                 if (r.ok) return r;
+                if (r.rejected) return r;
                 lastError = r.error || lastError;
             }
             if (!ref && !neCandidates.length && !qq.length && !lastError) {
@@ -2958,6 +3639,7 @@ class MusicManager {
         if (!this._currentNp() && !this.queue.items.length) return { ok: false, error: '当前没有正在播放的音乐' };
         try {
             await this.client.sendMessage('/skip');
+            this._cancelPendingQueueRetries('skip');
             this.log('⏭️ 已请求官方跳过当前歌曲');
             return { ok: true };
         } catch (e) {
@@ -2969,6 +3651,9 @@ class MusicManager {
         if (!this.client.room) return { ok: false, error: '不在房间里' };
         try {
             await this.client.sendMessage('/clear');
+            this._queueEpoch++;
+            this._cancelPendingQueueRetries('clear', { clearDeferred: true });
+            this._lastQueueClear = { at: 0, head: null };
             this.log('🧹 已请求官方清空播放列表');
             return { ok: true };
         } catch (e) {
@@ -3165,6 +3850,7 @@ class MusicManager {
     async stopFm(byName, reason, opts = {}) {
         const wasRunning = this.fm.enabled;
         this._clearFmTimer();
+        this._clearFmFailureWatch();
         this.fm.enabled = false;
         this.fm.seed = null;
         this.fm.failCount = 0;

@@ -933,3 +933,57 @@
         transition-duration: .001ms !important;
     }
 }
+
+/* ---------- 手机窄屏（≤520px）：图床 / URL 降为 44px 次要像素键，去掉硬投影 ---------- */
+@media (max-width: 520px) {
+    :root[data-theme="dither"] .composer #btnImage.media-toggle,
+    :root[data-theme="dither"] .composer #btnMedia.media-toggle {
+        flex: 0 0 44px;
+        width: 44px;
+        min-width: 44px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0;
+        border: 1px solid #4d4d4d;
+        border-radius: 0;
+        background: #141414;
+        color: #cfcfcf;
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="dither"] .composer #btnImage.media-toggle:hover:not(:disabled),
+    :root[data-theme="dither"] .composer #btnMedia.media-toggle:hover:not(:disabled) {
+        background: #1c1c1c;
+        color: #ffffff;
+        border-color: #6e6e6e;
+        box-shadow: none;
+        transform: none;
+    }
+    :root[data-theme="dither"] .composer #btnImage.media-toggle:active:not(:disabled),
+    :root[data-theme="dither"] .composer #btnMedia.media-toggle:active:not(:disabled) {
+        background: #262626;
+        color: #ffffff;
+        border-color: #f2f2f2;
+        box-shadow: none;
+        transform: none;
+    }
+}
+
+/* ---------- 被 @ / 私聊提醒（2027-01-02）：像素方框 + 硬投影 ---------- */
+:root[data-theme="dither"] .chat-alert {
+    border: 2px solid #6e6e6e;
+    border-left: 6px solid #0a0a0a;
+    border-radius: 0;
+    background: #f2f2f2;
+    color: #0a0a0a;
+    box-shadow: 5px 5px 0 #000;
+    animation: none;
+}
+:root[data-theme="dither"] .chat-alert-title { color: #0a0a0a; }
+:root[data-theme="dither"] .chat-alert-meta { color: #4a4a4a; }
+:root[data-theme="dither"] .chat-alert-ico { border-radius: 0; background: #0a0a0a; color: #f2f2f2; }
+:root[data-theme="dither"] .chat-alert { --chat-alert-close-color: #4a4a4a; --chat-alert-close-hover-bg: #0a0a0a; --chat-alert-close-hover-color: #f2f2f2; }
+:root[data-theme="dither"] .chat-alert-more { border: 2px solid #6e6e6e; border-radius: 0; background: #f2f2f2; color: #0a0a0a; }
+:root[data-theme="dither"] .talk .who .chat-alert-tag { border: 1px solid #0a0a0a; border-radius: 0; background: #0a0a0a; color: #f2f2f2; }
+:root[data-theme="dither"] .talk.chat-alert-marked .bubble { outline: 2px dashed #f2f2f2; outline-offset: 3px; }
+:root[data-theme="dither"] .acct .acct-alert { border-radius: 0; border-color: #0a0a0a; background: #f2f2f2; color: #0a0a0a; }

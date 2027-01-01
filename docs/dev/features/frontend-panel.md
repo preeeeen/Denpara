@@ -9,6 +9,7 @@
 - 运行方式：浏览器访问 `http://127.0.0.1:<panelPort>/`；静态由 `server._static` 提供，所有数据经 `fetch('/api/...')` + EventSource SSE。
 - 首次无账号登录页（2026-12-29；同日修复首次启动不显示）：`index.html` 新增 `#loginGate`（DENPARA 品牌、`#loginForm`），`app.js` 的 `showLoginGate/bindLoginGate/hideLoginGate` 在 `init()` 检测到没有任何账号时展示遮罩并跳过自动登录。品牌副标题「基于DRRR的第三方客户端」、标题「欢迎使用 Denpara」。第一行 `#loginName` 输入名字，含 `#` 时显示 `#loginTcRow/#loginTc`（也兼容直接输入「名字#TC」）；「⚙ 设置」折叠区 `#loginSettingsToggle/#loginSettingsPanel` 用 `ICON_OPTIONS`（与配置账号-头像 Icon 同一组）生成 `#loginIconGrid` 选择头像 Icon 并预览：每个按钮显示对应 DRRR 原生头像缩略图（`nativeAvatarUrl(id)` → `/public/avatars/<id>.svg`）与名称，`#loginAvatarPreview` 显示所选头像原图（`.has-native-avatar`），未知 id 才回退首字母配色预览。Enter 提交 `POST /api/accounts {action:'add', type:'chat', account:{name,tripcode,icon,language,device}}`（`icon` 为所选头像 Icon，默认 `kanra`；全新安装不再预置空白占位账号，首次登录创建的账号默认是聊天账号（chat），后续可用添加账号弹窗选择 chat / bot），成功 `applyAccounts` → `switchAccount(newId)`。不改 `accounts` 既有字段。
 - DRRR 原生头像资产（2026-12-29）：`src/public/avatars/*.svg` 为从 drrr.com 官方 CSS `.avatar-<id>` 解码的 23 个离线头像（即登录页可选头像，与 `ICON_OPTIONS`、`src/colors.js` 的 `ICON_BASE_COLORS` 一致；不含 `admin`）；`src/public/drrr-avatars.js`（`window.DrrrAvatars = { SOURCE, IDS, normalizeId, has, get, url, backgroundCss }`）只做 id 归一化/查询并返回 `/public/avatars/<id>.svg`，不联网；`server.js _static` 原样提供（MIME 已含 `.svg`）。聊天界面头像（左侧账号列表、消息气泡 `.msg-av`、系统用户卡片 `.uc-av`）由全局设置 `client.useDenparaAvatar` 控制：默认 `false` 时用 `nativeAvatarForChat(icon)` 显示所选 DRRR 原生头像，头像缺失或勾选「使用denpara头像」（`true`）时回退 Denpara 头像（账号头像用 `avatarPalette` 渐变 + 首字母，消息头像仍用原有用户色/首字母）。
+- 原生头像铺满（2026-12-31）：`src/public/style.css` 的 `.acct .avatar.has-native-avatar` 统一 `border-width:0 !important`、`background-size:114% 114% !important`、`background-position:center !important`，裁掉 DRRR 原生 SVG 自带宽约 6.8% 的浅色外框并作用于全部内置/自定义皮肤；外圈 `.av-ring` 与各皮肤形状不受影响。消息头像 `.talk .msg-av.has-native-avatar` 同样在 `style.css` 统一裁剪，但因多数皮肤在 `.msg-av` 上还有 2px 外框，改用 `background-size:118% 118% !important` + `background-position:center !important` 才能让彩色画面铺到边框内缘。两类规则都不要在皮肤里重设裁切相关的 `background-size`/边框覆盖。
 - favicon：`index.html` `<link rel="icon" href="/public/denpara.png">`；`src/public/denpara.png` 由根目录 `Denpara.png` 复制，`server.js` 的 `/favicon.ico` 改为返回该 PNG（不再 204）。
 
 ## 全局状态与入口（`app.js`）
@@ -17,6 +18,8 @@
 - 网络：`apiGet(url)`、`post(url,body)`（错误返回 `{ok:false,error}`）；`accountUrl(path,accountId)` 拼 `?account=`；`sleep`；`toast(msg,ms)`；`uiConfirm/uiPrompt`（自定义弹窗，不用原生 confirm）。
 - SSE：`connectStream(id)`（`streamSeq` 防串号）：监听 `/api/stream?account=` 的 `state`（→`onState`）、`talk`（→`onTalkEvent`/`addLiveTalk`）、`talk-status`、`logback/log/thought`、`room`、`history`、`accounts` 等；`connectSoundStream()` 独立订阅 `/api/sound-stream` 的 `sound-talk` 播放其他账号提示音。
 - 状态渲染：`onState(st)` 更新顶栏/房间/成员/聊天背景/音乐等（`renderTopRoom`、`renderRoomInfo`、`renderHostOptions`、`renderMembers`、`updateNpBar`、`renderMusicDrawerFromState`…）；`refreshState()` GET `/api/state`。`hostEditingIn(container)` 防止重渲染打断 inline edit。
+
+- 跨账号 @ / 私聊提醒：`index.html` 在 `#talksWrap` 内新增 `#chatAlerts.chat-alerts`（`aria-live="polite"`）；`init` 调 `bindChatAlertEvents()`。`addLiveTalk` 与 `connectSoundStream` 的 `sound-talk` 都调用 `detectChatAlert`/`triggerChatAlert`，详情见 [`frontend-chat.md`](frontend-chat.md)；页面隐藏/失焦暂停提醒条计时并保留当前账号标记，恢复前台时清除当前账号标记；实时 `talk` 载荷新增 `ownAccountIds`（当前所有本地账号的 profile id 数组，服务端 `broadcast` 注入）供前端按身份排除自己账号，其余字段不变。
 
 ## 思考与日志页签（`#traysBody`）
 

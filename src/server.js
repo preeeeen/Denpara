@@ -272,24 +272,46 @@ class PanelServer {
 
     /** 向订阅指定账号的面板推送 SSE 事件 */
     broadcast(accountId, event, data) {
-        const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        // 实时 talk 附带当前所有本地账号的 profile id：前端据此排除“自己面板其它账号”的消息。
+        // 不能按显示名判断——同名但不同 user id（例如手机另登的账号）是别人，必须提醒。
+        let outData = data;
+        if (event === 'talk' && data && typeof data === 'object') {
+            const ownAccountIds = this._ownAccountProfileIds();
+            if (ownAccountIds.length) outData = { ...data, ownAccountIds };
+        }
+        const payload = `event: ${event}\ndata: ${JSON.stringify(outData)}\n\n`;
         for (const [res, sub] of this.sseClients) {
             if (sub !== accountId && sub !== '*') continue;
             try { res.write(payload); } catch { }
         }
         // 提示音单独走全局流：面板需要听到所有已开启提示音账号的新消息/进出事件，
         // 而普通聊天 UI 仍然只订阅当前查看的账号。
-        if (event === 'talk' && data && this.soundClients.size) {
+        if (event === 'talk' && outData && this.soundClients.size) {
             let roomId = '';
             try {
                 const rt = this.manager && this.manager.runtimes ? this.manager.runtimes.get(accountId) : null;
                 if (rt && typeof rt.colorRoomId === 'function') roomId = String(rt.colorRoomId() || '');
             } catch { /* 忽略 */ }
-            const soundPayload = `event: sound-talk\ndata: ${JSON.stringify({ accountId, roomId, talk: data })}\n\n`;
+            const soundPayload = `event: sound-talk\ndata: ${JSON.stringify({ accountId, roomId, talk: outData })}\n\n`;
             for (const soundRes of this.soundClients) {
                 try { soundRes.write(soundPayload); } catch { }
             }
         }
+    }
+
+    /** 当前所有已登录本地账号的 DRRR profile id（用于实时 talk 附带 ownAccountIds） */
+    _ownAccountProfileIds() {
+        const out = new Set();
+        try {
+            const runtimes = this.manager && this.manager.runtimes;
+            if (runtimes && typeof runtimes.values === 'function') {
+                for (const rt of runtimes.values()) {
+                    const id = rt && rt.client && rt.client.profile && rt.client.profile.id;
+                    if (id) out.add(String(id));
+                }
+            }
+        } catch { /* 忽略 */ }
+        return Array.from(out);
     }
 
     /** 全局事件（账号列表变化等） */
@@ -716,6 +738,7 @@ class PanelServer {
                 if (body.syncListen !== undefined) c.syncListen = !!body.syncListen;
                 if (body.soundEffects !== undefined) c.soundEffects = !!body.soundEffects;
                 if (body.muteKnockSound !== undefined) c.muteKnockSound = !!body.muteKnockSound;
+                if (body.mentionSound !== undefined) c.mentionSound = !!body.mentionSound;
                 if (body.chatQuote !== undefined) c.chatQuote = !!body.chatQuote;
                 if (body.useDenparaAvatar !== undefined) c.useDenparaAvatar = !!body.useDenparaAvatar;
                 if (body.imageHost !== undefined && body.imageHost && typeof body.imageHost === 'object' && !Array.isArray(body.imageHost)) {
@@ -728,7 +751,7 @@ class PanelServer {
                 }
                 this.manager.saveConfig();
                 for (const id of this.manager.runtimes.keys()) this.manager.pushState(id);
-                return this._json(res, 200, { ok: true, client: { pollIntervalMs: normalizePollIntervalMs(c.pollIntervalMs), proxy: publicProxyView(c.proxy), syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false, muteKnockSound: c.muteKnockSound === true, chatQuote: c.chatQuote !== false, useDenparaAvatar: c.useDenparaAvatar === true } });
+                return this._json(res, 200, { ok: true, client: { pollIntervalMs: normalizePollIntervalMs(c.pollIntervalMs), proxy: publicProxyView(c.proxy), syncListen: c.syncListen !== false, soundEffects: c.soundEffects !== false, muteKnockSound: c.muteKnockSound === true, mentionSound: c.mentionSound !== false, chatQuote: c.chatQuote !== false, useDenparaAvatar: c.useDenparaAvatar === true } });
             }
 
             // ---- 局域网分享（独立内网端口的开关/端口/密码；主面板只在本机操作）----
@@ -2287,6 +2310,7 @@ class PanelServer {
                 if (Number.isFinite(n) && n > 0) c.pollIntervalMs = normalizePollIntervalMs(n);
             }
             if (pl.client.panelHost !== undefined) c.panelHost = String(pl.client.panelHost || '127.0.0.1');
+            if (pl.client.mentionSound !== undefined) c.mentionSound = !!pl.client.mentionSound;
             if (pl.client.imageHost !== undefined) {
                 if (!pl.client.imageHost || typeof pl.client.imageHost !== 'object' || Array.isArray(pl.client.imageHost)) {
                     const e = new Error('图床配置格式不正确');

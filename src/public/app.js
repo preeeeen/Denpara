@@ -102,6 +102,7 @@ const S = {
     acctLongPressAt: 0,
     acctPendingRender: false,
     unreadNew: 0,           // 非最新位置时收到的新消息条数（聊天区右下角气泡）
+    pendingSwitchUnread: 0, // 切换账号时记下的目标账号未读数（离开期间新到的消息；恢复旧位置后显示为气泡）
     stickBottom: true,      // 是否停在最新消息处（窗口尺寸变化时保持贴底）
     railFirstEntry: false,  // 手机端：初次进入尚未选择账号 → 左侧账号栏保持固定显示
     railPinned: false,      // 手机端：点击左上角账号名固定展开账号栏（挤窄聊天区）
@@ -215,6 +216,8 @@ function savedThemeId() {
 function applyTheme(id, persist) {
     const theme = themeById(id) || CORE_THEMES[0];
     document.documentElement.setAttribute('data-theme', theme.id);
+    recolorChatNames();
+    recolorMemberNames();
     applyChatBackground._sig = '';
     applyChatBgForCurrentAccount();
     if (persist) { try { localStorage.setItem(THEME_KEY, theme.id); } catch { /* 忽略 */ } }
@@ -1022,6 +1025,18 @@ function renderAccounts() {
             ub.title = '未读消息 ' + unread + ' 条';
             btn.appendChild(ub);
         }
+        const pendingAlert = pendingAlertForAccount(acc.id);
+        if (pendingAlert) {
+            const ab = document.createElement('span');
+            ab.className = 'acct-alert' + (pendingAlert.mention && pendingAlert.dm ? ' both' : (pendingAlert.dm ? ' dm' : ' mention'));
+            ab.textContent = pendingAlert.mention && pendingAlert.dm ? '@私' : (pendingAlert.dm ? '私' : '@');
+            const alertBits = [];
+            if (pendingAlert.mention) alertBits.push('有人@你');
+            if (pendingAlert.dm) alertBits.push('有新私聊');
+            ab.title = alertBits.join(' / ');
+            btn.title += ' · ' + alertBits.join(' / ');
+            btn.appendChild(ab);
+        }
         btn.onclick = () => {
             if (Date.now() - (S.acctDragAt || 0) < 300) return;
             if (Date.now() - (S.acctLongPressAt || 0) < 700) return;
@@ -1699,6 +1714,7 @@ async function switchAccount(id) {
     if (!id) return;
     if (id === S.accountId && S.es) return;
     closeCtxMenu();
+    S.pendingSwitchUnread = 0;
     // 展开的配置栏在切换账号时缩回，避免把上一个账号的配置误存到新账号
     const dr = $('drawer');
     if (dr) dr.classList.remove('open');
@@ -1708,10 +1724,15 @@ async function switchAccount(id) {
         flushPendingListsAutoSaves();
         flushPendingBotAutoSaves();
         S._acctPopId = id;
+        // markAccountRead 会立刻清掉头像未读角标：先记下该账号离开期间累计的未读数，
+        // 等历史加载完、若恢复到旧阅读位置（不贴底），用它点亮右下角的新消息气泡。
+        const target = accountById(id);
+        S.pendingSwitchUnread = Math.min(999, Math.max(0, Math.floor(Number(target && target.unread) || 0)));
     }
     S.accountId = id;
     try { localStorage.setItem(CURRENT_ACCOUNT_KEY, id); } catch { /* 忽略 */ }
     if (isNarrowChatBar()) markMobileAccountEntered();
+    clearAccountAlertPending(id, { silent: true });
     renderAccounts();
     applyChatBgForCurrentAccount();
     markAccountRead(id);
@@ -2262,7 +2283,13 @@ function connectSoundStream() {
         // 当前正在看的账号走主 SSE（addLiveTalk），这里跳过避免重复
         if (String(d.accountId) === String(S.accountId || '')) return;
         try {
-            playTalkSound(d.talk, fromLiveTalk(d.talk), { accountId: String(d.accountId), roomId: String(d.roomId || '') });
+            const m = fromLiveTalk(d.talk);
+            rememberChatAlertOwnIds(d.talk && d.talk.ownAccountIds);
+            const alertInfo = detectChatAlert(d.talk, m, d.accountId);
+            if (alertInfo && !chatAlertDedupeHit(d.accountId, m)) {
+                triggerChatAlert({ accountId: d.accountId, roomId: d.roomId || '', m, info: alertInfo });
+            }
+            playTalkSound(d.talk, m, { accountId: String(d.accountId), roomId: String(d.roomId || ''), priority: !!alertInfo });
         } catch (e) { console.warn('提示音处理失败', e); }
     });
     es.onerror = () => { /* EventSource 会自动重连 */ };
@@ -3019,7 +3046,9 @@ function renderMembers(st) {
         const nm = document.createElement('span');
         nm.className = 'uname';
         nm.textContent = u.name || u.id;
-        nm.style.color = u.color || '';
+        const rawNameColor = u.color || '';
+        nm.dataset.rawNameColor = rawNameColor;
+        nm.style.color = themeUserNameColor(rawNameColor, 'member');
         nm.title = (u.name || '') + (u.id ? '\nID: ' + u.id : '') + '\n双击：@ 提及';
         nm.addEventListener('dblclick', (ev) => {
             ev.preventDefault();
@@ -3173,6 +3202,96 @@ function colorForUser(from, fallbackName) {
     if (from && from.color) return from.color;
     return '#c4b5fd';
 }
+// Riso 用户名保色相压深：纸底/侧栏底是浅色，成员颜色原本为深色主题调亮过，
+// 亮黄等高亮度名字在内联 style.color 上会直接印到米色纸上；仅在 Riso 下按对比度压深。
+const RISO_NAME_BACKGROUND = '#f2ecdf';
+const RISO_MEMBER_BACKGROUND = '#ebe3d3';
+const RISO_NAME_MIN_CONTRAST = 4.5;
+
+function parseColorHex(hex) {
+    let h = String(hex == null ? '' : hex).trim().replace(/^#/, '');
+    if (h.length === 3) h = h.split('').map(c => c + c).join('');
+    if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+    return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16) };
+}
+function rgbLuminance(rgb) {
+    const f = v => {
+        const n = v / 255;
+        return n <= 0.04045 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(rgb.r) + 0.7152 * f(rgb.g) + 0.0722 * f(rgb.b);
+}
+function contrastRatio(rgb1, rgb2) {
+    const l1 = rgbLuminance(rgb1), l2 = rgbLuminance(rgb2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+function rgbToHsl(rgb) {
+    const r = rgb.r / 255, g = rgb.g / 255, b = rgb.b / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+    let h = 0;
+    if (d) {
+        if (max === r) h = ((g - b) / d) % 6;
+        else if (max === g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        h *= 60;
+        if (h < 0) h += 360;
+    }
+    const l = (max + min) / 2;
+    const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+    return { h, s: s * 100, l: l * 100 };
+}
+function hslToRgb(h, s, l) {
+    h = ((h % 360) + 360) % 360;
+    s = Math.max(0, Math.min(100, s)) / 100;
+    l = Math.max(0, Math.min(100, l)) / 100;
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs((h / 60) % 2 - 1));
+    const m = l - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (h < 60) [r, g, b] = [c, x, 0];
+    else if (h < 120) [r, g, b] = [x, c, 0];
+    else if (h < 180) [r, g, b] = [0, c, x];
+    else if (h < 240) [r, g, b] = [0, x, c];
+    else if (h < 300) [r, g, b] = [x, 0, c];
+    else [r, g, b] = [c, 0, x];
+    return { r: Math.round((r + m) * 255), g: Math.round((g + m) * 255), b: Math.round((b + m) * 255) };
+}
+function rgbToHex(rgb) {
+    const to = v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+    return '#' + to(rgb.r) + to(rgb.g) + to(rgb.b);
+}
+function risoReadableNameColor(color, background, minContrast) {
+    const fg = parseColorHex(color);
+    const bg = parseColorHex(background);
+    if (!fg || !bg) return color;
+    const need = Number.isFinite(Number(minContrast)) ? Number(minContrast) : RISO_NAME_MIN_CONTRAST;
+    if (contrastRatio(fg, bg) >= need) return color;
+    const hsl = rgbToHsl(fg);
+    let lo = 0, hi = hsl.l, bestL = 0;
+    for (let i = 0; i < 18; i++) {
+        const mid = (lo + hi) / 2;
+        if (contrastRatio(hslToRgb(hsl.h, hsl.s, mid), bg) >= need) {
+            bestL = mid;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let out = rgbToHex(hslToRgb(hsl.h, hsl.s, bestL));
+    let parsed = parseColorHex(out);
+    for (let i = 0; parsed && contrastRatio(parsed, bg) < need && bestL > 0 && i < 100; i++) {
+        bestL = Math.max(0, bestL - 0.5);
+        out = rgbToHex(hslToRgb(hsl.h, hsl.s, bestL));
+        parsed = parseColorHex(out);
+    }
+    return out;
+}
+function themeUserNameColor(color, surface) {
+    if (!color) return color;
+    if (!document.documentElement || document.documentElement.getAttribute('data-theme') !== 'riso') return color;
+    const bg = surface === 'member' ? RISO_MEMBER_BACKGROUND : RISO_NAME_BACKGROUND;
+    return risoReadableNameColor(color, bg, RISO_NAME_MIN_CONTRAST);
+}
 function readableOn(hex) {
     const h = String(hex || '').replace('#', '');
     if (h.length !== 6) return '#fff';
@@ -3190,7 +3309,7 @@ function recolorChatNames() {
             name: nm.dataset.name || '',
             color: nm.dataset.fallbackColor || ''
         };
-        nm.style.color = colorForUser(from, from.name);
+        nm.style.color = themeUserNameColor(colorForUser(from, from.name), 'chat');
     }
     for (const av of box.querySelectorAll('.msg-av')) {
         const from = {
@@ -3216,6 +3335,19 @@ function recolorChatNames() {
             av.style.background = c;
             av.style.color = readableOn(c);
         }
+    }
+}
+/** 主题切换后按当前底色重算成员列表名字颜色；保留原始颜色以便切回深色主题时还原。 */
+function recolorMemberNames() {
+    const box = $('users');
+    if (!box) return;
+    for (const nm of box.querySelectorAll('.userrow .uname')) {
+        let raw = nm.dataset.rawNameColor;
+        if (raw == null) {
+            raw = nm.style.color || '';
+            nm.dataset.rawNameColor = raw;
+        }
+        nm.style.color = themeUserNameColor(raw, 'member');
     }
 }
 
@@ -4599,7 +4731,7 @@ function renderTalkNode(m) {
     nm.dataset.uid = (from && from.id) || '';
     nm.dataset.name = fromName || '';
     if (from && from.color) nm.dataset.fallbackColor = from.color;
-    nm.style.color = userColor;
+    nm.style.color = themeUserNameColor(userColor, 'chat');
     if (fromName) {
         nm.classList.add('uc-trigger');
         nm.title = '点击查看用户信息 / 加入黑名单';
@@ -4663,6 +4795,7 @@ function renderTalkNode(m) {
         });
     }
     el.appendChild(bubble);
+    decorateChatAlertTalk(el, m);
     decorateMusicSongLink(el, m);
     return el;
 }
@@ -4686,6 +4819,197 @@ function scrollTalksToLatest() {
     S.stickBottom = true;
     setUnreadNew(0);
     updateLoadOlderBtn();
+}
+/**
+ * 聊天区悬浮滚动条：不占消息布局宽度，滚轮时亮起、停顿后淡出。
+ * 轨道可作为滚动条拖动，点击轨道跳转；VA-11 皮肤负责显示（其它主题由 CSS 隐藏）。
+ * 原生滚动条保留给 JS 未就绪或窄屏/触屏场景。
+ */
+function bindChatScrollRail() {
+    const wrap = $('talksWrap');
+    const box = $('talks');
+    const app = $('app');
+    if (!wrap || !box || !app || $('chatScrollRail')) return;
+    const rail = document.createElement('div');
+    rail.id = 'chatScrollRail';
+    rail.className = 'chat-scroll-rail';
+    rail.setAttribute('role', 'scrollbar');
+    rail.setAttribute('aria-label', '聊天记录滚动条');
+    rail.setAttribute('aria-controls', 'talks');
+    rail.setAttribute('aria-orientation', 'vertical');
+    rail.setAttribute('aria-valuemin', '0');
+    rail.setAttribute('aria-valuemax', '100');
+    rail.setAttribute('aria-valuenow', '0');
+    rail.tabIndex = -1;
+    const thumb = document.createElement('div');
+    thumb.className = 'chat-scroll-rail-thumb';
+    rail.appendChild(thumb);
+    wrap.appendChild(rail);
+    app.classList.add('chat-rail-ready');
+
+    const HIDE_AFTER_MS = 1400;
+    let hideTimer = 0;
+    let syncRaf = 0;
+    let pointerIn = false;
+    let focused = false;
+    let drag = null;
+
+    function measure() {
+        const max = Math.max(0, box.scrollHeight - box.clientHeight);
+        const track = Math.max(0, rail.clientHeight);
+        const thumbH = track > 0 && box.clientHeight > 0
+            ? Math.max(Math.min(34, track), Math.min(track, track * box.clientHeight / Math.max(1, box.scrollHeight)))
+            : 0;
+        return { max, track, thumbH, range: Math.max(0, track - thumbH) };
+    }
+    function paint() {
+        const m = measure();
+        const can = m.max > 1 && m.track > 0;
+        rail.classList.toggle('is-scrollable', can);
+        rail.tabIndex = can ? 0 : -1;
+        rail.setAttribute('aria-disabled', can ? 'false' : 'true');
+        if (!can) {
+            thumb.style.height = '0px';
+            rail.setAttribute('aria-valuenow', '0');
+            rail.classList.remove('is-visible', 'is-dragging');
+            return;
+        }
+        thumb.style.height = m.thumbH.toFixed(2) + 'px';
+        const top = m.max > 0 ? Math.min(Math.max(box.scrollTop, 0), m.max) / m.max * m.range : 0;
+        thumb.style.transform = 'translate3d(0,' + top.toFixed(2) + 'px,0)';
+        rail.setAttribute('aria-valuenow', String(Math.round(m.max > 0 ? Math.min(1, Math.max(0, box.scrollTop / m.max)) * 100 : 0)));
+    }
+    function scheduleSync() {
+        if (syncRaf) return;
+        syncRaf = requestAnimationFrame(() => {
+            syncRaf = 0;
+            paint();
+        });
+    }
+    function hideState() {
+        return drag || pointerIn || focused;
+    }
+    function hideSoon() {
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+            if (!hideState()) rail.classList.remove('is-visible');
+        }, HIDE_AFTER_MS);
+    }
+    function reveal() {
+        if (!rail.classList.contains('is-scrollable')) return;
+        rail.classList.add('is-visible');
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+            if (!hideState()) rail.classList.remove('is-visible');
+        }, HIDE_AFTER_MS);
+    }
+    function endDrag(ev) {
+        if (!drag) return;
+        const pointerId = drag.pointerId;
+        drag = null;
+        rail.classList.remove('is-dragging');
+        if (ev && pointerId != null) {
+            try {
+                if (rail.hasPointerCapture && rail.hasPointerCapture(pointerId)) rail.releasePointerCapture(pointerId);
+            } catch { /* 忽略 */ }
+        }
+        if (!hideState()) {
+            clearTimeout(hideTimer);
+            hideTimer = setTimeout(() => {
+                if (!hideState()) rail.classList.remove('is-visible');
+            }, 600);
+        }
+        scheduleSync();
+    }
+
+    box.addEventListener('scroll', scheduleSync, { passive: true });
+    box.addEventListener('wheel', () => {
+        paint();
+        reveal();
+    }, { passive: true });
+    box.addEventListener('load', scheduleSync, true);
+    window.addEventListener('resize', scheduleSync, { passive: true });
+    rail.addEventListener('wheel', ev => {
+        if (!rail.classList.contains('is-scrollable')) return;
+        const unit = ev.deltaMode === 1 ? 16 : (ev.deltaMode === 2 ? box.clientHeight : 1);
+        box.scrollTop += ev.deltaY * unit;
+        ev.preventDefault();
+        paint();
+        reveal();
+        scheduleSync();
+    }, { passive: false });
+    rail.addEventListener('pointerenter', () => {
+        pointerIn = true;
+        if (!rail.classList.contains('is-scrollable')) return;
+        paint();
+        reveal();
+    });
+    rail.addEventListener('pointerleave', () => {
+        pointerIn = false;
+        if (!drag) hideSoon();
+    });
+    rail.addEventListener('pointerdown', ev => {
+        if (ev.button !== 0 || !rail.classList.contains('is-scrollable')) return;
+        ev.preventDefault();
+        const m = measure();
+        if (m.max <= 0 || m.range <= 0) return;
+        const railRect = rail.getBoundingClientRect();
+        const thumbRect = thumb.getBoundingClientRect();
+        const onThumb = ev.clientY >= thumbRect.top - 2 && ev.clientY <= thumbRect.bottom + 2;
+        let startTop = onThumb ? thumbRect.top - railRect.top : ev.clientY - railRect.top - m.thumbH / 2;
+        startTop = Math.min(m.range, Math.max(0, startTop));
+        if (!onThumb) box.scrollTop = m.max * (startTop / m.range);
+        drag = { pointerId: ev.pointerId, startY: ev.clientY, startTop, max: m.max, range: m.range };
+        try { rail.setPointerCapture(ev.pointerId); } catch { /* 忽略 */ }
+        rail.classList.add('is-dragging');
+        reveal();
+        scheduleSync();
+    });
+    rail.addEventListener('pointermove', ev => {
+        if (!drag || ev.pointerId !== drag.pointerId) return;
+        const top = Math.min(drag.range, Math.max(0, drag.startTop + ev.clientY - drag.startY));
+        box.scrollTop = drag.max * (top / drag.range);
+        scheduleSync();
+    });
+    rail.addEventListener('pointerup', endDrag);
+    rail.addEventListener('pointercancel', endDrag);
+    rail.addEventListener('lostpointercapture', () => { if (drag) endDrag(null); });
+    rail.addEventListener('keydown', ev => {
+        if (!rail.classList.contains('is-scrollable')) return;
+        const page = Math.max(48, box.clientHeight * .85);
+        let next = null;
+        if (ev.key === 'ArrowUp') next = box.scrollTop - 40;
+        else if (ev.key === 'ArrowDown') next = box.scrollTop + 40;
+        else if (ev.key === 'PageUp') next = box.scrollTop - page;
+        else if (ev.key === 'PageDown') next = box.scrollTop + page;
+        else if (ev.key === 'Home') next = 0;
+        else if (ev.key === 'End') next = box.scrollHeight;
+        if (next == null) return;
+        ev.preventDefault();
+        box.scrollTop = Math.max(0, next);
+        paint();
+        reveal();
+        scheduleSync();
+    });
+    rail.addEventListener('focus', () => {
+        focused = true;
+        if (!rail.classList.contains('is-scrollable')) return;
+        rail.classList.add('is-visible');
+        clearTimeout(hideTimer);
+        paint();
+    });
+    rail.addEventListener('blur', () => {
+        focused = false;
+        if (!drag && !pointerIn) hideSoon();
+    });
+    if (typeof MutationObserver === 'function') {
+        new MutationObserver(scheduleSync).observe(box, { childList: true });
+        const main = wrap.closest('main');
+        if (main) new MutationObserver(scheduleSync).observe(main, { attributes: true, attributeFilter: ['class'] });
+        new MutationObserver(scheduleSync).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    }
+    if (typeof ResizeObserver === 'function') new ResizeObserver(scheduleSync).observe(box);
+    paint();
 }
 /** 记住聊天滚动位置（按账号）：切走时保存；切回时若原本不在底部则恢复原位，原本贴底则继续跟随新消息。 */
 const CHAT_SCROLL_MEMORY_KEY = 'drrr-ai-chat-scroll-memory';
@@ -4717,6 +5041,8 @@ function saveChatScrollPosition(accountId) {
 function restoreChatScrollPosition(accountId) {
     const box = $('talks');
     if (!box) return;
+    const pendingUnread = Math.max(0, Math.floor(Number(S.pendingSwitchUnread) || 0));
+    S.pendingSwitchUnread = 0;
     const map = readChatScrollMemory();
     const key = String(accountId || '');
     const mem = key ? map[key] : null;
@@ -4726,8 +5052,16 @@ function restoreChatScrollPosition(accountId) {
         if (mem.stick !== false) { scrollTalksToBottom(true); return; }
         const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
         box.scrollTop = Math.min(maxTop, Math.max(0, Number(mem.top) || 0));
-        S.stickBottom = false;
-        setUnreadNew(0);
+        if (talksAtBottom(box)) {
+            // 恢复后内容已经到底（例如历史只保留了最近 300 条被夹到最底）：按贴底处理
+            box.scrollTop = box.scrollHeight;
+            S.stickBottom = true;
+            setUnreadNew(0);
+        } else {
+            S.stickBottom = false;
+            // 旧位置不在底部：保持原阅读位置不自动跳下，并用切换前头像未读角标的数字显示气泡
+            setUnreadNew(pendingUnread);
+        }
         updateLoadOlderBtn();
         return;
     }
@@ -4748,7 +5082,8 @@ function scrollTalksToEarliest(box) {
 const SFX_BASE = '/public/sounds/';
 const SFX_FILES = {
     bubble: 'bubble.wav', whisper: 'whisper.wav', userin: 'userin.wav',
-    userout: 'userout.wav', 'knock-mid': 'knock-mid.wav', 'knock-end': 'knock-end.wav'
+    userout: 'userout.wav', 'knock-mid': 'knock-mid.wav', 'knock-end': 'knock-end.wav',
+    mention: 'mention.wav'
 };
 const SFX_VOLUME = 0.8;   // 与 DRRR 官方默认 soundeffectvol 一致
 const SFX_POOL = new Map();
@@ -4764,6 +5099,11 @@ function soundFxEnabled() {
 /** 全局音效子开关：开启后只静音敲门声（不隐藏敲门消息/记录，不影响其它音效） */
 function knockSoundMuted() {
     return !!(S.state && S.state.client && S.state.client.muteKnockSound === true);
+}
+
+/** 全局音效子开关：被 @ / 私聊时用专属提示音替代普通消息音（仍受总开关与账号级提示音约束） */
+function mentionSoundEnabled() {
+    return !(S.state && S.state.client && S.state.client.mentionSound === false);
 }
 
 /** 账号级提示音开关（左侧头像右键里设置）；找不到账号时按默认开启处理 */
@@ -4881,6 +5221,8 @@ function playTalkSound(raw, m, opts) {
     if (!known) return;
     if (type === 'knock' && knockSoundMuted()) return;  // 提前返回：不排敲门节拍，也不占用提示音去重记录
     if (isDuplicateNotificationSound(roomId, m)) return;
+    // 被 @ / 私聊：开关开启时用专属提示音替代普通消息音（只响一次，避免叠音）
+    if (opts && opts.priority && mentionSoundEnabled()) { playSfx('mention', 1); return; }
     if (type === 'message') {
         const ld = officialLoudness(m.loudness);
         if (ld >= 5) playSfx('bubble', 1);
@@ -4906,6 +5248,536 @@ function playTalkSound(raw, m, opts) {
         return;
     }
     if (SFX_SYSTEM_TYPES.has(type)) playSfx('userin', 1);
+}
+
+// ============================================================
+// 被 @ / 私聊提醒（提醒条 + 账号标记 + 消息气泡高亮）
+// 实时 talk 命中后：聊天区右上角弹出提醒条；非当前查看的账号头像加 @ / 私 标记；
+// 命中的消息气泡在本会话内保持强调，点击提醒条会切账号并定位到那条消息。
+// ============================================================
+const CHAT_ALERT_TTL_MS = 9000;
+const CHAT_ALERT_MAX_VISIBLE = 3;
+const CHAT_ALERT_MAX_ITEMS = 12;
+const CHAT_ALERT_FLASH_MS = 2400;
+const CHAT_ALERT_RECENT_ID_TTL_MS = 15000;
+const CHAT_ALERT_RECENT_MSG_TTL_MS = 3000;
+const CHAT_ALERT_RECENT = new Map();
+const chatAlertState = {
+    items: [],
+    seq: 0,
+    pausedByPage: false,
+    bound: false,
+    footer: null,
+    jumpSeq: 0,
+    marks: new Map(),            // accountId -> Map(markId -> mark)
+    pendingByAccount: new Map(), // accountId -> { mention, dm }
+    ownProfileIds: new Set()     // 服务端随实时 talk 下发的本地账号 profile id（按身份排除自己账号，不按显示名）
+};
+
+function chatAlertPageForeground() {
+    try {
+        if (typeof document !== 'undefined' && document.hidden) return false;
+        if (typeof document !== 'undefined' && typeof document.hasFocus === 'function') return document.hasFocus();
+    } catch { /* 忽略 */ }
+    return true;
+}
+
+/** 记住服务端实时 talk 附带的本地账号 profile id 集合（每次以最新列表为准） */
+function rememberChatAlertOwnIds(ids) {
+    if (!Array.isArray(ids)) return;
+    const next = new Set();
+    for (const raw of ids) {
+        const id = String(raw || '').trim().toLowerCase();
+        if (id) next.add(id);
+    }
+    if (next.size) chatAlertState.ownProfileIds = next;
+}
+
+/**
+ * 发送者是否是本面板自己的某个账号（自己的消息、自己账号 Bot 的回复不提醒）。
+ * 只按 DRRR user id / profile id 判断，绝不按显示名：同名但不同 user id 是另一个人（如手机另登的账号），必须提醒。
+ */
+function isOwnAccountChatSender(from) {
+    if (!from) return false;
+    const id = String(from.id || '').trim().toLowerCase();
+    if (!id) return false;
+    if (chatAlertState.ownProfileIds.has(id)) return true;
+    if (S.state && S.state.profile && String(S.state.profile.id || '').trim().toLowerCase() === id) return true;
+    return (S.accounts || []).some(a => a && String(a.profileId || '').trim().toLowerCase() === id);
+}
+
+function chatAlertAccountName(accountId) {
+    const acc = accountById(accountId);
+    const name = acc && acc.name ? String(acc.name).trim() : '';
+    if (name) return name;
+    if (S.state && String(S.accountId || '') === String(accountId || '') && S.state.profile) {
+        return String(S.state.profile.name || '').trim();
+    }
+    return '';
+}
+
+/** 与发送端 findMentionIds 相同的边界规则：@名字 后面必须是空白/标点/结尾，避免 @Ann 误命中 @Anna */
+function chatAlertTextMentionsMe(text, myName) {
+    const name = String(myName || '').trim();
+    // 链接里的 /@名字 不算点名（避免有人发链接时误报）
+    const s = String(text == null ? '' : text)
+        .replace(/https?:\/\/[^\s]+/gi, ' ')
+        .replace(/(^|\s)www\.[^\s]+/gi, ' ');
+    if (!name || !s) return false;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('(^|[^A-Za-z0-9_])@' + escaped + '(?=$|\\s|[，。！？、,.!?;:：；~～…])');
+    return re.test(s);
+}
+
+/** 只取消息正文：不把附加的链接/图片 URL 参与 @ 匹配，/me 取动作正文（模板占位符不算） */
+function chatAlertRawText(talk, m) {
+    if (!talk || !m) return '';
+    if (m.type === 'me') {
+        const content = talk.content != null ? String(talk.content) : '';
+        if (content.trim()) return content;
+        const raw = talk.message != null ? String(talk.message) : '';
+        return /^\s*\{\d+\}/.test(raw) ? '' : raw;
+    }
+    return talk.message != null ? String(talk.message) : (talk.msg != null ? String(talk.msg) : '');
+}
+
+/** 判断一条实时 talk 是否是对指定账号的 @ 或私聊；返回 null / { kind:'mention'|'dm' } */
+function detectChatAlert(talk, m, accountId) {
+    if (!talk || !m) return null;
+    const type = String(m.type || '');
+    if (type !== 'message' && type !== 'me') return null;
+    if (m.self || m.systemMe) return null;
+    const from = m.from || {};
+    if (!from.name && !from.id) return null;
+    if (isOwnAccountChatSender(from)) return null;
+    const dm = !!(m.secret || m.to || m.toName);
+    const mention = chatAlertTextMentionsMe(chatAlertRawText(talk, m), chatAlertAccountName(accountId));
+    if (!dm && !mention) return null;
+    // 同一条既私聊又 @ 只算一条，私聊优先
+    return { kind: dm ? 'dm' : 'mention', dm, mention };
+}
+
+/** 其他账号走全局提示音流，可能收到重复回放；提醒条也要按 id / 语义去重 */
+function chatAlertDedupeHit(accountId, m) {
+    const now = Date.now();
+    const aid = String(accountId || '');
+    let hit = false;
+    const check = (key, ttl) => {
+        if (!key) return;
+        const prev = CHAT_ALERT_RECENT.get(key);
+        if (prev && now - prev < ttl) { hit = true; return; }
+        CHAT_ALERT_RECENT.set(key, now);
+    };
+    if (m && m.id) check('id|' + aid + '|' + String(m.id), CHAT_ALERT_RECENT_ID_TTL_MS);
+    const from = m && m.from ? m.from : {};
+    const text = String(m && m.message || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    check('msg|' + aid + '|' + String(m && m.type || '') + '|' + String(from.id || from.name || '') + '|' + text, CHAT_ALERT_RECENT_MSG_TTL_MS);
+    if (CHAT_ALERT_RECENT.size > 400) {
+        const cutoff = now - CHAT_ALERT_RECENT_ID_TTL_MS;
+        for (const [key, ts] of CHAT_ALERT_RECENT) {
+            if (ts <= cutoff) CHAT_ALERT_RECENT.delete(key);
+        }
+        while (CHAT_ALERT_RECENT.size > 350) CHAT_ALERT_RECENT.delete(CHAT_ALERT_RECENT.keys().next().value);
+    }
+    return hit;
+}
+
+function chatAlertMarksFor(accountId) {
+    const aid = String(accountId || '');
+    let marks = chatAlertState.marks.get(aid);
+    if (!marks) { marks = new Map(); chatAlertState.marks.set(aid, marks); }
+    return marks;
+}
+
+/** 记录命中的消息（本会话有效），供之后历史渲染 / 切账号时继续给那条气泡加标记 */
+function registerChatAlertMark(accountId, m, kind) {
+    const aid = String(accountId || '');
+    if (!aid || !m) return null;
+    const marks = chatAlertMarksFor(aid);
+    const markId = aid + '|' + String(m.key || (m.ts + ':' + ((m.from && m.from.name) || '')));
+    let mark = marks.get(markId);
+    if (mark) return mark;
+    mark = {
+        markId,
+        accountId: aid,
+        kind: kind === 'dm' ? 'dm' : 'mention',
+        talkKey: String(m.key || ''),
+        id: String(m.id || ''),
+        ts: Number(m.ts) || 0,
+        fromName: String((m.from && m.from.name) || ''),
+        text: String(m.message || ''),
+        createdAt: Date.now()
+    };
+    marks.set(markId, mark);
+    while (marks.size > 300) marks.delete(marks.keys().next().value);
+    return mark;
+}
+
+/** 找到一条消息对应的提醒标记；历史与实时 key 不同（无 id 消息）时按时间+发送者+正文兜底 */
+function findChatAlertMark(accountId, m) {
+    const aid = String(accountId || '');
+    const marks = chatAlertState.marks.get(aid);
+    if (!marks || !m) return null;
+    const exact = marks.get(aid + '|' + String(m.key || ''));
+    if (exact) return exact;
+    const fromName = String((m.from && m.from.name) || '');
+    const text = String(m.message || '').replace(/\s+/g, ' ').trim();
+    let found = null;
+    for (const mark of marks.values()) {
+        if (!mark || mark.fromName !== fromName) continue;
+        if (mark.ts && m.ts && Math.abs(Number(mark.ts) - Number(m.ts)) > 3000) continue;
+        const markText = String(mark.text || '').replace(/\s+/g, ' ').trim();
+        if (markText && text && markText !== text) continue;
+        if (!found || Number(mark.createdAt) > Number(found.createdAt)) found = mark;
+    }
+    return found;
+}
+
+/** 给聊天气泡加 @你/私聊 标记与强调边框（每个气泡只加一次） */
+function decorateChatAlertTalk(el, m) {
+    if (!el || !m) return;
+    const aid = S.accountId;
+    if (!aid) return;
+    const mark = findChatAlertMark(aid, m);
+    if (!mark) return;
+    el.dataset.alertMark = mark.markId;
+    el.classList.add('chat-alert-marked');
+    el.classList.add(mark.kind === 'dm' ? 'chat-alert-marked-dm' : 'chat-alert-marked-mention');
+    const who = el.querySelector('.who');
+    if (!who || who.querySelector('.chat-alert-tag')) return;
+    const tag = document.createElement('span');
+    tag.className = 'chat-alert-tag ' + (mark.kind === 'dm' ? 'is-dm' : 'is-mention');
+    tag.textContent = mark.kind === 'dm' ? '私聊' : '@你';
+    tag.title = mark.kind === 'dm' ? '私聊给你的消息' : '这条消息 @ 了你';
+    const ts = who.querySelector('.tstamp');
+    if (ts) who.insertBefore(tag, ts); else who.appendChild(tag);
+}
+
+function chatAlertAccountLabel(accountId) {
+    const acc = accountById(accountId);
+    return accountLabelOf(acc) || String(accountId || '');
+}
+
+function chatAlertRoomName(accountId, roomId) {
+    const st = S.state;
+    if (st && String(S.accountId || '') === String(accountId || '') && st.room) {
+        if (!roomId || String(st.room.id || '') === String(roomId)) return String(st.room.name || '');
+    }
+    const acc = accountById(accountId);
+    return String((acc && acc.roomName) || '');
+}
+
+function chatAlertClock(ts) {
+    const d = new Date(Number(ts) || Date.now());
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function chatAlertContainer() {
+    let box = $('chatAlerts');
+    if (box) return box;
+    const wrap = $('talksWrap');
+    if (!wrap) return null;
+    box = document.createElement('div');
+    box.id = 'chatAlerts';
+    box.className = 'chat-alerts';
+    box.setAttribute('aria-live', 'polite');
+    wrap.appendChild(box);
+    return box;
+}
+
+function paintChatAlertNode(rec) {
+    if (!rec || !rec.titleEl || !rec.metaEl) return;
+    const who = rec.fromName || '有人';
+    rec.titleEl.textContent = rec.kind === 'dm'
+        ? (who + ' 私聊了你')
+        : (who + ' 在' + (rec.roomName ? '「' + rec.roomName + '」' : '房间') + '@了你');
+    const bits = ['账号「' + (rec.accountLabel || rec.accountId) + '」', chatAlertClock(rec.createdAt)];
+    if (rec.count > 1) bits.push('共 ' + rec.count + ' 条');
+    rec.metaEl.textContent = bits.join(' · ');
+}
+
+function buildChatAlertNode(rec) {
+    const node = document.createElement('div');
+    node.className = 'chat-alert chat-alert-' + rec.kind;
+    node.dataset.alertUid = String(rec.uid);
+    node.setAttribute('role', 'group');
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'chat-alert-main';
+    main.title = '点击查看这条消息';
+    const ico = document.createElement('span');
+    ico.className = 'chat-alert-ico';
+    ico.setAttribute('aria-hidden', 'true');
+    ico.textContent = rec.kind === 'dm' ? '✉' : '@';
+    const text = document.createElement('span');
+    text.className = 'chat-alert-text';
+    const title = document.createElement('span');
+    title.className = 'chat-alert-title';
+    const meta = document.createElement('span');
+    meta.className = 'chat-alert-meta';
+    text.appendChild(title);
+    text.appendChild(meta);
+    main.appendChild(ico);
+    main.appendChild(text);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'chat-alert-close';
+    close.setAttribute('aria-label', '关闭提醒');
+    close.title = '关闭提醒';
+    close.textContent = '×';
+    node.appendChild(main);
+    node.appendChild(close);
+    rec.node = node;
+    rec.titleEl = title;
+    rec.metaEl = meta;
+    main.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); activateChatAlert(rec); });
+    close.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); dismissChatAlert(rec); });
+    node.addEventListener('mouseenter', () => { rec.hovered = true; pauseChatAlertTimer(rec); });
+    node.addEventListener('mouseleave', () => {
+        rec.hovered = false;
+        if (!chatAlertState.pausedByPage) scheduleChatAlertTimer(rec);
+    });
+    paintChatAlertNode(rec);
+    return node;
+}
+
+function scheduleChatAlertTimer(rec) {
+    if (!rec) return;
+    if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+    if (chatAlertState.pausedByPage || rec.hovered) return;
+    rec.startedAt = Date.now();
+    rec.timer = setTimeout(() => {
+        rec.timer = null;
+        dismissChatAlert(rec);
+    }, Math.max(0, Number(rec.remaining) || 0));
+}
+
+function pauseChatAlertTimer(rec) {
+    if (!rec || !rec.timer) return;
+    clearTimeout(rec.timer);
+    rec.timer = null;
+    rec.remaining = Math.max(0, (Number(rec.remaining) || 0) - (Date.now() - (Number(rec.startedAt) || Date.now())));
+}
+
+function setChatAlertsPaused(paused) {
+    const next = !!paused;
+    if (chatAlertState.pausedByPage === next) return;
+    chatAlertState.pausedByPage = next;
+    for (const rec of chatAlertState.items) {
+        if (next) pauseChatAlertTimer(rec);
+        else if (!rec.hovered) scheduleChatAlertTimer(rec);
+    }
+}
+
+function dismissChatAlert(rec) {
+    if (!rec) return;
+    if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+    const idx = chatAlertState.items.indexOf(rec);
+    if (idx >= 0) chatAlertState.items.splice(idx, 1);
+    if (rec.node && rec.node.parentNode) rec.node.parentNode.removeChild(rec.node);
+    updateChatAlertOverflow();
+}
+
+function updateChatAlertOverflow() {
+    const box = chatAlertContainer();
+    if (!box) return;
+    chatAlertState.items.forEach((rec, i) => {
+        if (rec.node) rec.node.hidden = i >= CHAT_ALERT_MAX_VISIBLE;
+    });
+    const overflow = Math.max(0, chatAlertState.items.length - CHAT_ALERT_MAX_VISIBLE);
+    let footer = chatAlertState.footer;
+    if (!footer || !footer.parentNode || footer.parentNode !== box) footer = box.querySelector('.chat-alert-more');
+    if (overflow > 0) {
+        if (!footer) {
+            footer = document.createElement('div');
+            footer.className = 'chat-alert-more';
+            box.appendChild(footer);
+        }
+        footer.textContent = '还有 ' + overflow + ' 条提醒';
+        footer.hidden = false;
+        chatAlertState.footer = footer;
+    } else if (footer) {
+        footer.hidden = true;
+    }
+}
+
+function addChatAlertBanner({ accountId, roomId, m, info, mark }) {
+    const aid = String(accountId || '');
+    if (!aid || !m || !info) return;
+    const kind = info.kind;
+    const from = m.from || {};
+    const fromName = String(from.name || '').trim() || '有人';
+    const rid = String(roomId || '');
+    const mergeKey = kind === 'dm'
+        ? (aid + '|dm|' + String(from.id || fromName))
+        : (aid + '|mention|' + rid);
+    const now = Date.now();
+    let rec = chatAlertState.items.find(x => x && x.mergeKey === mergeKey);
+    if (rec) {
+        rec.count += 1;
+        rec.markId = mark ? mark.markId : rec.markId;
+        rec.remaining = CHAT_ALERT_TTL_MS;
+        const idx = chatAlertState.items.indexOf(rec);
+        if (idx > 0) { chatAlertState.items.splice(idx, 1); chatAlertState.items.unshift(rec); }
+        const box = chatAlertContainer();
+        if (box && rec.node) box.insertBefore(rec.node, box.firstChild);
+        paintChatAlertNode(rec);
+        scheduleChatAlertTimer(rec);
+        updateChatAlertOverflow();
+        return;
+    }
+    rec = {
+        uid: ++chatAlertState.seq,
+        mergeKey,
+        accountId: aid,
+        roomId: rid,
+        kind,
+        fromName,
+        accountLabel: chatAlertAccountLabel(aid),
+        roomName: chatAlertRoomName(aid, rid),
+        count: 1,
+        markId: mark ? mark.markId : '',
+        createdAt: now,
+        remaining: CHAT_ALERT_TTL_MS,
+        startedAt: 0,
+        timer: null,
+        hovered: false,
+        node: null,
+        titleEl: null,
+        metaEl: null
+    };
+    rec.node = buildChatAlertNode(rec);
+    chatAlertState.items.unshift(rec);
+    const box = chatAlertContainer();
+    if (box) box.insertBefore(rec.node, box.firstChild);
+    while (chatAlertState.items.length > CHAT_ALERT_MAX_ITEMS) {
+        dismissChatAlert(chatAlertState.items[chatAlertState.items.length - 1]);
+    }
+    updateChatAlertOverflow();
+    scheduleChatAlertTimer(rec);
+}
+
+function pendingAlertForAccount(accountId) {
+    const p = chatAlertState.pendingByAccount.get(String(accountId || ''));
+    return (p && (p.mention || p.dm)) ? p : null;
+}
+
+function clearAccountAlertPending(accountId, opts) {
+    const aid = String(accountId || '');
+    if (!aid || !chatAlertState.pendingByAccount.delete(aid)) return false;
+    if (!(opts && opts.silent)) {
+        try { renderAccounts(); } catch { /* 忽略 */ }
+    }
+    return true;
+}
+
+function noteAccountAlertPending(accountId, kind) {
+    const aid = String(accountId || '');
+    if (!aid) return;
+    // 当前正在看且页面在前台：气泡高亮 + 提醒条足够，不在头像上留未看标记
+    if (aid === String(S.accountId || '') && chatAlertPageForeground()) return;
+    let p = chatAlertState.pendingByAccount.get(aid);
+    if (!p) { p = { mention: false, dm: false }; chatAlertState.pendingByAccount.set(aid, p); }
+    const key = kind === 'dm' ? 'dm' : 'mention';
+    if (!p[key]) {
+        p[key] = true;
+        try { renderAccounts(); } catch { /* 忽略 */ }
+    }
+}
+
+function triggerChatAlert({ accountId, roomId, m, info }) {
+    const aid = String(accountId || '');
+    if (!aid || !m || !info) return;
+    const mark = registerChatAlertMark(aid, m, info.kind);
+    addChatAlertBanner({ accountId: aid, roomId, m, info, mark });
+    noteAccountAlertPending(aid, info.kind);
+}
+
+function findAlertTalkNode(rec) {
+    const box = $('talks');
+    if (!box || !rec || !rec.markId) return null;
+    const nodes = box.querySelectorAll('.talk[data-alert-mark]');
+    for (const el of nodes) {
+        if (el.dataset && el.dataset.alertMark === rec.markId) return el;
+    }
+    return null;
+}
+
+function focusAlertTalkNode(el) {
+    if (!el) return;
+    try {
+        if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    } catch { try { el.scrollIntoView(); } catch { /* 忽略 */ } }
+    el.classList.remove('chat-alert-flash');
+    try { void el.offsetWidth; } catch { /* 忽略 */ }
+    el.classList.add('chat-alert-flash');
+    setTimeout(() => { try { el.classList.remove('chat-alert-flash'); } catch { /* 忽略 */ } }, CHAT_ALERT_FLASH_MS);
+    const box = $('talks');
+    if (box) {
+        S.stickBottom = false;
+        try { updateLoadOlderBtn(); } catch { /* 忽略 */ }
+        setTimeout(() => {
+            try {
+                if ($('talks') === box) {
+                    S.stickBottom = talksAtBottom(box);
+                    updateLoadOlderBtn();
+                }
+            } catch { /* 忽略 */ }
+        }, 380);
+    }
+}
+
+function jumpToChatAlert(rec) {
+    if (!rec) return;
+    const token = ++chatAlertState.jumpSeq;
+    const aid = String(rec.accountId || '');
+    if (!aid) return;
+    if (String(S.accountId || '') !== aid) {
+        try { const p = switchAccount(aid); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch { /* 忽略 */ }
+    }
+    const attempt = (tries) => {
+        if (token !== chatAlertState.jumpSeq) return;
+        if (String(S.accountId || '') !== aid) {
+            if (tries > 0) setTimeout(() => attempt(tries - 1), 150);
+            return;
+        }
+        const el = findAlertTalkNode(rec);
+        if (el) { focusAlertTalkNode(el); return; }
+        if (tries > 0) { setTimeout(() => attempt(tries - 1), 150); return; }
+        toast('没有在当前已加载的聊天记录里找到那条消息');
+    };
+    attempt(40);
+}
+
+function activateChatAlert(rec) {
+    if (!rec) return;
+    dismissChatAlert(rec);
+    if (clearAccountAlertPending(rec.accountId, { silent: true })) {
+        try { renderAccounts(); } catch { /* 忽略 */ }
+    }
+    jumpToChatAlert(rec);
+}
+
+function onChatAlertPageActive() {
+    if (!chatAlertPageForeground()) return;
+    setChatAlertsPaused(false);
+    if (S.accountId && chatAlertState.pendingByAccount.has(String(S.accountId))) {
+        chatAlertState.pendingByAccount.delete(String(S.accountId));
+        try { renderAccounts(); } catch { /* 忽略 */ }
+    }
+}
+
+/** 页面隐藏/失焦时暂停提醒条倒计时，回来后再继续；回到页面时清掉当前账号的未看标记 */
+function bindChatAlertEvents() {
+    if (chatAlertState.bound) return;
+    chatAlertState.bound = true;
+    chatAlertState.pausedByPage = !chatAlertPageForeground();
+    window.addEventListener('blur', () => setChatAlertsPaused(true));
+    window.addEventListener('focus', onChatAlertPageActive);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) setChatAlertsPaused(true);
+        else if (chatAlertPageForeground()) onChatAlertPageActive();
+    });
 }
 
 /** 手动发言的送达状态（来自服务端 talk-status 事件）：失败红标 / 重发成功提示 */
@@ -4957,6 +5829,12 @@ function addLiveTalk(t) {
     rememberSelfTalkText(m);
     const box = $('talks');
     if (!box) return;
+    const roomId = String((S.state && S.state.room && S.state.room.id) || '');
+    rememberChatAlertOwnIds(t && t.ownAccountIds);
+    const alertInfo = detectChatAlert(t, m, S.accountId);
+    if (alertInfo) {
+        try { triggerChatAlert({ accountId: S.accountId, roomId, m, info: alertInfo }); } catch (e) { console.warn('提醒处理失败', e); }
+    }
     const near = talksAtBottom(box);
     const node = renderTalkNode(m);
     if (m.id && S.talkStatuses[m.id]) applyTalkStatusToEl(node, S.talkStatuses[m.id]);
@@ -4972,7 +5850,7 @@ function addLiveTalk(t) {
         setUnreadNew((Number(S.unreadNew) || 0) + 1);
     }
     updateLoadOlderBtn();
-    playTalkSound(t, m, { accountId: S.accountId || '', roomId: String((S.state && S.state.room && S.state.room.id) || '') });
+    playTalkSound(t, m, { accountId: S.accountId || '', roomId, priority: !!alertInfo });
 }
 function onTalkEvent(t) {
     if (!S.historyReady) { S.pendingTalks.push(t); return; }
@@ -6518,7 +7396,8 @@ function npMusicBoxText() {
     const mu = st.music || {};
     const info = npInfo(mu.np || (st.room && st.room.np));
     if (!info) return '当前没有播放音乐（在下方搜索并点播，或在房间发送「/点播 歌名」）';
-    return '♪ 当前播放：' + info.title + (info.url ? '' : '（无可用播放地址）');
+    const ended = npEnded(info, audio);
+    return '♪ ' + (ended ? '已结束：' : '当前播放：') + info.title + (info.url ? '' : '（无可用播放地址）');
 }
 /**
  * 后端轻量 room-np 广播：同时承载“换歌”与同 np 的新鲜度心跳。
@@ -7485,6 +8364,11 @@ function updateNpBar() {
 }
 function npTick() {
     updateNpBar();
+    const box = $('npBox');
+    if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
+        box.textContent = npMusicBoxText();
+        renderMusicQueueCurrentFromState();
+    }
     const info = npActiveInfo();
     if (!info) return;
     if (npWantedPlay) {
@@ -7495,10 +8379,6 @@ function npTick() {
                 try { audio.currentTime = pos; } catch { /* 忽略 */ }
             }
         }
-    }
-    const box = $('npBox');
-    if (box && $('musicDrawer') && $('musicDrawer').classList.contains('open')) {
-        box.textContent = npMusicBoxText();
     }
 }
 // ---------------- 同步听音量（默认 30%，每次调整写入 localStorage，刷新/下次打开沿用） ----------------
@@ -9846,12 +10726,14 @@ function buildConfigHtml(st, isBot) {
     mods.push(cfgModule('account', cfgModuleHead(num++, '账号', 'account'), accBody));
     const soundOn = !(st.client && st.client.soundEffects === false);
     const muteKnockOn = !!(st.client && st.client.muteKnockSound === true);
+    const mentionSoundOn = !(st.client && st.client.mentionSound === false);
     const soundBody =
         '<div class="checks">' +
-            chkHtml('cfg-sound-effects', '收到新消息时播放 DRRR 效果音（动画原版）', soundOn, '普通消息=气泡音；轻言轻语/私聊=耳语音（按音量衰减）；成员进出等系统事件有对应音效。自己发送的消息也会播放；历史加载不播放。') +
+            chkHtml('cfg-sound-effects', '收到新消息时播放 DRRR 效果音（动画原版）', soundOn, '普通消息=气泡音；轻言轻语=耳语音（按音量衰减）；被 @ 或私聊默认使用专属提示音；成员进出等系统事件有对应音效。自己发送的消息也会播放；历史加载不播放。') +
+            chkHtml('cfg-sound-mention', '被 @ 或私聊时播放专属提示音', mentionSoundOn, '开启后，实时收到别人 @ 你或私聊你的消息时，用同一个专属提示音代替气泡/耳语等普通消息音，只响一次；当前正在看的账号也会响。同样受上面的消息效果音总开关和该账号的提示音开关约束；关闭此项后，@ / 私聊恢复普通消息音。') +
             chkHtml('cfg-sound-mute-knock', '静音敲门声（开启后不播放敲门声）', muteKnockOn, '开启后收到“有人敲门”仍然正常显示消息并写入聊天记录，只是不播放 knock-mid / knock-end 敲门音效；关闭则恢复。此项受上面的消息效果音总开关约束，不影响普通消息、进出、点歌等其它音效。') +
         '</div>' +
-        '<div class="hint sfx-account-note">🔔 <b>每个账号的提示音开关在左侧头像右键菜单里</b>（右键头像 →「🔔 提示音：开 / 关」），各账号可单独开启或关闭；同房间多个已开启账号听到同一条消息只响一次。这里是所有提示音的总开关，关闭后所有账号都不响。</div>' +
+        '<div class="hint sfx-account-note">🔔 <b>每个账号的提示音开关在左侧头像右键菜单里</b>（右键头像 →「🔔 提示音：开 / 关」），各账号可单独开启或关闭；被 @ / 私聊的专属提示音也遵守该账号开关，不会忽略静音。同房间多个已开启账号听到同一条消息只响一次。这里「消息效果音」是所有提示音的总开关，关闭后所有账号都不响。</div>' +
         '<div class="hint">所有账号共用，立即生效并写入 config.json；只影响本面板浏览器里的播放。' +
             ' <button type="button" id="btnTestSfx" class="sfx-test-btn">🔊 试听</button></div>';
     const chatQuoteOn = !(st.client && st.client.chatQuote === false);
@@ -10345,6 +11227,21 @@ async function openConfig() {
         }
         if (S.state) S.state.client = { ...(S.state.client || {}), ...(r.client || {}), muteKnockSound: on };
         toast(on ? '已开启静音敲门声' : '已关闭静音敲门声，恢复播放敲门声');
+    };
+    const mentionSoundChk = $('cfg-sound-mention');
+    if (mentionSoundChk) mentionSoundChk.onchange = async () => {
+        const on = !!mentionSoundChk.checked;
+        mentionSoundChk.disabled = true;
+        const r = await post('/api/client/config', { mentionSound: on });
+        mentionSoundChk.disabled = false;
+        if (!r || !r.ok) {
+            mentionSoundChk.checked = !on;
+            toast('保存 @ / 私聊提示音开关失败：' + ((r && r.error) || ''));
+            return;
+        }
+        if (S.state) S.state.client = { ...(S.state.client || {}), ...(r.client || {}), mentionSound: on };
+        toast(on ? '已开启被 @ / 私聊专属提示音' : '已关闭被 @ / 私聊专属提示音，恢复普通消息音');
+        if (on && soundFxEnabled()) playSfx('mention', 1, true);
     };
     const chatQuoteChk = $('cfg-chat-quote');
     if (chatQuoteChk) chatQuoteChk.onchange = async () => {
@@ -10946,6 +11843,33 @@ function musicQueueSourceLabel(src) {
     if (s === 'direct') return '直链';
     return '';
 }
+function renderMusicQueueCurrentFromState() {
+    const mu = (S.state && S.state.music) || {};
+    const curBox = $('musicQueueCurrent');
+    if (!curBox) return;
+    curBox.innerHTML = '';
+    const info = npInfo(mu.np || (S.state && S.state.room && S.state.room.np));
+    const ico = document.createElement('span');
+    ico.className = 'qico';
+    ico.textContent = info ? '♪' : '·';
+    const infoBox = document.createElement('div');
+    infoBox.className = 'qinfo';
+    const title = document.createElement('div');
+    title.className = 'qtitle';
+    const meta = document.createElement('div');
+    meta.className = 'qmeta';
+    if (info) {
+        const ended = npEnded(info, $('npAudio'));
+        title.textContent = info.title || '未知歌曲';
+        meta.textContent = ended ? '已结束' : (info.url ? '正在播放' : '暂无可用播放地址');
+    } else {
+        title.textContent = '当前没有播放';
+        meta.textContent = '在搜索页点播或发送 /点播 歌名，加入官方队列';
+    }
+    title.title = title.textContent;
+    infoBox.append(title, meta);
+    curBox.append(ico, infoBox);
+}
 function renderMusicQueueFromState() {
     const mu = (S.state && S.state.music) || {};
     const q = mu.queue && typeof mu.queue === 'object' ? mu.queue : {};
@@ -10953,30 +11877,7 @@ function renderMusicQueueFromState() {
     const unknown = Math.max(0, Number(q.unknownCount) || 0);
     const countEl = $('musicQueueTabCount');
     if (countEl) countEl.textContent = (items.length + unknown) > 0 ? String(items.length + unknown) : '';
-    const curBox = $('musicQueueCurrent');
-    if (curBox) {
-        curBox.innerHTML = '';
-        const info = npInfo(mu.np || (S.state && S.state.room && S.state.room.np));
-        const ico = document.createElement('span');
-        ico.className = 'qico';
-        ico.textContent = info ? '♪' : '·';
-        const infoBox = document.createElement('div');
-        infoBox.className = 'qinfo';
-        const title = document.createElement('div');
-        title.className = 'qtitle';
-        const meta = document.createElement('div');
-        meta.className = 'qmeta';
-        if (info) {
-            title.textContent = info.title || '未知歌曲';
-            meta.textContent = info.url ? '正在播放' : '暂无可用播放地址';
-        } else {
-            title.textContent = '当前没有播放';
-            meta.textContent = '在搜索页点播或发送 /点播 歌名，加入官方队列';
-        }
-        title.title = title.textContent;
-        infoBox.append(title, meta);
-        curBox.append(ico, infoBox);
-    }
+    renderMusicQueueCurrentFromState();
     const list = $('musicQueueList');
     if (!list) return;
     list.innerHTML = '';
@@ -12422,6 +13323,8 @@ async function init() {
     // 顶栏状态栏按屏幕宽度切换精简文案（手机端：左侧细长条按钮 + 右侧「显示 N 条 · 状态」）
     updateComposerPlaceholder();
     updateLoadOlderBtn();
+    bindChatScrollRail();
+    bindChatAlertEvents();
     {
         let narrow = isNarrowChatBar();
         window.addEventListener('resize', () => {

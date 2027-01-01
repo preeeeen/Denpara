@@ -868,7 +868,19 @@ class DrrrClient {
                     last = { ok: false, error: `入队失败：${text.replace(/\s+/g, ' ').slice(0, 120)}` };
                     continue;
                 }
-                return { ok: true, status: res.status, body: text.slice(0, 200), accepted: res.status === 208 || /^\s*0\s*$/.test(text) };
+                // 官方成功入队是 HTTP 200/208 空正文（实测 drrr.com 成功返回 0 字节）；非空正文是官方拒绝/警告，
+                // 例如 DJ 模式下非房主会回「无房主权限。」——此时服务器不会广播 playlist-add，不能当成功去等回显。
+                const warning = text.trim();
+                if (warning && res.status !== 208) {
+                    let message = warning;
+                    try {
+                        const json = JSON.parse(warning);
+                        if (json && typeof json === 'object' && (json.error || json.message)) message = String(json.error || json.message);
+                    } catch { /* 纯文本警告 */ }
+                    message = message.replace(/\s+/g, ' ').slice(0, 160);
+                    return { ok: false, status: res.status, error: message, warning: true, body: message, accepted: false };
+                }
+                return { ok: true, status: res.status, body: warning.slice(0, 200), accepted: res.status === 208 };
             } catch (e) {
                 last = { ok: false, error: `入队网络错误：${String((e && e.message) || e).slice(0, 120)}` };
                 if (attempt < 2) await this._sleep(1500 + attempt * 1000);
